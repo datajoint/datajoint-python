@@ -19,7 +19,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - py_ver: "3.10"
+          - py_ver: "3.11"
     runs-on: ubuntu-latest
     env:
       PY_VER: ${{matrix.py_ver}}

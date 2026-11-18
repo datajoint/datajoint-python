@@ -57,7 +57,7 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        PY_VER: ${PY_VER:-3.10}
+        PY_VER: ${PY_VER:-3.11}
         HOST_UID: ${HOST_UID:-1000}
     depends_on:
       db:
