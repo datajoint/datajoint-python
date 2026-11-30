@@ -1260,6 +1260,15 @@ class TestImportTimeLogging:
         result = _import_datajoint(project, DJ_LOG_LEVEL="error")
         assert result.returncode == 0, result.stderr
 
+    @pytest.mark.parametrize("value", ["bogus", " info", "jobs"])
+    def test_invalid_log_level_at_import_names_the_variable(self, project, value):
+        """An invalid DJ_LOG_LEVEL fails at import with the settings error that names it and lists the levels."""
+        result = _import_datajoint(project, DJ_LOG_LEVEL=value)
+        assert result.returncode != 0
+        assert "Unknown level" not in result.stderr
+        assert "DJ_LOG_LEVEL" in result.stderr
+        assert "'DEBUG', 'INFO', 'WARNING', 'ERROR' or 'CRITICAL'" in result.stderr
+
     def test_import_is_quiet_at_default_level(self, project):
         """Loading the config file found at import prints nothing at the default INFO level."""
         result = _import_datajoint(project)
