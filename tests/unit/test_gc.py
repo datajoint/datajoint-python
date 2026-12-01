@@ -58,6 +58,9 @@ def _ref_collector(rows=None, get_table_error=None):
     collector.store = "st"
     collector.config = MagicMock()
     collector._default_store = None
+    # The default section prefixes, as __init__ sets them (not the root-level layout)
+    collector._hash_prefix = "_hash"
+    collector._schema_prefix = "_schema"
     collector._scan_errors = []
     return collector
 
