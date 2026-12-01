@@ -110,9 +110,6 @@ def test_foreign_key_copies_comment(schema):
 
 
 def test_alter_writes_comments_as_declared(schema, backend):
-    if backend == "postgresql":
-        pytest.skip("alter() changes comments on PostgreSQL from PR 1639")
-
     # alter() leaves the primary key as it is, so it starts with the key comment
     @schema
     class Item(dj.Manual):
