@@ -818,13 +818,12 @@ def declare(
         create_table_indexes = []
         for idx_def in index_sql:
             # Parse index definition: "unique index (cols)" or "index (cols)"
-            idx_match = re.match(r"(unique\s+)?index\s*\(([^)]+)\)", idx_def, re.I)
+            idx_match = re.match(r"(unique\s+)?index\s*\((.+)\)\s*$", idx_def, re.I)
             if idx_match:
                 is_unique = idx_match.group(1) is not None
-                # Extract column names (may be quoted or have expressions)
-                cols_str = idx_match.group(2)
-                # Simple split on comma - columns are already quoted
-                columns = [c.strip().strip('`"') for c in cols_str.split(",")]
+                # Items are quoted columns or parenthesized expressions (JSON paths).
+                # Split on top-level commas only, and keep expressions as they are.
+                columns = [c if c.startswith("(") else c.strip('`"') for c in _parse_index_args(idx_match.group(2))]
                 # Generate CREATE INDEX DDL
                 create_idx_ddl = adapter.create_index_ddl(full_table_name, columns, unique=is_unique)
                 post_ddl.append(create_idx_ddl)
@@ -887,12 +886,17 @@ def _make_attribute_alter(
     # The rename marker opens the comment as declared. A core type or codec puts
     # its `:type:` marker in front of it, and PostgreSQL keeps comments out of the
     # column SQL, so the marker is read from the declared comment, not the SQL.
-    original_regexp = re.compile(r"^(?::[^:]*:)?{\s*(?P<name>\w+)\s*}")
+    # The `:type:` marker is split off as the heading reads it back, so a colon
+    # inside a quoted enum value does not end the type.
+    from .heading import split_type_comment
+
+    original_regexp = re.compile(r"^{\s*(?P<name>\w+)\s*}")
     comments = comments or {}
     new_names = {}
     for d in new:
         name = name_regexp.match(d).group("name")
-        original = original_regexp.match(comments.get(name, ""))
+        _, comment = split_type_comment(comments.get(name))
+        original = original_regexp.match(comment)
         new_names[name] = original and original.group("name")
     old_names = [name_regexp.search(d).group("name") for d in old]
 
@@ -1045,7 +1049,9 @@ def alter(
         raise NotImplementedError("table.alter cannot alter the primary key (yet).")
     if foreign_key_sql != foreign_key_sql_:
         raise NotImplementedError("table.alter cannot alter foreign keys (yet).")
-    if index_sql != index_sql_:
+    # describe() lists indexes in index-name order, and index names differ
+    # between backends, so compare the indexes without regard to order.
+    if sorted(index_sql) != sorted(index_sql_):
         raise NotImplementedError("table.alter cannot alter indexes (yet)")
     if attribute_sql != attribute_sql_:
         sql.extend(_make_attribute_alter(attribute_sql, attribute_sql_, primary_key, adapter, column_comments))
