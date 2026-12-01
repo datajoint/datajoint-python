@@ -613,3 +613,155 @@ class TestMySQLErrorTranslation:
         result = adapter.translate_error(mysql_error)
 
         assert isinstance(result, errors.AccessError)
+
+
+class TestPostgreSQLParseColumnInfo:
+    """Tests for PostgreSQLAdapter.parse_column_info default value normalization (#1725)."""
+
+    @staticmethod
+    def _row(column_default, data_type="character varying", char_max_len=16):
+        return {
+            "column_name": "col",
+            "data_type": data_type,
+            "udt_name": "varchar",
+            "is_nullable": "NO",
+            "column_default": column_default,
+            "character_maximum_length": char_max_len,
+            "numeric_precision": None,
+            "numeric_scale": None,
+            "column_comment": None,
+        }
+
+    @pytest.mark.parametrize(
+        ("raw_default", "expected"),
+        [
+            ("''::character varying", ""),
+            ("'abc'::character varying", "abc"),
+            ("'abc'::character varying(16)", "abc"),
+            ("'it''s'::character varying", "it's"),
+            ("'a::b'::character varying", "a::b"),
+            ("'abc'::bpchar", "abc"),
+            ("'abc'::character(5)", "abc"),
+            ("'hello'::text", "hello"),
+            ("'line1\nline2'::text", "line1\nline2"),
+            ("'2020-01-01'::date", "2020-01-01"),
+            ("'12:00:00'::time without time zone", "12:00:00"),
+            ("'12:00:00'::time(6) without time zone", "12:00:00"),
+            ("'2020-01-01 00:00:00'::timestamp without time zone", "2020-01-01 00:00:00"),
+            ("'2020-01-01 00:00:00+00'::timestamp(3) with time zone", "2020-01-01 00:00:00+00"),
+            ("'active'::status_enum", "active"),
+            ("'active'::my_schema.status_enum", "active"),
+            ('\'active\'::"my-schema"."enum_1234"', "active"),
+            ("'plain'", "plain"),
+            ("''", ""),
+        ],
+    )
+    def test_string_literal_defaults_unwrapped(self, raw_default, expected):
+        """String literal defaults lose their type cast and unescape doubled single quotes."""
+        adapter = PostgreSQLAdapter()
+        parsed = adapter.parse_column_info(self._row(raw_default))
+        assert parsed["default"] == expected
+
+    @pytest.mark.parametrize(
+        "raw_default",
+        [
+            None,
+            "CURRENT_TIMESTAMP",
+            "CURRENT_TIMESTAMP(3)",
+            "now()",
+            "nextval('d_d_id_seq'::regclass)",
+            "0",
+            "-1",
+            "(-1)",
+            "3.14",
+            "true",
+            "NULL::character varying",
+            "'a'::text || 'b'::text",
+            "'a' || 'b'",
+            "'2020-01-01'::date + 1",
+            "'a'::text IS NULL",
+            "('abc'::text)",
+        ],
+    )
+    def test_non_literal_and_expression_defaults_preserved(self, raw_default):
+        """Non-string and expression defaults pass through unchanged."""
+        adapter = PostgreSQLAdapter()
+        parsed = adapter.parse_column_info(self._row(raw_default))
+        assert parsed["default"] == raw_default
+
+    def test_heading_describe_and_redeclare_roundtrip(self):
+        """Heading built from PostgreSQL column info quotes unwrapped defaults and redeclares cleanly."""
+        from unittest.mock import MagicMock, patch
+
+        from datajoint.declare import declare
+        from datajoint.heading import Heading
+
+        adapter = PostgreSQLAdapter()
+        conn = MagicMock()
+        conn.adapter = adapter
+
+        table_info_cur = MagicMock()
+        table_info_cur.fetchone.return_value = {"table_comment": ""}
+        cols_cur = MagicMock()
+        cols_cur.fetchall.return_value = [
+            {
+                "column_name": "d_id",
+                "data_type": "integer",
+                "udt_name": "int4",
+                "is_nullable": "NO",
+                "column_default": None,
+                "character_maximum_length": None,
+                "numeric_precision": 32,
+                "numeric_scale": 0,
+                "column_comment": ":int32:",
+            },
+            {
+                "column_name": "empty",
+                "data_type": "character varying",
+                "udt_name": "varchar",
+                "is_nullable": "NO",
+                "column_default": "''::character varying",
+                "character_maximum_length": 16,
+                "numeric_precision": None,
+                "numeric_scale": None,
+                "column_comment": ":varchar(16):",
+            },
+            {
+                "column_name": "word",
+                "data_type": "character varying",
+                "udt_name": "varchar",
+                "is_nullable": "NO",
+                "column_default": "'abc'::character varying",
+                "character_maximum_length": 16,
+                "numeric_precision": None,
+                "numeric_scale": None,
+                "column_comment": ":varchar(16):",
+            },
+            {
+                "column_name": "quote",
+                "data_type": "character varying",
+                "udt_name": "varchar",
+                "is_nullable": "NO",
+                "column_default": "'it''s'::character varying",
+                "character_maximum_length": 16,
+                "numeric_precision": None,
+                "numeric_scale": None,
+                "column_comment": ":varchar(16):",
+            },
+        ]
+        pk_cur = MagicMock()
+        pk_cur.fetchall.return_value = [{"column_name": "d_id"}]
+        indexes_cur = MagicMock()
+        indexes_cur.__iter__.return_value = iter([])
+        conn.query.side_effect = [table_info_cur, cols_cur, pk_cur, indexes_cur]
+
+        heading = Heading(table_info={"conn": conn, "database": "test", "table_name": "d", "context": {}})
+        with patch("datajoint.heading.lineage_table_exists", return_value=False):
+            assert heading["empty"].default == '""'
+            assert heading["word"].default == '"abc"'
+            assert heading["quote"].default == '"it\'s"'
+
+        sql, *_ = declare('"test"."d_copy"', repr(heading), {}, adapter)
+        assert """"empty" varchar(16) NOT NULL DEFAULT ''""" in sql
+        assert """"word" varchar(16) NOT NULL DEFAULT 'abc'""" in sql
+        assert """"quote" varchar(16) NOT NULL DEFAULT 'it''s'""" in sql
