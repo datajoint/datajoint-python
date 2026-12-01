@@ -724,7 +724,7 @@ class Table(QueryExpression):
                 if attr.uuid and not isinstance(value, uuid.UUID):
                     try:
                         uuid.UUID(value)
-                    except (AttributeError, ValueError):
+                    except (AttributeError, TypeError, ValueError):
                         errors.append((row_idx, name, f"Invalid UUID format: {value}"))
                         continue
 
@@ -1206,12 +1206,9 @@ class Table(QueryExpression):
 
         # Execute deletes in reverse topological order (leaves first)
         root_count = 0
-        deleted_tables = set()
         try:
             for ft in reversed(diagram):
                 count = ft.delete_quick(get_count=True)
-                if count > 0:
-                    deleted_tables.add(ft.full_table_name)
                 logger.info("Deleting {count} rows from {table}".format(count=count, table=ft.full_table_name))
                 if ft.full_table_name == self.full_table_name:
                     root_count = count
@@ -1235,20 +1232,6 @@ class Table(QueryExpression):
             if transaction:
                 _cancel_interrupted_transaction(conn)
             raise
-
-        # Post-check part_integrity="enforce": roll back if a part table
-        # had rows deleted without its master also having rows deleted.
-        if part_integrity == "enforce" and deleted_tables:
-            for table_name in deleted_tables:
-                master = extract_master(table_name)
-                if master and master not in deleted_tables:
-                    if transaction:
-                        conn.cancel_transaction()
-                    raise DataJointError(
-                        f"Attempt to delete part table {table_name} before "
-                        f"its master {master}. Delete from the master first, "
-                        f"or use part_integrity='ignore' or 'cascade'."
-                    )
 
         # Confirm and commit
         if root_count == 0:
@@ -1589,7 +1572,7 @@ class Table(QueryExpression):
                 if not isinstance(value, uuid.UUID):
                     try:
                         value = uuid.UUID(value)
-                    except (AttributeError, ValueError):
+                    except (AttributeError, TypeError, ValueError):
                         raise DataJointError(f"badly formed UUID value {value} for attribute `{name}`")
                 value = value.bytes
             # JSON - serialize to string
