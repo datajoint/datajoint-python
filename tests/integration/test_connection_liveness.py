@@ -66,14 +66,10 @@ def test_transaction_lost_with_connection_is_not_continued(connection_by_backend
     _drop_from_server(conn, db_creds_by_backend)
     assert conn.in_transaction  # the loss is not known until the connection is used
     assert not conn.is_connected
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(LostConnectionError, match="during a transaction"):
         conn.query("SELECT 1", reconnect=True)
-    if db_creds_by_backend["backend"] == "mysql":
-        # PostgreSQL raises the driver's error and does not reconnect until #1776 is fixed.
-        assert isinstance(caught.value, LostConnectionError)
-        assert "during a transaction" in str(caught.value)
-        assert not conn.in_transaction
-        assert conn.query("SELECT 1").fetchone()[0] == 1
+    assert not conn.in_transaction
+    assert conn.query("SELECT 1").fetchone()[0] == 1
 
 
 def test_use_tls_change_refused_after_transaction_lost(connection_by_backend, db_creds_by_backend):
