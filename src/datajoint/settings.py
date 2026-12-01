@@ -74,23 +74,6 @@ SYSTEM_SECRETS_DIR = Path("/run/secrets/datajoint")
 CONFIG_FILE_ENV_VAR = "DJ_CONFIG_FILE"
 DEFAULT_SUBFOLDING = (2, 2)
 
-# Mapping of config keys to environment variables
-# Environment variables take precedence over config file values
-ENV_VAR_MAPPING = {
-    "database.host": "DJ_HOST",
-    "database.user": "DJ_USER",
-    "database.password": "DJ_PASS",
-    "database.backend": "DJ_BACKEND",
-    "database.port": "DJ_PORT",
-    "database.name": "DJ_DATABASE_NAME",
-    "database.database_prefix": "DJ_DATABASE_PREFIX",
-    "database.create_tables": "DJ_CREATE_TABLES",
-    "loglevel": "DJ_LOG_LEVEL",
-    "display.diagram_direction": "DJ_DIAGRAM_DIRECTION",
-    "display.diagram_theme": "DJ_DIAGRAM_THEME",
-    "display.diagram_fontname": "DJ_DIAGRAM_FONTNAME",
-}
-
 Role = Enum("Role", "manual lookup imported computed job")
 role_to_prefix = {
     Role.manual: "",
@@ -109,8 +92,13 @@ _CONFIG_HINT = " To use it, pass its path to dj.config.load() or set " + CONFIG_
 
 
 def _is_foreign(uid: int) -> bool:
-    """True if ``uid`` is neither the current user nor root."""
-    return uid not in (os.getuid(), 0)
+    """True if ``uid`` is neither the effective user nor root."""
+    return uid not in (os.geteuid(), 0)
+
+
+def _note_foreign_file_used(path: Path, uid: int) -> None:
+    """Say at info level that a file found by searching, owned by another user, is used."""
+    logger.info(f"Using {path}, owned by another user (uid {uid}).")
 
 
 def _open_location(directory: Path) -> Path | None:
@@ -148,9 +136,13 @@ def _reject_foreign(path: Path, uid: int, directories: Iterable[Path], hint: str
     for directory in dict.fromkeys(directories):
         location = _open_location(directory)
         if location is not None:
-            logger.warning(
+            # Both a log record and a warning: a logging setup that hides warnings
+            # would otherwise leave no trace of why the settings were not applied.
+            message = (
                 f"Ignoring {path}: it is owned by another user (uid {uid}) and {location} is writable by all users.{hint}"
             )
+            logger.warning(message)
+            warnings.warn(message, UserWarning, stacklevel=2)
             return True
     return False
 
@@ -167,8 +159,9 @@ def _read_found_file(path: Path, hint: str = "") -> str | None:
     descriptor, and the contents are read from that descriptor. A world-writable
     file that is read produces a warning.
 
-    Platforms without POSIX ownership (``os.getuid`` absent, e.g. Windows) read
-    every file.
+    Platforms without POSIX ownership (``os.geteuid`` absent, e.g. Windows) read
+    every file. Ownership is compared with the effective user ID. Using a file
+    owned by another user is logged at info level.
 
     Parameters
     ----------
@@ -183,7 +176,7 @@ def _read_found_file(path: Path, hint: str = "") -> str | None:
         File contents, or None if the file is missing, not a regular file, or
         ignored.
     """
-    if not hasattr(os, "getuid"):
+    if not hasattr(os, "geteuid"):
         try:
             return path.read_text()
         except OSError:
@@ -211,8 +204,10 @@ def _read_found_file(path: Path, hint: str = "") -> str | None:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode):
             return None
-        if _is_foreign(st.st_uid) and _reject_foreign(path, st.st_uid, [found_in, resolved.parent], hint):
-            return None
+        if _is_foreign(st.st_uid):
+            if _reject_foreign(path, st.st_uid, [found_in, resolved.parent], hint):
+                return None
+            _note_foreign_file_used(path, st.st_uid)
         if st.st_mode & stat.S_IWOTH:
             logger.warning(f"{path} is writable by all users; restrict its permissions (e.g. chmod o-w).")
         return f.read()
@@ -227,7 +222,7 @@ def _use_found_dir(path: Path, hint: str = "") -> bool:
     world-writable directory with the sticky bit (such as a Kubernetes secret
     volume) produces no warning; one without it does.
     """
-    if not hasattr(os, "getuid"):
+    if not hasattr(os, "geteuid"):
         return path.is_dir()
     found_in = path.absolute().parent
     try:
@@ -243,6 +238,7 @@ def _use_found_dir(path: Path, hint: str = "") -> bool:
     if _is_foreign(st.st_uid):
         if _reject_foreign(path, st.st_uid, [found_in, Path(os.path.realpath(path)).parent], hint):
             return False
+        _note_foreign_file_used(path, st.st_uid)
     if st.st_mode & stat.S_IWOTH and not st.st_mode & stat.S_ISVTX:
         logger.warning(f"{path} is writable by all users; restrict its permissions (e.g. chmod o-w).")
     return True
@@ -633,6 +629,12 @@ class Config(BaseSettings):
     _config_path: Path | None = None
     _secrets_dir: Path | None = None
 
+    @field_validator("loglevel", mode="before")
+    @classmethod
+    def upper_case_loglevel(cls, v: Any) -> Any:
+        """Accept a log level in any case, as ``DJ_LOG_LEVEL=error``."""
+        return v.upper() if isinstance(v, str) else v
+
     @field_validator("loglevel", mode="after")
     @classmethod
     def set_logger_level(cls, v: str) -> str:
@@ -937,11 +939,17 @@ class Config(BaseSettings):
         with open(filepath) as f:
             text = f.read()
 
-        self._load_text(text, filepath)
+        self._load_text(text, filepath, log_level=logging.INFO)
 
-    def _load_text(self, text: str, filepath: Path) -> None:
-        """Apply the JSON settings in ``text``, read from ``filepath``."""
-        logger.info(f"Loading configuration from {filepath.absolute()}")
+    def _load_text(self, text: str, filepath: Path, log_level: int = logging.DEBUG) -> None:
+        """
+        Apply the JSON settings in ``text``, read from ``filepath``.
+
+        The file's path is logged at ``log_level``: ``INFO`` for an explicit
+        ``load()``, ``DEBUG`` for the file found at import, so that
+        ``import datajoint`` prints nothing at the default level.
+        """
+        logger.log(log_level, f"Loading configuration from {filepath.absolute()}")
         self._update_from_flat_dict(json.loads(text))
         self._config_path = filepath
 
@@ -965,11 +973,7 @@ class Config(BaseSettings):
                 group_obj = getattr(self, key)
                 for nested_key, nested_value in value.items():
                     if hasattr(group_obj, nested_key):
-                        # Check if env var is set for this nested key
-                        full_key = f"{key}.{nested_key}"
-                        env_var = ENV_VAR_MAPPING.get(full_key)
-                        if env_var and os.environ.get(env_var):
-                            logger.debug(f"Skipping {full_key} from file (env var {env_var} takes precedence)")
+                        if _is_set_by_env(f"{key}.{nested_key}"):
                             continue
                         setattr(group_obj, nested_key, nested_value)
                 continue
@@ -978,10 +982,7 @@ class Config(BaseSettings):
             parts = key.split(".")
             if len(parts) == 1:
                 if hasattr(self, key) and not key.startswith("_"):
-                    # Check if env var is set for this key
-                    env_var = ENV_VAR_MAPPING.get(key)
-                    if env_var and os.environ.get(env_var):
-                        logger.debug(f"Skipping {key} from file (env var {env_var} takes precedence)")
+                    if _is_set_by_env(key):
                         continue
                     setattr(self, key, value)
             elif len(parts) == 2:
@@ -989,10 +990,7 @@ class Config(BaseSettings):
                 if hasattr(self, group):
                     group_obj = getattr(self, group)
                     if hasattr(group_obj, attr):
-                        # Check if env var is set for this key
-                        env_var = ENV_VAR_MAPPING.get(key)
-                        if env_var and os.environ.get(env_var):
-                            logger.debug(f"Skipping {key} from file (env var {env_var} takes precedence)")
+                        if _is_set_by_env(key):
                             continue
                         setattr(group_obj, attr, value)
             elif len(parts) == 3:
@@ -1314,6 +1312,61 @@ class Config(BaseSettings):
             return self[key]
         except KeyError:
             return default
+
+
+def _env_var_mapping() -> dict[str, str]:
+    """
+    Map each setting's dot-notation key to the environment variable that sets it.
+
+    The names are read from the settings models, so a new setting is covered
+    as soon as it is declared: the field's ``validation_alias`` if it has one,
+    otherwise its model's ``env_prefix`` followed by the field name. A model
+    without an ``env_prefix`` (``connection``, ``display``) contributes only
+    its aliased fields. ``stores`` is left out because ``DJ_STORES`` is applied
+    after the config file, by ``Config._apply_stores_env``.
+
+    Returns
+    -------
+    dict[str, str]
+        Environment variable name (upper case) by setting key.
+    """
+
+    def env_var(model: type[BaseSettings], name: str) -> str | None:
+        alias = model.model_fields[name].validation_alias
+        if isinstance(alias, str):
+            return alias.upper()
+        prefix = model.model_config.get("env_prefix") or ""
+        return f"{prefix}{name}".upper() if prefix else None
+
+    mapping: dict[str, str] = {}
+    for name, field in Config.model_fields.items():
+        if name == "stores":
+            continue
+        group = field.annotation
+        if isinstance(group, type) and issubclass(group, BaseSettings):
+            names = {f"{name}.{attr}": env_var(group, attr) for attr in group.model_fields}
+        else:
+            names = {name: env_var(Config, name)}
+        mapping.update({key: var for key, var in names.items() if var})
+    return mapping
+
+
+# Environment variable for each setting. Environment variables take precedence
+# over config file values; see ``Config._update_from_flat_dict``.
+ENV_VAR_MAPPING = _env_var_mapping()
+
+
+def _is_set_by_env(key: str) -> bool:
+    """
+    Return True if the environment variable for setting ``key`` is set.
+
+    The config file skips such a setting, so the environment keeps precedence.
+    """
+    env_var = ENV_VAR_MAPPING.get(key)
+    if env_var and os.environ.get(env_var):
+        logger.debug(f"Skipping {key} from file (env var {env_var} takes precedence)")
+        return True
+    return False
 
 
 def _create_config() -> Config:

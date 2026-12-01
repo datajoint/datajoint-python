@@ -1218,13 +1218,22 @@ class QueryExpression:
         result = self.make_subquery() if self._top else copy.copy(self)
         if not result._distinct:
             # Without DISTINCT, the query returns one row per row of its FROM/WHERE: count them.
-            # Counting distinct primary keys would be redundant, and fails without a primary key.
+            # The primary key already identifies the rows, so counting distinct keys is redundant.
+            # Without a primary key (a table created outside DataJoint), rows need not be unique,
+            # and a projection onto no attributes returns one empty row per row: count them too.
             query = f"SELECT count(*) FROM {result.from_clause()}{result.where_clause()}"
             return result.connection.query(query).fetchone()[0]
+        adapter = result.connection.adapter
+        if not result.primary_key:
+            if not result.heading.names:
+                # Deduplicated, with no attributes at all (``dj.U() & table``): at most one row
+                return int(bool(result))
+            # Deduplicated, with attributes (``(dj.U() & table).proj(one="1")``): count its rows
+            alias = adapter.quote_identifier(f"${next(self._subquery_alias_count):x}")
+            return result.connection.query(f"SELECT count(*) FROM ({result.make_sql()}) {alias}").fetchone()[0]
         has_left_join = any(is_left for is_left, _ in result._joins)
 
         # Build COUNT query - PostgreSQL requires different syntax for multi-column DISTINCT
-        adapter = result.connection.adapter
         if has_left_join or len(result.primary_key) > 1:
             # Use subquery with DISTINCT for multi-column primary keys (backend-agnostic)
             fields = result.heading.as_sql(result.primary_key, include_aliases=False, adapter=adapter)
@@ -1423,43 +1432,40 @@ class Aggregation(QueryExpression):
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
         fields = self.heading.as_sql(fields or self.heading.names, adapter=adapter)
-        assert self._grouping_attributes or not self.restriction
-        # GROUP BY already returns one row per primary key, also when the aggregation is built
-        # from a table without one. DISTINCT is needed only where dj.U & aggregation sets it.
+        # GROUP BY already returns one row per primary key; DISTINCT is needed only when
+        # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
+        # Without grouping attributes (``dj.U().aggr(...)``), the whole input is one group.
+        group_by = (
+            " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes))
+            if self._grouping_attributes
+            else ""
+        )
+        conditions = ")AND(".join(str(s) for s in self.restriction)
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
-        use_subquery_for_having = adapter.backend == "postgresql" and self.restriction and self._grouping_attributes
-
-        if use_subquery_for_having:
+        if adapter.backend == "postgresql" and self.restriction:
             # Generate inner query without HAVING
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",
                 fields=fields,
                 from_=self.from_clause(),
                 where=self.where_clause(),
-                group_by=" GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes)),
+                group_by=group_by,
             )
             # Wrap in subquery with WHERE for the HAVING conditions
             subquery_alias = adapter.quote_identifier(f"_aggr{next(self._subquery_alias_count)}")
-            outer_where = " WHERE (%s)" % ")AND(".join(self.restriction)
-            return f"SELECT * FROM ({inner_sql}) AS {subquery_alias}{outer_where}{self.sorting_clauses()}"
+            return f"SELECT * FROM ({inner_sql}) AS {subquery_alias} WHERE ({conditions}){self.sorting_clauses()}"
         else:
-            # MySQL path: use HAVING directly
-            return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{sorting}".format(
+            # MySQL path: use HAVING directly, which MySQL also accepts without GROUP BY
+            return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(
                 distinct="DISTINCT " if distinct else "",
                 fields=fields,
                 from_=self.from_clause(),
                 where=self.where_clause(),
-                group_by=(
-                    ""
-                    if not self.primary_key
-                    else (
-                        " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes))
-                        + ("" if not self.restriction else " HAVING (%s)" % ")AND(".join(self.restriction))
-                    )
-                ),
+                group_by=group_by,
+                having=f" HAVING ({conditions})" if self.restriction else "",
                 sorting=self.sorting_clauses(),
             )
 
@@ -1647,8 +1653,17 @@ class U:
         if missing:
             raise DataJointError(f"Attributes {missing} not found in the group expression.")
 
-        if group._distinct or group._top is not None:
-            group = group.make_subquery()  # deduplicate or apply the limit before GROUP BY
+        # The aggregation below is built from the group's tables, joins and WHERE conditions.
+        # Those describe a table, a join, or a restriction of these completely. Any other group
+        # is a subquery, so that its own GROUP BY, HAVING, UNION, computed attributes,
+        # DISTINCT (dj.U(...) & expr), or ORDER BY/LIMIT (dj.Top) apply before this GROUP BY.
+        if (
+            isinstance(group, (Aggregation, Union))
+            or group.heading.new_attributes
+            or group._distinct
+            or group._top is not None
+        ):
+            group = group.make_subquery()
 
         # Create Aggregation directly without join - just group by U's primary key
         result = Aggregation()
