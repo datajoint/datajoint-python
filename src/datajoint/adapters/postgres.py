@@ -242,13 +242,17 @@ class PostgreSQLAdapter(DatabaseAdapter):
         bool
             True if connection is alive.
         """
+        if connection.closed:
+            return False
         try:
             cursor = connection.cursor()
             cursor.execute("SELECT 1")
             cursor.close()
             return True
-        except Exception:
-            return False
+        except Exception as error:
+            # In a failed transaction the server answers every statement with
+            # in_failed_sql_transaction (25P02), which shows the connection is alive.
+            return getattr(error, "pgcode", None) == "25P02"
 
     def get_connection_id(self, connection: Any) -> int:
         """

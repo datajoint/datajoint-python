@@ -278,7 +278,9 @@ class Connection:
             return
         if use_tls is True and isinstance(current, dict):
             return
-        if self.in_transaction:
+        # The recorded flag, not in_transaction: a transaction lost with a connection
+        # found dead must still block the reconnect, which would continue it in autocommit.
+        if self._in_transaction:
             raise errors.DataJointError("Cannot change use_tls of a connection during a transaction.")
         logger.info("Reconnecting with use_tls=%r (connection was made with use_tls=%r).", use_tls, current)
         self.close()
@@ -395,10 +397,11 @@ class Connection:
 
         Raises
         ------
-        Exception
-            If the connection is closed.
+        LostConnectionError
+            If the server does not respond: the connection was closed or lost.
         """
-        self.adapter.ping(self._conn)
+        if not self.adapter.ping(self._conn):
+            raise errors.LostConnectionError("The database server did not respond to a ping.")
 
     @property
     def is_connected(self) -> bool:
@@ -528,8 +531,9 @@ class Connection:
         bool
             True if a transaction is in progress.
         """
-        self._in_transaction = self._in_transaction and self.is_connected
-        return self._in_transaction
+        # No ping here: a transaction lost with its connection must stay recorded
+        # until the next query, which then raises instead of reconnecting silently.
+        return self._in_transaction and not self._is_closed
 
     def start_transaction(self) -> None:
         """
