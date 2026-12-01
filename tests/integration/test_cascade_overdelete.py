@@ -391,6 +391,29 @@ def test_cascade_string_restriction_projects_through_parent(schema_by_backend, f
     assert Child.to_arrays("subject").tolist() == ["z"]
 
 
+def test_cascade_string_seed_with_backslash_before_quote(schema_by_backend):
+    """A string seed whose literal has a backslash before a quote is read correctly
+    (the condition's own rows) and is not copied to the child (every child of the
+    selected parents, whatever the child's own ``notes``)."""
+    Parent, Child = _string_seed_schema(schema_by_backend)
+    a = "a\\'b"
+    _insert_string_seed_rows(Parent, Child, a)
+
+    adapter = Parent.connection.adapter
+    condition = f"subject = {adapter.quote_string(a)} OR ({adapter.quote_identifier('notes')} = '1' AND subject = 'w')"
+    seed = Parent & condition
+    assert sorted(seed.to_arrays("subject").tolist()) == sorted([a, "w"])
+    assert not seed._restriction_attributes_exact
+
+    counts = dj.Diagram.cascade(seed).counts()
+    assert counts[Parent.full_table_name] == 2
+    assert counts[Child.full_table_name] == 3
+
+    seed.delete(prompt=False)
+    assert Parent.to_arrays("subject").tolist() == ["z"]
+    assert Child.to_arrays("subject").tolist() == ["z"]
+
+
 def test_cascade_dict_restriction_is_copied_to_child(schema_by_backend):
     """A dict restriction names its attributes exactly, so the child receives
     the parent's condition itself rather than a projection of the parent."""
