@@ -586,3 +586,39 @@ def test_decimal_with_modifiers(schema_any):
     # the modified decimal must be recognized as numeric, not fall through as unsupported
     assert Proportion.heading["on_proportion"].numeric
     Proportion.drop_quick()
+
+
+def test_describe_string_defaults(schema_any):
+    """String defaults round-trip through describe() on both backends (#1725)."""
+
+    @schema_any
+    class StringDefaults(dj.Manual):
+        definition = """
+        d_id : int32
+        ---
+        empty = '' : varchar(16)
+        word = 'abc' : varchar(16)
+        quote = "it's" : varchar(16)
+        """
+
+    try:
+        assert StringDefaults.heading["empty"].default == '""'
+        assert StringDefaults.heading["word"].default == '"abc"'
+        assert StringDefaults.heading["quote"].default == '"it\'s"'
+
+        described = StringDefaults.describe()
+
+        @schema_any
+        class StringDefaultsCopy(dj.Manual):
+            definition = described
+
+        try:
+            assert StringDefaultsCopy.heading["empty"].default == '""'
+            assert StringDefaultsCopy.heading["word"].default == '"abc"'
+            assert StringDefaultsCopy.heading["quote"].default == '"it\'s"'
+            StringDefaultsCopy.insert1({"d_id": 1})
+            assert StringDefaultsCopy.fetch1() == {"d_id": 1, "empty": "", "word": "abc", "quote": "it's"}
+        finally:
+            StringDefaultsCopy.drop_quick()
+    finally:
+        StringDefaults.drop_quick()

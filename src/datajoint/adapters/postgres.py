@@ -26,6 +26,35 @@ logger = logging.getLogger(__name__.split(".")[0])
 # use_tls dict keys (PyMySQL ssl names, as for MySQL) → libpq connection parameters
 _LIBPQ_TLS_KEYS = {"ca": "sslrootcert", "cert": "sslcert", "key": "sslkey", "password": "sslpassword"}
 
+# PostgreSQL reports string defaults from information_schema.columns.column_default
+# as single-quoted literals with a type cast, e.g. "'abc'::character varying" or
+# "'M'::\"schema\".\"enum_1234\"".
+_PG_IDENT = r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+_PG_TYPMOD = r"\(\d+(?:,\s*\d+)?\)"
+_PG_TYPE = (
+    rf"(?:{_PG_IDENT}\.)?{_PG_IDENT}"
+    rf"(?:{_PG_TYPMOD})?"
+    rf"(?:\s+(?i:varying|precision|(?:with|without)\s+time\s+zone))?"
+    rf"(?:{_PG_TYPMOD})?"
+    rf"(?:\[\])*"
+)
+_PG_STRING_DEFAULT_RE = re.compile(rf"^'((?:''|[^'])*)'(?:::{_PG_TYPE})*\Z", re.DOTALL)
+
+
+def _parse_column_default(default: str | None) -> str | None:
+    """
+    Unwrap a PostgreSQL single-quoted string literal default (with optional type cast).
+
+    Expressions such as ``CURRENT_TIMESTAMP`` or ``nextval(...)`` and non-string
+    defaults are returned unchanged.
+    """
+    if not isinstance(default, str):
+        return default
+    match = _PG_STRING_DEFAULT_RE.match(default)
+    if match is None:
+        return default
+    return match.group(1).replace("''", "'")
+
 
 def _tls_rejected(error: Exception) -> bool:
     """
@@ -1078,7 +1107,7 @@ class PostgreSQLAdapter(DatabaseAdapter):
             "name": row["column_name"],
             "type": data_type,
             "nullable": row["is_nullable"] == "YES",
-            "default": row["column_default"],
+            "default": _parse_column_default(row["column_default"]),
             "comment": row.get("column_comment"),  # Retrieved via col_description()
             "key": "",  # PostgreSQL key info retrieved separately
             "extra": "",  # PostgreSQL doesn't have auto_increment in same way
