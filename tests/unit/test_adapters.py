@@ -634,3 +634,49 @@ class TestMySQLErrorTranslation:
         result = adapter.translate_error(mysql_error)
 
         assert isinstance(result, errors.AccessError)
+
+
+class TestPostgreSQLLostConnectionTranslation:
+    """psycopg2 reports a lost connection without a SQLSTATE (#1776)."""
+
+    @pytest.fixture
+    def psycopg2(self):
+        return pytest.importorskip("psycopg2")
+
+    @pytest.mark.parametrize(
+        "error_class, message",
+        [
+            ("OperationalError", "server closed the connection unexpectedly"),
+            ("InterfaceError", "connection already closed"),
+        ],
+    )
+    def test_lost_connection(self, psycopg2, error_class, message):
+        from datajoint import errors
+
+        result = PostgreSQLAdapter().translate_error(getattr(psycopg2, error_class)(message))
+        assert isinstance(result, errors.LostConnectionError)
+        assert message in str(result)
+
+    @pytest.mark.parametrize("pgcode", ["57P01", "57P02", "57P05", "25P03"])
+    def test_server_ended_session(self, pgcode):
+        from datajoint import errors
+
+        class ServerError(Exception):
+            pass
+
+        error = ServerError("terminating connection")
+        error.pgcode = pgcode
+        assert isinstance(PostgreSQLAdapter().translate_error(error), errors.LostConnectionError)
+
+    def test_other_error_without_sqlstate_unchanged(self, psycopg2):
+        error = psycopg2.ProgrammingError("can't execute an empty query")
+        assert PostgreSQLAdapter().translate_error(error) is error
+
+    def test_no_cursor_on_closed_connection(self, psycopg2):
+        from datajoint import errors
+
+        class Closed:
+            closed = 1
+
+        with pytest.raises(errors.LostConnectionError):
+            PostgreSQLAdapter().get_cursor(Closed())
