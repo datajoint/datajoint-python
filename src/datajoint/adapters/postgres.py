@@ -293,6 +293,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
         """
         import psycopg2.extras
 
+        if connection.closed:
+            # psycopg2 refuses to open a cursor on a closed connection
+            raise errors.LostConnectionError("The connection is closed.")
         if as_dict:
             return connection.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         return connection.cursor()
@@ -1458,6 +1461,11 @@ class PostgreSQLAdapter(DatabaseAdapter):
         Exception
             DataJoint exception or original error.
         """
+        # The client reports a lost connection without a SQLSTATE: the server closed it
+        # (OperationalError) or it is already closed on this side (InterfaceError).
+        if client is not None and isinstance(error, (client.OperationalError, client.InterfaceError)) and error.pgcode is None:
+            return errors.LostConnectionError(str(error))
+
         if not hasattr(error, "pgcode"):
             return error
 
@@ -1487,7 +1495,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
             # Connection errors
             case "08006" | "08003" | "08000":  # connection_failure
                 return errors.LostConnectionError(str(error))
-            case "57P01":  # admin_shutdown
+            case "57P01" | "57P02" | "57P05" | "25P03":
+                # The server ended the session: admin_shutdown, crash_shutdown,
+                # idle_session_timeout, idle_in_transaction_session_timeout
                 return errors.LostConnectionError(str(error))
 
             # Access errors
