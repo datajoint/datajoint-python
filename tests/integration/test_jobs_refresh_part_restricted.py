@@ -10,6 +10,7 @@ every pass. The cleanup now negates ``key_source`` only as a ``SELECT DISTINCT``
 derived table, which MySQL computes once with the plan ``key_source`` gets on its own.
 """
 
+import re
 import time
 from datetime import datetime
 
@@ -248,23 +249,24 @@ def test_refresh_master_with_two_parts(one_master):
 
 
 def _negated_subqueries(sql):
-    """The text of every ``NOT IN (...)`` subquery in ``sql``."""
+    """The text of every ``NOT IN (...)`` or ``NOT EXISTS (...)`` subquery in ``sql``.
+
+    Both forms are matched: #1663 (v2.4) negates with ``NOT EXISTS``.
+    """
     found = []
     lowered = sql.lower()
-    pos = lowered.find("not in (")
-    while pos >= 0:
-        start = pos + len("not in (")
-        depth, end = 1, start
+    for match in re.finditer(r"\bnot\s+(?:in|exists)\s*\(", lowered):
+        start = end = match.end()
+        depth = 1
         while depth and end < len(sql):
             depth += {"(": 1, ")": -1}.get(sql[end], 0)
             end += 1
         found.append(lowered[start:end])
-        pos = lowered.find("not in (", start)
     return found
 
 
 def test_refresh_negates_key_source_only_as_a_derived_table(one_master, monkeypatch):
-    """Every NOT IN that mentions the part tables reaches them through a SELECT DISTINCT derived table."""
+    """Every NOT IN or NOT EXISTS that mentions the part tables reaches them through a SELECT DISTINCT derived table."""
     Master, Summary = one_master
     parts = [Master.PartA.table_name.lower(), Master.PartB.table_name.lower()]
     with dj.config.override(jobs={"keep_completed": True}):
