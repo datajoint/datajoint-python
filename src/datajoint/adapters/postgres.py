@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import logging
 import re
+import socket
+import struct
+from time import monotonic
 from typing import Any
 
 try:
@@ -19,7 +22,7 @@ except ImportError:
     sql = None  # type: ignore
 
 from .. import errors
-from .base import DatabaseAdapter
+from .base import DatabaseAdapter, check_tls_keys
 
 logger = logging.getLogger(__name__.split(".")[0])
 
@@ -43,6 +46,35 @@ def _tls_rejected(error: Exception) -> bool:
     return "pg_hba.conf" in message and ("SSL encryption" in message or "SSL on" in message)
 
 
+# Seconds; also the time budget of the SSLRequest check when connect_timeout is 0 (no limit)
+_DEFAULT_CONNECT_TIMEOUT = 10
+
+# SSLRequest message of the PostgreSQL protocol: length 8, request code 80877103
+_SSL_REQUEST = struct.pack("!ii", 8, 80877103)
+
+
+def _server_refuses_ssl(host: str, port: int | None, timeout: float) -> bool:
+    """
+    Ask the server whether it supports SSL, as libpq does before it connects.
+
+    Sends an SSLRequest and reads the one-byte answer: ``N`` means the server
+    does not support SSL. Unlike the error message, the answer does not depend
+    on the language of the client or the server. Nothing else is sent, so no
+    credentials leave the client. Any other answer, a failure to connect within
+    ``timeout`` seconds, or a host that is not a single TCP host (a Unix socket
+    directory or a list of hosts) gives False. With no time left
+    (``timeout <= 0``), nothing is sent and the answer is False.
+    """
+    if not host or host.startswith("/") or "," in host or timeout <= 0:
+        return False
+    try:
+        with socket.create_connection((host, port or 5432), timeout=timeout) as sock:
+            sock.sendall(_SSL_REQUEST)
+            return sock.recv(1) == b"N"
+    except OSError:
+        return False
+
+
 def _libpq_tls_params(use_tls: dict) -> dict[str, Any]:
     """
     Map a ``use_tls`` dict to libpq SSL connection parameters.
@@ -51,6 +83,7 @@ def _libpq_tls_params(use_tls: dict) -> dict[str, Any]:
     ``verify-full`` (certificate and host name), or ``verify-ca`` when
     ``check_hostname`` is False. Without ``ca``, sslmode is ``require``.
     """
+    check_tls_keys(use_tls)
     params = {_LIBPQ_TLS_KEYS[k]: v for k, v in use_tls.items() if k in _LIBPQ_TLS_KEYS and v is not None}
     supported = set(_LIBPQ_TLS_KEYS)
     if "sslrootcert" in params:
@@ -144,10 +177,17 @@ class PostgreSQLAdapter(DatabaseAdapter):
               True: 'require'. False: 'disable'.
               None: 'require', then 'disable' only if the server does not support
               SSL or pg_hba.conf does not accept SSL connections from this client.
+              Whether the server supports SSL is asked in the protocol, so it is
+              recognized in any language; the pg_hba.conf refusal is recognized
+              from its English message only. The question gets only what is left
+              of connect_timeout after the first attempt, and none when that
+              attempt timed out.
               dict: ``ca``, ``cert``, ``key``, ``password`` map to sslrootcert,
               sslcert, sslkey, sslpassword; sslmode is 'verify-full' with ``ca``
               ('verify-ca' if ``check_hostname`` is False), otherwise 'require'.
-            - connect_timeout: Connection timeout in seconds
+              Keys that apply to MySQL only are ignored with a warning; an
+              unknown key raises DataJointError.
+            - connect_timeout: Connection timeout in seconds (default 10)
 
         Returns
         -------
@@ -155,7 +195,7 @@ class PostgreSQLAdapter(DatabaseAdapter):
             PostgreSQL connection object.
         """
         dbname = kwargs.get("dbname", "postgres")  # Default to postgres database
-        connect_timeout = kwargs.get("connect_timeout", 10)
+        connect_timeout = kwargs.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT)
 
         # Handle use_tls parameter (from DataJoint Connection)
         # Convert to PostgreSQL's sslmode
@@ -188,10 +228,19 @@ class PostgreSQLAdapter(DatabaseAdapter):
             connect_timeout=connect_timeout,
             **tls_params,
         )
+        started = monotonic()
         try:
             conn = client.connect(sslmode=sslmode, **params)
         except client.OperationalError as error:
-            if "sslmode" in kwargs or use_tls is not None or not _tls_rejected(error):
+            if "sslmode" in kwargs or use_tls is not None:
+                raise
+            # The SSLRequest check gets only what is left of connect_timeout, so
+            # it ends by connect_timeout after the first attempt started. A first
+            # attempt that used it all did not reach the server: the check is
+            # skipped, and a host that cannot be reached fails as fast as with
+            # an explicit use_tls.
+            remaining = float(connect_timeout or _DEFAULT_CONNECT_TIMEOUT) - (monotonic() - started)
+            if not (_tls_rejected(error) or _server_refuses_ssl(host, port, remaining)):
                 raise
             logger.debug("Connecting without SSL: %s", str(error).strip())
             conn = client.connect(sslmode="disable", **params)
@@ -347,11 +396,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
 
     def get_master_table_name(self, part_table: str) -> str | None:
         """Extract master table name from part table (PostgreSQL double-quote format)."""
-        import re
+        from ..dependencies import extract_master
 
-        # PostgreSQL format: "schema"."master__part"
-        match = re.match(r'(?P<master>"\w+"."#?\w+)__\w+"', part_table)
-        return match["master"] + '"' if match else None
+        return extract_master(part_table)
 
     @property
     def parameter_placeholder(self) -> str:
@@ -859,52 +906,59 @@ class PostgreSQLAdapter(DatabaseAdapter):
             f"ORDER BY c.ordinal_position"
         )
 
+    # Key and constraint queries read the system catalogs (pg_constraint,
+    # pg_attribute) rather than information_schema. information_schema hides
+    # constraints on tables where the current user holds only SELECT, so a
+    # read-only login would see no primary keys and no foreign keys. The
+    # catalogs are readable by every login.
+
     def get_primary_key_sql(self, schema_name: str, table_name: str) -> str:
-        """Query to get primary key columns."""
+        """Query to get primary key columns, in key order."""
         return (
-            f"SELECT column_name FROM information_schema.key_column_usage "
-            f"WHERE table_schema = {self.quote_string(schema_name)} "
-            f"AND table_name = {self.quote_string(table_name)} "
-            f"AND constraint_name IN ("
-            f"  SELECT constraint_name FROM information_schema.table_constraints "
-            f"  WHERE table_schema = {self.quote_string(schema_name)} "
-            f"  AND table_name = {self.quote_string(table_name)} "
-            f"  AND constraint_type = 'PRIMARY KEY'"
-            f") "
-            f"ORDER BY ordinal_position"
+            f"SELECT a.attname AS column_name "
+            f"FROM pg_constraint c "
+            f"JOIN pg_class cl ON c.conrelid = cl.oid "
+            f"JOIN pg_namespace ns ON cl.relnamespace = ns.oid "
+            f"CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS cols(conkey, ord) "
+            f"JOIN pg_attribute a ON a.attrelid = cl.oid AND a.attnum = cols.conkey "
+            f"WHERE c.contype = 'p' "
+            f"AND ns.nspname = {self.quote_string(schema_name)} "
+            f"AND cl.relname = {self.quote_string(table_name)} "
+            f"ORDER BY cols.ord"
         )
 
     def get_foreign_keys_sql(self, schema_name: str, table_name: str) -> str:
         """Query to get foreign key constraints."""
         return (
-            f"SELECT kcu.constraint_name, kcu.column_name, "
-            f"ccu.table_name AS foreign_table_name, ccu.column_name AS foreign_column_name "
-            f"FROM information_schema.key_column_usage AS kcu "
-            f"JOIN information_schema.constraint_column_usage AS ccu "
-            f"  ON kcu.constraint_name = ccu.constraint_name "
-            f"WHERE kcu.table_schema = {self.quote_string(schema_name)} "
-            f"AND kcu.table_name = {self.quote_string(table_name)} "
-            f"AND kcu.constraint_name IN ("
-            f"  SELECT constraint_name FROM information_schema.table_constraints "
-            f"  WHERE table_schema = {self.quote_string(schema_name)} "
-            f"  AND table_name = {self.quote_string(table_name)} "
-            f"  AND constraint_type = 'FOREIGN KEY'"
-            f") "
-            f"ORDER BY kcu.constraint_name, kcu.ordinal_position"
+            f"SELECT c.conname AS constraint_name, a1.attname AS column_name, "
+            f"cl2.relname AS foreign_table_name, a2.attname AS foreign_column_name "
+            f"FROM pg_constraint c "
+            f"JOIN pg_class cl1 ON c.conrelid = cl1.oid "
+            f"JOIN pg_namespace ns1 ON cl1.relnamespace = ns1.oid "
+            f"JOIN pg_class cl2 ON c.confrelid = cl2.oid "
+            f"CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS cols(conkey, confkey, ord) "
+            f"JOIN pg_attribute a1 ON a1.attrelid = cl1.oid AND a1.attnum = cols.conkey "
+            f"JOIN pg_attribute a2 ON a2.attrelid = cl2.oid AND a2.attnum = cols.confkey "
+            f"WHERE c.contype = 'f' "
+            f"AND ns1.nspname = {self.quote_string(schema_name)} "
+            f"AND cl1.relname = {self.quote_string(table_name)} "
+            f"ORDER BY c.conname, cols.ord"
         )
 
     def load_primary_keys_sql(self, schemas_list: str, like_pattern: str) -> str:
         """Query to load all primary key columns across schemas."""
-        tab_expr = "'\"' || kcu.table_schema || '\".\"' || kcu.table_name || '\"'"
+        tab_expr = "'\"' || ns.nspname || '\".\"' || cl.relname || '\"'"
         return (
-            f"SELECT {tab_expr} as tab, kcu.column_name "
-            f"FROM information_schema.key_column_usage kcu "
-            f"JOIN information_schema.table_constraints tc "
-            f"ON kcu.constraint_name = tc.constraint_name "
-            f"AND kcu.table_schema = tc.table_schema "
-            f"WHERE kcu.table_name NOT LIKE {like_pattern} "
-            f"AND kcu.table_schema in ({schemas_list}) "
-            f"AND tc.constraint_type = 'PRIMARY KEY'"
+            f"SELECT {tab_expr} as tab, a.attname as column_name "
+            f"FROM pg_constraint c "
+            f"JOIN pg_class cl ON c.conrelid = cl.oid "
+            f"JOIN pg_namespace ns ON cl.relnamespace = ns.oid "
+            f"CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS cols(conkey, ord) "
+            f"JOIN pg_attribute a ON a.attrelid = cl.oid AND a.attnum = cols.conkey "
+            f"WHERE c.contype = 'p' "
+            f"AND cl.relname NOT LIKE {like_pattern} "
+            f"AND ns.nspname in ({schemas_list}) "
+            f"ORDER BY ns.nspname, cl.relname, cols.ord"
         )
 
     def load_foreign_keys_sql(self, schemas_list: str, like_pattern: str) -> str:

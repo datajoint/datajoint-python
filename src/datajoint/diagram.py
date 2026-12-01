@@ -484,6 +484,12 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             New Diagram with cascade restrictions applied, trimmed to
             the seed table and its affected descendants.
 
+        Raises
+        ------
+        DataJointError
+            With ``part_integrity="enforce"``, if the cascade reaches a part
+            row whose master row it does not also reach.
+
         Examples
         --------
         >>> # Preview cascade impact across all downstream schemas
@@ -538,7 +544,57 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         result.remove_nodes_from(set(result.nodes()) - keep)
         result.nodes_to_show &= keep
         result._expanded_nodes &= keep
+
+        if part_integrity == "enforce":
+            result._enforce_part_integrity(node)
         return result
+
+    def _enforce_part_integrity(self, seed):
+        """
+        Refuse a cascade that reaches a part row without its master row.
+
+        For each part table in the cascade, the reached part rows whose master
+        row is not also reached are ``part - master.proj()``, or all reached
+        part rows when the master is not in the cascade. Any such row means the
+        delete would keep a master row but remove some of its parts.
+
+        A part other than the seed that is reached only through its own
+        ``-> master`` reference holds only rows of reached master rows, so it
+        is not queried.
+
+        Parameters
+        ----------
+        seed : str
+            Full table name of the cascade's seed table.
+
+        Raises
+        ------
+        DataJointError
+            If any reached part row's master row is not reached.
+        """
+        masters = {}
+        for node in topo_sort(self):
+            master = extract_master(node)
+            if not master or node not in self.nodes_to_show:
+                continue
+            if node != seed and all(
+                parent == master and not props.get("aliased", False) for parent, _, props in self.in_edges(node, data=True)
+            ):
+                continue
+            orphans = self._restricted_table(node)
+            if master in self.nodes_to_show:
+                if master not in masters:
+                    masters[master] = self._restricted_table(master).proj()
+                orphans = orphans - masters[master]
+            if orphans:
+                from .table import FreeTable
+
+                count = len(FreeTable(self._connection, master).proj() & orphans)
+                raise DataJointError(
+                    f"Attempt to delete part table {node} before its master {master}: "
+                    f"{count} master row(s) would be kept while losing part rows. "
+                    f"Delete from the master first, or use part_integrity='ignore' or 'cascade'."
+                )
 
     @classmethod
     def trace(cls, table_expr):
@@ -1291,8 +1347,12 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         # primary-key attribute of their own beyond what they inherit through
         # foreign keys. These are drawn with an underlined label. ("Schema
         # dimension" / "axis" is the documented term for such a table.)
-        # Filter nodes_to_show to only include nodes that exist in the graph
-        valid_nodes = self.nodes_to_show.intersection(set(self.nodes()))
+        # Filter nodes_to_show to only include nodes that exist in the graph.
+        # Sorted, because the rendered output follows this order: table names
+        # are strings, whose hashes are salted per process, so iterating the set
+        # would emit nodes, edges and clusters in a different order on every
+        # run (#1551).
+        valid_nodes = sorted(self.nodes_to_show.intersection(set(self.nodes())))
         for name in valid_nodes:
             foreign_attributes = set(
                 attr for p in self.in_edges(name, data=True) for attr in p[2]["attr_map"] if p[2]["primary"]
@@ -1300,12 +1360,25 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             self.nodes[name]["introduces_dimension"] = (
                 "primary_key" in self.nodes[name] and foreign_attributes < self.nodes[name]["primary_key"]
             )
-        # construct subgraph and rename nodes to class names. A MultiDiGraph is
-        # used so parallel FKs between the same pair of tables (e.g. a renamed
-        # FK alongside a direct one) survive to the renderer as distinct edges.
-        # Subgraph a plain MultiDiGraph copy — subgraphing/copying Diagram itself
-        # would try to instantiate Diagram() (which requires a `source`).
-        graph = nx.MultiDiGraph(nx.MultiDiGraph(self).subgraph(valid_nodes))
+        # Construct the drawing graph and rename nodes to class names. A
+        # MultiDiGraph is used so parallel FKs between the same pair of tables
+        # (e.g. a renamed FK alongside a direct one) survive to the renderer as
+        # distinct edges. It is built here in sorted order rather than with
+        # subgraph(): a subgraph view holding fewer than half of the nodes
+        # iterates them in set order. to_pydot() writes every node attribute
+        # into the dot source with str(), so the primary-key set is stored sorted.
+        graph = nx.MultiDiGraph()
+        for name in valid_nodes:
+            attrs = dict(self.nodes[name])
+            if "primary_key" in attrs:
+                attrs["primary_key"] = sorted(attrs["primary_key"])
+            graph.add_node(name, **attrs)
+        graph.add_edges_from(
+            sorted(
+                ((u, v, k, d) for u, v, k, d in self.edges(valid_nodes, keys=True, data=True) if v in graph),
+                key=lambda edge: (edge[0], edge[1], str(edge[2])),
+            )
+        )
         nx.set_node_attributes(graph, name="node_type", values={n: _get_tier(n) for n in graph})
         # relabel nodes to class names
         mapping = {node: lookup_class_name(node, self.context) or node for node in graph.nodes()}
@@ -1355,7 +1428,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
 
         # Group collapsed nodes by schema
         collapsed_by_schema = {}  # schema_name -> list of class_names
-        for class_name in nodes_to_collapse:
+        for class_name in sorted(nodes_to_collapse):
             full_name = class_to_full.get(class_name)
             if full_name:
                 schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
@@ -1591,7 +1664,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         schema_map = {}  # class_name -> schema_name
         schema_modules = {}  # schema_name -> set of module names
 
-        for full_name in self.nodes_to_show:
+        for full_name in sorted(self.nodes_to_show):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
                 class_name = lookup_class_name(full_name, self.context) or full_name
@@ -1835,9 +1908,11 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                     fontname=fontname,  # the node font, not Graphviz's Times default
                 )
                 node_by_name = {n.get_name().strip('"'): n for n in nodes}
-                # masters in this schema that have at least one part present
+                # masters in this schema that have at least one part present,
+                # in sorted order so the entity clusters are emitted in a fixed
+                # order (#1551)
                 masters_here = {}
-                for pn in part_names:
+                for pn in sorted(part_names):
                     mn = part_master[pn]
                     if pn in node_by_name and mn in node_by_name:
                         masters_here.setdefault(mn, []).append(pn)
@@ -1961,7 +2036,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         schema_map = {}  # class_name -> schema_name
         schema_modules = {}  # schema_name -> set of module names
 
-        for full_name in self.nodes_to_show:
+        for full_name in sorted(self.nodes_to_show):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
                 class_name = lookup_class_name(full_name, self.context) or full_name
