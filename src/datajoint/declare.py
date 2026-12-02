@@ -1370,8 +1370,6 @@ def compile_attribute(
         else:
             match["default"] = "NOT NULL"
 
-    match["comment"] = match["comment"].replace('"', '\\"')  # escape double quotes in comment
-
     if match["comment"].startswith(":"):
         raise DataJointError('An attribute comment must not start with a colon in comment "{comment}"'.format(**match))
     renamed_from = _renamed_from(match["comment"])

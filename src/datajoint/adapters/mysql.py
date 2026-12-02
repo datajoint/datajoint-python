@@ -361,6 +361,37 @@ class MySQLAdapter(DatabaseAdapter):
         escaped = client.converters.escape_string(value).replace("\\'", "''")
         return f"'{escaped}'"
 
+    def quote_comment(self, comment: str) -> str:
+        """
+        Quote a table or column comment as a double-quoted MySQL string literal.
+
+        Comments are written in double quotes, as DataJoint has always written
+        them. Only two characters are escaped: a backslash is doubled, and a
+        double quote is doubled (``""``) rather than escaped with a backslash, so
+        the comment is stored as written. Under NO_BACKSLASH_ESCAPES, MySQL reads
+        a backslash literally, so a comment with a backslash is stored with each
+        backslash doubled; every other character is still stored as written.
+        Single quotes, which the ``:type:`` marker of an enum attribute contains,
+        are left as they are.
+
+        Parameters
+        ----------
+        comment : str
+            Comment text as declared.
+
+        Returns
+        -------
+        str
+            Quoted and escaped string literal.
+
+        Examples
+        --------
+        >>> adapter.quote_comment('a "b" c')
+        '"a ""b"" c"'
+        """
+        escaped = comment.replace("\\", "\\\\").replace('"', '""')
+        return f'"{escaped}"'
+
     def get_master_table_name(self, part_table: str) -> str | None:
         """Extract master table name from part table (MySQL backtick format)."""
         from ..dependencies import extract_master
@@ -546,7 +577,7 @@ class MySQLAdapter(DatabaseAdapter):
             col_type = col["type"]
             nullable = "NULL" if col.get("nullable", False) else "NOT NULL"
             default = f" DEFAULT {col['default']}" if "default" in col else ""
-            col_comment = f" COMMENT {self.quote_string(col['comment'])}" if "comment" in col else ""
+            col_comment = f" COMMENT {self.quote_comment(col['comment'])}" if "comment" in col else ""
             lines.append(f"{col_name} {col_type} {nullable}{default}{col_comment}")
 
         # Primary key
@@ -570,7 +601,7 @@ class MySQLAdapter(DatabaseAdapter):
 
         # Assemble CREATE TABLE
         table_def = ",\n  ".join(lines)
-        comment_clause = f" COMMENT={self.quote_string(comment)}" if comment else ""
+        comment_clause = f" COMMENT={self.quote_comment(comment)}" if comment else ""
         return f"CREATE TABLE IF NOT EXISTS {table_name} (\n  {table_def}\n) ENGINE=InnoDB{comment_clause}"
 
     def drop_table_sql(self, table_name: str, if_exists: bool = True) -> str:
@@ -667,7 +698,7 @@ class MySQLAdapter(DatabaseAdapter):
             after = "" if change["after"] is None else f"AFTER {self.quote_identifier(change['after'])}"
             clauses.append(f"{command} {change['new']['sql']} {after}")
         if table_comment is not None:
-            clauses.append(f'COMMENT="{table_comment}"')
+            clauses.append(f"COMMENT={self.quote_comment(table_comment)}")
         return [f"ALTER TABLE {full_table_name}\n\t" + ",\n\t".join(clauses)] if clauses else []
 
     def add_comment_sql(
@@ -1144,7 +1175,7 @@ class MySQLAdapter(DatabaseAdapter):
         elif not nullable:
             parts.append("NOT NULL")
         if comment:
-            parts.append(f'COMMENT "{comment}"')
+            parts.append(f"COMMENT {self.quote_comment(comment)}")
         return " ".join(parts)
 
     def table_options_clause(self, comment: str | None = None) -> str:
@@ -1160,7 +1191,7 @@ class MySQLAdapter(DatabaseAdapter):
         """
         clause = "ENGINE=InnoDB"
         if comment:
-            clause += f', COMMENT "{comment}"'
+            clause += f", COMMENT {self.quote_comment(comment)}"
         return clause
 
     def table_comment_ddl(self, full_table_name: str, comment: str) -> str | None:
