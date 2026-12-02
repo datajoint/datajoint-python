@@ -109,6 +109,18 @@ class TestStorePathConfinement:
         assert backend._path_in_location(inside) == "data/inside.txt"
         assert backend._path_in_location(str(store) + "-sibling/sibling.txt") is None
 
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows case-insensitive file paths")
+    def test_file_store_accepts_mixed_case_absolute_path_inside_location(self, layout):
+        """A differently cased absolute path must still be confined to the same Windows directory."""
+        root, store, _ = layout
+        backend = StorageBackend({"protocol": "file", "location": str(store)})
+        inside = (store / "data" / "inside.txt").as_posix().swapcase()
+        outside = (root / "outside.txt").as_posix().swapcase()
+
+        assert backend.get_buffer(inside) == b"inside"
+        with pytest.raises(DataJointError, match="outside the store location"):
+            backend._full_path(outside)
+
     @pytest.mark.parametrize("path", ["data/inside.txt", "./data/inside.txt", "data//inside.txt", ""])
     def test_file_store_accepts_relative_paths_inside(self, layout, path):
         _, store, _ = layout
