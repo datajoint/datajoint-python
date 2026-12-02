@@ -188,7 +188,13 @@ def _seed_restriction(table_expr):
     if table_expr._top is not None or any(
         _has_subquery(c, table_expr.connection.adapter.backend) for c in table_expr.restriction
     ):
-        return AndList([table_expr.keys()]), set(table_expr.primary_key), True
+        # A projection may rename primary-key attributes (``T.proj(sid="subject")``).
+        # The keys must name the table's own columns: a key that names no column
+        # of the table is no condition at all, and would select every row.
+        heading = table_expr.heading
+        names = {k: heading[k].original_name for k in table_expr.primary_key}
+        keys = [{names[k]: v for k, v in key.items()} for key in table_expr.keys()]
+        return AndList([keys]), set(names.values()), True
     # The seed's conditions are compiled SQL, with each % already escaped as %%
     # for the driver. The traversal applies them again through restrict(), which
     # escapes again, so the escape is undone here.
