@@ -220,3 +220,84 @@ def test_alter_unresolved_parent(pipeline):
     """
     with pytest.raises(dj.DataJointError, match="could not be resolved"):
         pipeline.Measurement.alter(prompt=False, context={})
+
+
+
+def test_alter_existing_table_with_legacy_primary_key_default(schema_by_backend):
+    """A stored key default must not block alteration of a secondary attribute (#1712)."""
+
+    @schema_by_backend
+    class LegacyAlter(dj.Manual):
+        definition = """
+        probe_id : int32
+        ---
+        label : varchar(16)
+        """
+
+    connection = schema_by_backend.connection
+    key = connection.adapter.quote_identifier("probe_id")
+    connection.query(f"ALTER TABLE {LegacyAlter.full_table_name} ALTER COLUMN {key} SET DEFAULT 1")
+
+    # Current class definitions may omit a default already stored in the catalog.
+    LegacyAlter.definition = """
+    probe_id : int32
+    ---
+    label : varchar(16)
+    note = "added" : varchar(32)
+    """
+    LegacyAlter.alter(prompt=False)
+
+    assert "note" in LegacyAlter.heading.secondary_attributes
+    LegacyAlter.insert1({"probe_id": 2, "label": "existing", "note": "works"})
+    assert (LegacyAlter & {"probe_id": 2}).fetch1("note") == "works"
+
+
+def test_lineage_repair_preserves_existing_legacy_key_default(schema_by_backend):
+    """Redeclaring an existing table must repair missing lineage despite its old key default."""
+    from datajoint.lineage import delete_table_lineages, get_lineage
+
+    @schema_by_backend
+    class LegacyLineage(dj.Manual):
+        definition = """
+        probe_id : int32
+        ---
+        label : varchar(16)
+        """
+
+    conn = schema_by_backend.connection
+    key = conn.adapter.quote_identifier("probe_id")
+    conn.query(f"ALTER TABLE {LegacyLineage.full_table_name} ALTER COLUMN {key} SET DEFAULT 1")
+
+    # Simulate a legacy class and a missing lineage record.
+    LegacyLineage.definition = """
+    probe_id=1 : int32
+    ---
+    label : varchar(16)
+    """
+    delete_table_lineages(conn, schema_by_backend.database, LegacyLineage.table_name)
+    assert get_lineage(conn, schema_by_backend.database, LegacyLineage.table_name, "probe_id") is None
+
+    schema_by_backend(LegacyLineage)
+    assert get_lineage(conn, schema_by_backend.database, LegacyLineage.table_name, "probe_id") == (
+        f"{schema_by_backend.database}.{LegacyLineage.table_name}.probe_id"
+    )
+
+
+def test_generated_timestamp_primary_key_inserts_distinct_rows(schema_by_backend):
+    """CURRENT_TIMESTAMP(3) is generated per insert on both database backends."""
+
+    @schema_by_backend
+    class TimestampKey(dj.Manual):
+        definition = """
+        created_at=CURRENT_TIMESTAMP(3) : datetime(3)
+        ---
+        label : varchar(16)
+        """
+
+    TimestampKey.insert1({"label": "first"})
+    time.sleep(0.025)
+    TimestampKey.insert1({"label": "second"})
+
+    timestamps = TimestampKey.fetch("created_at")
+    assert len(timestamps) == 2
+    assert len(set(timestamps)) == 2

@@ -585,7 +585,13 @@ def _tier_attributes(table_name: str | None, config) -> tuple[str, ...]:
 
 
 def prepare_declare(
-    definition: str, context: dict, adapter, *, table_name: str | None = None, config=None
+    definition: str,
+    context: dict,
+    adapter,
+    *,
+    table_name: str | None = None,
+    config=None,
+    enforce_primary_key_defaults: bool = True,
 ) -> tuple[str, list[str], list[str], list[str], list[str], list[str], dict[str, tuple[str, str]], dict[str, str]]:
     """
     Parse a table definition into its components.
@@ -610,6 +616,9 @@ def prepare_declare(
         declares them.
     config : Config, optional
         Read for ``jobs.add_job_metadata`` and ``provenance.capture``.
+    enforce_primary_key_defaults : bool, optional
+        Reject constant key defaults for new tables. Disable when parsing
+        an already existing table's definition for alter or lineage repair.
 
     Returns
     -------
@@ -644,7 +653,13 @@ def prepare_declare(
 
     def add_attribute(line: str, in_key: bool, *, platform_singleton: bool = False) -> None:
         name, sql, store, comment = compile_attribute(
-            line, in_key, foreign_key_sql, context, adapter, platform_singleton=platform_singleton
+            line,
+            in_key,
+            foreign_key_sql,
+            context,
+            adapter,
+            platform_singleton=platform_singleton,
+            enforce_primary_key_defaults=enforce_primary_key_defaults,
         )
         if store:
             external_stores.append(store)
@@ -740,7 +755,13 @@ def prepare_declare(
 
 
 def declare(
-    full_table_name: str, definition: str, context: dict, adapter, *, config=None
+    full_table_name: str,
+    definition: str,
+    context: dict,
+    adapter,
+    *,
+    config=None,
+    enforce_primary_key_defaults: bool = True,
 ) -> tuple[str, list[str], list[str], dict[str, tuple[str, str]], list[str], list[str]]:
     r"""
     Parse a definition and generate SQL CREATE TABLE statement.
@@ -799,7 +820,14 @@ def declare(
         external_stores,
         fk_attribute_map,
         column_comments,
-    ) = prepare_declare(definition, context, adapter, table_name=table_name, config=config)
+    ) = prepare_declare(
+        definition,
+        context,
+        adapter,
+        table_name=table_name,
+        config=config,
+        enforce_primary_key_defaults=enforce_primary_key_defaults,
+    )
 
     pre_ddl = []  # DDL to run BEFORE CREATE TABLE (e.g., CREATE TYPE for enums)
     post_ddl = []  # DDL to run AFTER CREATE TABLE (e.g., COMMENT ON)
@@ -1016,7 +1044,7 @@ def alter(
         external_stores,
         _fk_attribute_map,
         column_comments,
-    ) = prepare_declare(definition, context, adapter)
+    ) = prepare_declare(definition, context, adapter, enforce_primary_key_defaults=False)
 
     # prepare_declare registers backend types (PostgreSQL enums) on the adapter
     # as a side effect, so each parse must be drained separately to tell the two
@@ -1032,7 +1060,7 @@ def alter(
         external_stores_,
         _fk_attribute_map_,
         _column_comments_,
-    ) = prepare_declare(old_definition, context, adapter)
+    ) = prepare_declare(old_definition, context, adapter, enforce_primary_key_defaults=False)
 
     # Whatever the old definition registered already exists in the database, so
     # only the difference needs creating. Draining both also leaves nothing
@@ -1194,7 +1222,14 @@ def substitute_special_type(match: dict, category: str, foreign_key_sql: list[st
 
 
 def compile_attribute(
-    line: str, in_key: bool, foreign_key_sql: list[str], context: dict, adapter, *, platform_singleton: bool = False
+    line: str,
+    in_key: bool,
+    foreign_key_sql: list[str],
+    context: dict,
+    adapter,
+    *,
+    platform_singleton: bool = False,
+    enforce_primary_key_defaults: bool = True,
 ) -> tuple[str, str, str | None, str | None]:
     """
     Convert an attribute definition from DataJoint format to SQL.
@@ -1213,6 +1248,8 @@ def compile_attribute(
         Database adapter for backend-specific SQL generation.
     platform_singleton : bool, optional
         Allow the framework-generated singleton key's fixed default; never set for user attributes.
+    enforce_primary_key_defaults : bool, optional
+        Enforce the new-table rule. Disable when reading existing table definitions.
 
     Returns
     -------
@@ -1254,10 +1291,11 @@ def compile_attribute(
 
             # Key values must be supplied or generated on insertion, not copied
             # from a constant default that would give multiple rows the same key.
-            if in_key and base_val != "CURRENT_TIMESTAMP" and not (platform_singleton and line == SINGLETON_DEFINITION):
+            if enforce_primary_key_defaults and in_key and base_val != "CURRENT_TIMESTAMP" and not platform_singleton:
                 raise DataJointError(
                     f"Primary key attribute {match['name']!r} cannot have a constant default. "
-                    "Remove the default from its declaration."
+                    "Supply the key when inserting, use CURRENT_TIMESTAMP for a generated key, "
+                    "or declare an empty primary key for a one-row table."
                 )
 
             if base_val in CONSTANT_LITERALS:

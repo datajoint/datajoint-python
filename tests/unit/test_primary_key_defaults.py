@@ -72,3 +72,16 @@ def test_singleton_literal_is_not_exempt_outside_framework_path(adapter_type):
             context={},
             adapter=adapter_type(),
         )
+
+
+@pytest.mark.parametrize("adapter_type", [MySQLAdapter, PostgreSQLAdapter], ids=["mysql", "postgresql"])
+def test_existing_table_definition_with_constant_key_default_can_be_parsed(adapter_type):
+    """Existing defaults must remain readable by ALTER and lineage repair."""
+    _, keys, attributes, *_ = prepare_declare(
+        "probe_id=1 : int32\n---\nlabel : varchar(16)",
+        {},
+        adapter_type(),
+        enforce_primary_key_defaults=False,
+    )
+    assert keys == ["probe_id"]
+    assert any("DEFAULT" in attribute for attribute in attributes)
