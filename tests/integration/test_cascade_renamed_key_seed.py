@@ -56,6 +56,21 @@ SEEDS = {
 }
 
 
+def test_renamed_key_seed_restricted_by_subquery(parent_child):
+    """A seed restricted by another query takes the keys path without dj.Top."""
+    Parent, Child = parent_child
+    seed = (Parent & (Child & {"subject": "a"}).proj()).proj(sid="subject")
+    assert seed._top is None
+    assert len(seed) == 1
+
+    counts = dj.Diagram.cascade(seed).counts()
+    assert sorted(counts.values()) == [1, 1], counts
+
+    seed.delete(prompt=False)
+    assert sorted(Parent.to_arrays("subject").tolist()) == ["w", "z"]
+    assert len(Child()) == 2
+
+
 @pytest.mark.parametrize("seed_name", list(SEEDS))
 def test_renamed_key_seed_selects_only_its_rows(parent_child, seed_name):
     Parent, Child = parent_child
