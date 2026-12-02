@@ -58,6 +58,9 @@ def _ref_collector(rows=None, get_table_error=None):
     collector.store = "st"
     collector.config = MagicMock()
     collector._default_store = None
+    # The default section prefixes, as __init__ sets them (not the root-level layout)
+    collector._hash_prefix = "_hash"
+    collector._schema_prefix = "_schema"
     collector._scan_errors = []
     return collector
 
@@ -110,6 +113,13 @@ class TestReferenceScanErrors:
 
         assert collector.schema_references() == set()
         assert collector._scan_errors == ["schema_references(s.t): table gone"]
+
+    def test_filepath_references_label(self):
+        """A failed <filepath@> scan is reported under its own label."""
+        collector = _ref_collector(get_table_error=RuntimeError("table gone"))
+
+        assert collector.filepath_references() == set()
+        assert collector._scan_errors == ["filepath_references(s.t): table gone"]
 
     def test_list_tables_error_recorded_and_scan_continues(self):
         """A schema whose tables cannot be listed is recorded; the other
