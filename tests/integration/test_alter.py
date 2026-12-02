@@ -222,7 +222,6 @@ def test_alter_unresolved_parent(pipeline):
         pipeline.Measurement.alter(prompt=False, context={})
 
 
-
 def test_alter_existing_table_with_legacy_primary_key_default(schema_by_backend):
     """A stored key default must not block alteration of a secondary attribute (#1712)."""
 
