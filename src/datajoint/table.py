@@ -1165,7 +1165,8 @@ class Table(QueryExpression):
             part_integrity: Policy for master-part integrity. One of:
                 - ``"enforce"`` (default): Error if parts would be deleted without masters.
                 - ``"ignore"``: Allow deleting parts without masters (breaks integrity).
-                - ``"cascade"``: Also delete masters when parts are deleted (maintains integrity).
+                - ``"cascade"``: Also delete the master row of every deleted part row, with all of
+                  that master's parts and dependents (maintains integrity).
 
         Returns:
             Number of deleted rows (excluding those from dependent tables).
