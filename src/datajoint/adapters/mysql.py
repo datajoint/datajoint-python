@@ -577,7 +577,7 @@ class MySQLAdapter(DatabaseAdapter):
             col_type = col["type"]
             nullable = "NULL" if col.get("nullable", False) else "NOT NULL"
             default = f" DEFAULT {col['default']}" if "default" in col else ""
-            col_comment = f" COMMENT {self.quote_string(col['comment'])}" if "comment" in col else ""
+            col_comment = f" COMMENT {self.quote_comment(col['comment'])}" if "comment" in col else ""
             lines.append(f"{col_name} {col_type} {nullable}{default}{col_comment}")
 
         # Primary key
@@ -601,7 +601,7 @@ class MySQLAdapter(DatabaseAdapter):
 
         # Assemble CREATE TABLE
         table_def = ",\n  ".join(lines)
-        comment_clause = f" COMMENT={self.quote_string(comment)}" if comment else ""
+        comment_clause = f" COMMENT={self.quote_comment(comment)}" if comment else ""
         return f"CREATE TABLE IF NOT EXISTS {table_name} (\n  {table_def}\n) ENGINE=InnoDB{comment_clause}"
 
     def drop_table_sql(self, table_name: str, if_exists: bool = True) -> str:

@@ -122,6 +122,22 @@ def test_mysql_comment_sql(mysql):
     assert sql == "`status` enum('active', 'retired') NOT NULL COMMENT \":enum('active', 'retired'):status\""
 
 
+@pytest.mark.parametrize("comment", COMMENTS)
+def test_mysql_create_table_sql_quotes_comments(mysql, comment):
+    """create_table_sql writes column and table comments the way quote_comment does."""
+    sql = mysql.create_table_sql(
+        "`s`.`t`",
+        [{"name": "note", "type": "varchar(16)", "nullable": False, "comment": comment}],
+        ["note"],
+        [],
+        [],
+        comment=comment,
+    )
+    quoted = mysql.quote_comment(comment)
+    assert f"COMMENT {quoted}" in sql
+    assert sql.endswith(f"COMMENT={quoted}")
+
+
 @pytest.mark.parametrize("standard_conforming_strings", [True, False], ids=["standard", "backslash_escapes"])
 @pytest.mark.parametrize("comment", COMMENTS)
 def test_postgres_column_comment(postgres, comment, standard_conforming_strings):
