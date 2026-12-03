@@ -237,6 +237,10 @@ def test_alter_existing_table_with_legacy_primary_key_default(schema_by_backend)
     key = connection.adapter.quote_identifier("probe_id")
     connection.query(f"ALTER TABLE {LegacyAlter.full_table_name} ALTER COLUMN {key} SET DEFAULT 1")
 
+    # Reload the heading after out-of-band DDL so alter() reads the real catalog default.
+    LegacyAlter._heading = dj.heading.Heading(table_info=LegacyAlter.heading.table_info)
+    assert "probe_id=" in LegacyAlter.describe(context={})
+
     # Current class definitions may omit a default already stored in the catalog.
     LegacyAlter.definition = """
     probe_id : int32

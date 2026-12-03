@@ -12,6 +12,29 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any
 
+from ..errors import DataJointError
+
+# Keys accepted in a ``use_tls`` dict, for every backend (PyMySQL ``ssl`` names)
+TLS_KEYS = ("ca", "capath", "cert", "key", "password", "cipher", "check_hostname", "verify_mode")
+
+
+def check_tls_keys(use_tls: dict) -> None:
+    """
+    Raise if a ``use_tls`` dict has a key that DataJoint does not know.
+
+    A misspelled key (for example ``ssl_ca`` for ``ca``) would otherwise be
+    ignored, and the connection would run without the intended certificate
+    check.
+
+    Raises
+    ------
+    DataJointError
+        If ``use_tls`` has a key not in :data:`TLS_KEYS`.
+    """
+    unknown = sorted(repr(k) for k in use_tls if k not in TLS_KEYS)
+    if unknown:
+        raise DataJointError(f"Unknown use_tls key(s): {', '.join(unknown)}. Accepted keys: {', '.join(TLS_KEYS)}.")
+
 
 class DatabaseAdapter(ABC):
     """
@@ -208,6 +231,27 @@ class DatabaseAdapter(ABC):
             Quoted string literal with proper escaping.
         """
         ...
+
+    def quote_comment(self, comment: str) -> str:
+        """
+        Quote a table or column comment as a string literal for this backend.
+
+        The comment is stored exactly as given: quotes and backslashes in it are
+        part of the comment and cannot end the literal. One exception: on MySQL
+        with NO_BACKSLASH_ESCAPES set, each backslash is stored doubled (see
+        ``MySQLAdapter.quote_comment``).
+
+        Parameters
+        ----------
+        comment : str
+            Comment text as declared, including any ``:type:`` marker.
+
+        Returns
+        -------
+        str
+            Quoted string literal.
+        """
+        return self.quote_string(comment)
 
     @abstractmethod
     def get_master_table_name(self, part_table: str) -> str | None:
@@ -440,6 +484,46 @@ class DatabaseAdapter(ABC):
         ...
 
     @abstractmethod
+    def alter_table_ddl(
+        self,
+        full_table_name: str,
+        drop: list[str],
+        changes: list[dict[str, Any]],
+        table_comment: str | None = None,
+    ) -> list[str]:
+        """
+        Generate the statements that apply ``Table.alter()`` changes.
+
+        Parameters
+        ----------
+        full_table_name : str
+            Quoted name of the table.
+        drop : list[str]
+            Names of the attributes to drop.
+        changes : list[dict]
+            Attributes to add or change, in declaration order. Each has keys
+            ``new`` and ``old`` (the parts of the column after and before the
+            change, ``old`` None for an added column), ``renamed_from`` (the
+            name in a rename marker, or None) and ``after`` (the attribute to
+            place it after, or None). The parts are dicts with keys ``name``,
+            ``type``, ``nullable``, ``default`` (an SQL expression or None),
+            ``comment`` and ``sql`` (the compiled column declaration).
+        table_comment : str, optional
+            The new table comment, or None when it is unchanged.
+
+        Returns
+        -------
+        list[str]
+            Statements to run in order; empty when there is nothing to change.
+
+        Raises
+        ------
+        DataJointError
+            If the backend cannot convert an attribute to its new type.
+        """
+        ...
+
+    @abstractmethod
     def add_comment_sql(
         self,
         object_type: str,
@@ -653,6 +737,22 @@ class DatabaseAdapter(ABC):
             True for MySQL, False for PostgreSQL.
         """
         return True  # Default for MySQL, override in PostgreSQL
+
+    @property
+    def supports_transactional_ddl(self) -> bool:
+        """
+        Whether DDL statements can run inside a transaction and roll back.
+
+        MySQL commits implicitly before and after each DDL statement.
+        PostgreSQL runs DDL inside transactions, so a change made of several
+        statements can be applied completely or not at all.
+
+        Returns
+        -------
+        bool
+            False for MySQL, True for PostgreSQL.
+        """
+        return False  # Default for MySQL, override in PostgreSQL
 
     @property
     def auto_indexes_foreign_keys(self) -> bool:
@@ -1016,7 +1116,10 @@ class DatabaseAdapter(ABC):
         Returns
         -------
         str
-            SQL query to get index definitions.
+            SQL query that returns one row per column of each secondary index
+            (the primary key left out), with the columns ``index_name``,
+            ``column_name`` (NULL for an expression), ``non_unique`` (0 or 1)
+            and ``seq_in_index`` (1-based). ``Heading`` reads these names.
         """
         ...
 
@@ -1240,7 +1343,7 @@ class DatabaseAdapter(ABC):
         default : str | None, optional
             Default value expression (e.g., 'NULL', '"value"', 'CURRENT_TIMESTAMP').
         comment : str | None, optional
-            Column comment.
+            Column comment as declared; quoted with ``quote_comment``.
 
         Returns
         -------
@@ -1262,7 +1365,7 @@ class DatabaseAdapter(ABC):
         Parameters
         ----------
         comment : str | None, optional
-            Table-level comment.
+            Table-level comment as declared; quoted with ``quote_comment``.
 
         Returns
         -------
@@ -1286,7 +1389,7 @@ class DatabaseAdapter(ABC):
         full_table_name : str
             Fully qualified table name (quoted).
         comment : str
-            Table comment.
+            Table comment as declared; quoted with ``quote_comment``.
 
         Returns
         -------
@@ -1312,7 +1415,7 @@ class DatabaseAdapter(ABC):
         column_name : str
             Column name (unquoted).
         comment : str
-            Column comment.
+            Column comment as declared; quoted with ``quote_comment``.
 
         Returns
         -------

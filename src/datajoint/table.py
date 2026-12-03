@@ -1,4 +1,5 @@
 import collections
+import contextlib
 import copy
 import csv
 import inspect
@@ -16,7 +17,7 @@ import pandas
 
 from . import provenance
 from .condition import make_condition
-from .declare import alter, declare
+from .declare import alter, declare, parse_foreign_key_reference
 from .dependencies import extract_master
 from .errors import (
     AccessError,
@@ -333,6 +334,13 @@ class Table(QueryExpression):
             Defaults to the table's declaration context, so the table alters the
             same way wherever this is called from; a table without one uses the
             caller's namespace.
+
+        Raises
+        ------
+        DataJointError
+            If called inside a transaction. On PostgreSQL, alter() runs its
+            statements in a transaction of its own, so that a failure in any of
+            them leaves the table as it was.
         """
         if self.connection.in_transaction:
             raise DataJointError("Cannot update table declaration inside a transaction, e.g. from inside a populate/make call")
@@ -343,13 +351,14 @@ class Table(QueryExpression):
             frame = inspect.currentframe().f_back
             context = dict(frame.f_globals, **frame.f_locals)
             del frame
-        old_definition = self.describe(context=context)
-        sql, _external_stores, pre_ddl, column_comments = alter(
+        old_definition = self._describe(context, strict=True)
+        adapter = self.connection.adapter
+        sql, _external_stores, pre_ddl = alter(
             self.definition,
             old_definition,
             context,
-            self.connection.adapter,
-            schema_name=self.database,
+            adapter,
+            full_table_name=self.full_table_name,
         )
         if not sql:
             if prompt:
@@ -357,14 +366,14 @@ class Table(QueryExpression):
         else:
             # Same two steps declare() performs on its own output: substitute the
             # adapter's schema placeholder, and issue any pre-DDL the attribute
-            # types depend on. The attribute SQL is joined in after the format
-            # call, so it never passes through str.format.
-            sql = _substitute_database(
-                "ALTER TABLE {tab}\n\t".format(tab=self.full_table_name) + ",\n\t".join(sql),
-                self.database,
-            )
-            if not prompt or user_choice(sql + "\n\nExecute?") == "yes":
+            # types depend on.
+            sql = [_substitute_database(statement, self.database) for statement in sql]
+            if not prompt or user_choice(";\n".join(sql) + "\n\nExecute?") == "yes":
                 try:
+                    # The pre-DDL runs before the transaction below: an error
+                    # inside it, such as a type that already exists, would abort
+                    # the transaction on PostgreSQL. A type created here for an
+                    # alter that then fails stays in the schema, unused.
                     for ddl in pre_ddl:
                         try:
                             self.connection.query(_substitute_database(ddl, self.database))
@@ -374,15 +383,11 @@ class Table(QueryExpression):
                             # type may already exist. Logged rather than dropped:
                             # a genuine failure surfaces on the ALTER below.
                             logger.debug("pre-DDL skipped (%s): %s", error, ddl)
-                    self.connection.query(sql)
-                    # Reapply comments. Where they are stored out of line they
-                    # carry the `:type:` prefix heading reads back as
-                    # original_type, without which describe() loses an added
-                    # attribute's declared type and cannot re-parse the table.
-                    for col_name, comment in column_comments.items():
-                        comment_ddl = self.connection.adapter.column_comment_ddl(self.full_table_name, col_name, comment)
-                        if comment_ddl:
-                            self.connection.query(_substitute_database(comment_ddl, self.database))
+                    # Where the change takes several statements (PostgreSQL), a
+                    # failure in any of them leaves the table as it was.
+                    with self.connection.transaction if adapter.supports_transactional_ddl else contextlib.nullcontext():
+                        for statement in sql:
+                            self.connection.query(statement)
                 except AccessError:
                     # skip if no create privilege
                     pass
@@ -730,7 +735,7 @@ class Table(QueryExpression):
                 if attr.uuid and not isinstance(value, uuid.UUID):
                     try:
                         uuid.UUID(value)
-                    except (AttributeError, ValueError):
+                    except (AttributeError, TypeError, ValueError):
                         errors.append((row_idx, name, f"Invalid UUID format: {value}"))
                         continue
 
@@ -1129,21 +1134,45 @@ class Table(QueryExpression):
         restrictions to all descendants, then deletes in reverse topological
         order (leaves first).
 
-        With ``safemode=True`` (the default), delete previews all affected
-        tables and row counts, executes within a transaction, and asks for
-        confirmation before committing. Declining rolls back all changes —
-        effectively a built-in dry run.
+        With ``prompt=True`` (the default while ``safemode=True``), delete logs
+        all affected tables and row counts, runs the deletes inside a
+        transaction, and then, if any rows matched, asks for confirmation
+        before committing: ``yes`` commits; ``no`` or Enter (the default) rolls
+        back; any other answer repeats the question. The transaction stays open
+        while the prompt waits, so other users' writes and schema changes on
+        the affected tables may wait until it is answered, and reads can queue
+        behind a waiting schema change. This mode is meant for interactive
+        development and prototyping, where holding the transaction open is not
+        critical.
 
-        To preview cascade impact without executing, use ``Diagram``::
+        In production, or on a database shared with other users, preview the
+        delete first, then delete without the prompt. The deletes then run in
+        a short transaction that commits as soon as they finish::
 
-            dj.Diagram.cascade(MyTable & restriction).counts()
+            restricted = MyTable & restriction
+            cascade = dj.Diagram.cascade(restricted)
+            cascade.counts()  # rows per affected table
+            restricted.delete(prompt=False)
+
+        The preview covers the same tables and restrictions as delete, as long
+        as both get the same ``part_integrity``, and reading it opens no
+        transaction. The ``part_integrity="enforce"`` check itself runs only in
+        delete. To see the rows themselves, iterate over the cascade: each
+        item is a table restricted to the rows that would be deleted, so
+        ``len()``, ``keys()`` and ``head()`` work on it. The preview holds no
+        locks, so rows can change before the delete runs.
 
         Args:
             transaction: If `True`, use of the entire delete becomes an atomic transaction.
                 This is the default and recommended behavior. Set to `False` if this delete is
-                nested within another transaction.
-            prompt: If `True`, show what will be deleted and ask for confirmation.
-                If `False`, delete without confirmation. Default is `dj.config['safemode']`.
+                nested within another transaction. With `transaction=False`, no confirmation
+                is asked, even when `prompt=True`, and delete does not roll back its own
+                deletes: an enclosing transaction, if any, decides whether they are committed.
+            prompt: If `True`, show what will be deleted and ask for confirmation before
+                committing, with the delete transaction held open until the answer; meant for
+                interactive use. If `False`, delete without confirmation and commit as soon as
+                the deletes finish (inside an open transaction, the delete joins it instead);
+                use this in production, after a preview. Default is `dj.config['safemode']`.
             part_integrity: Policy for master-part integrity. One of:
                 - ``"enforce"`` (default): Error if parts would be deleted without masters.
                 - ``"ignore"``: Allow deleting parts without masters (breaks integrity).
@@ -1153,7 +1182,8 @@ class Table(QueryExpression):
             Number of deleted rows (excluding those from dependent tables).
 
         Raises:
-            DataJointError: When deleting within an existing transaction.
+            DataJointError: When `prompt=True`, `transaction=True` and a transaction is already
+                open. With `prompt=False`, the delete joins the open transaction instead.
             DataJointError: Deleting a part table before its master (when part_integrity="enforce").
             ValueError: Invalid part_integrity value.
         """
@@ -1187,12 +1217,9 @@ class Table(QueryExpression):
 
         # Execute deletes in reverse topological order (leaves first)
         root_count = 0
-        deleted_tables = set()
         try:
             for ft in reversed(diagram):
                 count = ft.delete_quick(get_count=True)
-                if count > 0:
-                    deleted_tables.add(ft.full_table_name)
                 logger.info("Deleting {count} rows from {table}".format(count=count, table=ft.full_table_name))
                 if ft.full_table_name == self.full_table_name:
                     root_count = count
@@ -1211,20 +1238,11 @@ class Table(QueryExpression):
             if transaction:
                 conn.cancel_transaction()
             raise
-
-        # Post-check part_integrity="enforce": roll back if a part table
-        # had rows deleted without its master also having rows deleted.
-        if part_integrity == "enforce" and deleted_tables:
-            for table_name in deleted_tables:
-                master = extract_master(table_name)
-                if master and master not in deleted_tables:
-                    if transaction:
-                        conn.cancel_transaction()
-                    raise DataJointError(
-                        f"Attempt to delete part table {table_name} before "
-                        f"its master {master}. Delete from the master first, "
-                        f"or use part_integrity='ignore' or 'cascade'."
-                    )
+        except BaseException:
+            # KeyboardInterrupt (Ctrl-C) or SystemExit while deleting
+            if transaction:
+                _cancel_interrupted_transaction(conn)
+            raise
 
         # Confirm and commit
         if root_count == 0:
@@ -1235,9 +1253,26 @@ class Table(QueryExpression):
         elif not transaction:
             logger.info("Delete completed")
         else:
-            if not prompt or user_choice("Commit deletes?", default="no") == "yes":
+            try:
+                confirmed = not prompt or user_choice("Commit deletes?", default="no") == "yes"
+            except BaseException:
+                # Ctrl-C (KeyboardInterrupt) or end of input (EOFError) at the prompt:
+                # roll back, so the connection is not left inside the transaction
+                _cancel_interrupted_transaction(conn)
+                raise
+            if confirmed:
                 if transaction:
-                    conn.commit_transaction()
+                    try:
+                        conn.commit_transaction()
+                    except BaseException as error:
+                        # Ctrl-C or an error during COMMIT: the server may or may not
+                        # have committed, and the connection may be out of step with it
+                        logger.warning(
+                            f"Committing the deletes failed or was interrupted ({error!r}); "
+                            "the server may or may not have committed them. Closing the connection."
+                        )
+                        _discard_transaction(conn)
+                        raise
                 if prompt:
                     logger.info("Delete committed.")
             else:
@@ -1369,11 +1404,35 @@ class Table(QueryExpression):
         -------
         str
             The definition string for the table in DataJoint DDL format.
+
+        Warns
+        -----
+        UserWarning
+            If a projected foreign key attribute read from the database is not a
+            name a definition can hold, such as a column named ``a-b`` by SQL. The
+            name is written as is, and ``alter()`` refuses the table.
         """
         if context is None:
             frame = inspect.currentframe().f_back
             context = dict(frame.f_globals, **frame.f_locals)
             del frame
+        definition = self._describe(context)
+        if printout:
+            logger.info("\n" + definition)
+        return definition
+
+    def _describe(self, context, strict=False):
+        """
+        Write the definition for :meth:`describe` and :meth:`alter`.
+
+        A projected foreign key is written as ``Parent.proj(new="old")``: the old
+        names are quoted and the new names are not, since keyword names cannot be.
+        A new name that the foreign key parser does not read back as itself (a
+        column named ``a-b`` or ``x=1`` by SQL, for example) is written as is,
+        since no form of the reference holds it. ``alter()`` passes ``strict`` and
+        raises for such a name rather than parse a different definition;
+        ``describe()`` warns.
+        """
         if self.full_table_name not in self.connection.dependencies:
             self.connection.dependencies.load()
         parents = self.parents(foreign_key_info=True)
@@ -1382,6 +1441,7 @@ class Table(QueryExpression):
         definition = "# " + table_comment + "\n" if table_comment else ""
         attributes_thus_far = set()
         attributes_declared = set()
+        unreadable = []  # projected names written as is, which the parser does not read back
         indexes = self.heading.indexes.copy() if self.heading.indexes else {}
         for attr in self.heading.attributes.values():
             if in_key and not attr.in_key:
@@ -1419,7 +1479,13 @@ class Table(QueryExpression):
                                 class_name=_one_line(lookup_class_name(parent_name, context) or parent_name),
                             )
                         else:
-                            # projected foreign key
+                            # projected foreign key; the new names are written as is (the
+                            # referenced names are quoted); note those not read back as themselves
+                            unreadable.extend(
+                                new_name
+                                for new_name, ref in fk_props["attr_map"].items()
+                                if ref != new_name and not _is_projection_name(new_name)
+                            )
                             definition += "->{options} {class_name}.proj({proj_list})\n".format(
                                 options=options_str,
                                 class_name=_one_line(lookup_class_name(parent_name, context) or parent_name),
@@ -1446,8 +1512,20 @@ class Table(QueryExpression):
             definition += "{unique}INDEX ({attrs})\n".format(
                 unique="UNIQUE " if v["unique"] else "", attrs=", ".join(_one_line(a) for a in k)
             )
-        if printout:
-            logger.info("\n" + definition)
+        if unreadable:
+            names = ", ".join(repr(name) for name in unreadable)
+            if len(unreadable) == 1:
+                problem = f"the foreign key attribute {names} read from the database is not a name a definition can hold"
+            else:
+                problem = f"the foreign key attributes {names} read from the database are not names a definition can hold"
+            if strict:
+                raise DataJointError(f"Cannot alter {self.full_table_name}: {problem}.")
+            warnings.warn(
+                f"The definition of {self.full_table_name} cannot be read back: {problem}. "
+                "describe() writes such a name as is, and alter() refuses this table.",
+                UserWarning,
+                stacklevel=3,
+            )
         return definition
 
     # --- private helper functions ----
@@ -1548,7 +1626,7 @@ class Table(QueryExpression):
                 if not isinstance(value, uuid.UUID):
                     try:
                         value = uuid.UUID(value)
-                    except (AttributeError, ValueError):
+                    except (AttributeError, TypeError, ValueError):
                         raise DataJointError(f"badly formed UUID value {value} for attribute `{name}`")
                 value = value.bytes
             # JSON - serialize to string
@@ -1677,6 +1755,39 @@ class Table(QueryExpression):
         return row_to_insert
 
 
+def _cancel_interrupted_transaction(conn):
+    """
+    Roll back the transaction that ``delete()`` opened, after an interruption.
+
+    If the rollback fails, as it can when Ctrl-C stopped a query partway, or is
+    itself interrupted, the connection is closed instead: the server then
+    discards the transaction. Either way the connection is left outside any
+    transaction, and the original interruption is what the caller sees.
+    """
+    try:
+        conn.cancel_transaction()
+    except BaseException as error:
+        logger.warning(f"Could not roll back the delete transaction ({error!r}); closing the connection.")
+        _discard_transaction(conn)
+
+
+def _discard_transaction(conn):
+    """
+    Close ``conn`` so that the server ends its open transaction, and mark the
+    connection as outside any transaction.
+
+    Without the reset, the next query would reconnect and then fail with
+    "Connection was lost during a transaction".
+    """
+    try:
+        conn.close()
+    except Exception as error:
+        # Already closed or broken: the server ends the transaction either way
+        logger.debug(f"Closing the connection failed ({error!r}).")
+    finally:
+        conn._in_transaction = False
+
+
 def _one_line(text):
     """Return ``text`` with line breaks replaced, so it stays on its line of a definition."""
     return re.sub(r"[\r\n]+", " ", text) if text else text
@@ -1685,6 +1796,22 @@ def _one_line(text):
 def _quoted(text):
     """Return ``text`` as a double-quoted string literal on one line."""
     return '"{}"'.format(_one_line(text).replace("\\", "\\\\").replace('"', '\\"'))
+
+
+def _is_projection_name(name):
+    """
+    Whether ``name``, written unquoted as a ``.proj()`` keyword argument, is parsed back as itself.
+
+    ``describe()`` writes a projected foreign key as ``Parent.proj(new="old")`` and
+    ``alter()`` reads it back with :func:`~datajoint.declare.parse_foreign_key_reference`.
+    Any name that parser reads back unchanged is accepted, Python keywords such as
+    ``class`` included.
+    """
+    try:
+        steps = parse_foreign_key_reference(f'Parent.proj({name}="")')
+    except (ValueError, SyntaxError):
+        return False
+    return steps == [("name", "Parent"), ("proj", [], {name: ""})]
 
 
 def lookup_class_name(name, context, depth=3):
