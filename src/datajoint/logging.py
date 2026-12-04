@@ -52,7 +52,13 @@ output_stream = sys.stderr if log_stream == "stderr" else sys.stdout
 stream_handler = logging.StreamHandler(output_stream)
 stream_handler.setFormatter(LevelAwareFormatter())
 
-logger.setLevel(level=log_level)
+# The allowed levels are checked when the settings load, which raise an error
+# naming DJ_LOG_LEVEL. Until then, a level that logging does not recognize
+# falls back to INFO, so that the settings report the error instead.
+try:
+    logger.setLevel(level=log_level)
+except ValueError:
+    logger.setLevel(logging.INFO)
 logger.handlers = [stream_handler]
 
 # NOTE: DataJoint intentionally does NOT install a process-wide sys.excepthook.

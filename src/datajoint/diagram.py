@@ -21,10 +21,11 @@ import inspect
 import io
 import logging
 import re
+import warnings
 
 import networkx as nx
 
-from .condition import AndList
+from .condition import AndList, quoted_identifiers, strip_literals
 from .dependencies import extract_master, topo_sort
 from .errors import DataJointError
 from .table import Table, lookup_class_name
@@ -155,18 +156,19 @@ def _adaptive_style_block() -> str:
     return "<style>\n@media (prefers-color-scheme: dark) {\n" + body + "\n}\n</style>"
 
 
-def _has_subquery(condition):
+def _has_subquery(condition, backend="mysql"):
     """Whether a compiled restriction condition contains a subquery."""
     if not isinstance(condition, str):
         return False
-    text = re.sub(r"(\\\")|(\\\')", "", condition)  # escaped quotes
-    text = re.sub(r"'[^']*'|\"[^\"]*\"|`[^`]*`", "", text)  # quoted text and identifiers
+    text = strip_literals(condition, backend)  # string literals, read with the backend's rules
+    text, _ = quoted_identifiers(text, backend)
     return re.search(r"\bselect\b", text, re.IGNORECASE) is not None
 
 
 def _seed_restriction(table_expr):
     """
-    Return a traversal seed's restriction and the attributes it names.
+    Return a traversal seed's restriction, the attributes it names, and
+    whether those attributes are known exactly.
 
     Two kinds of seed are replaced by the primary keys they select:
 
@@ -183,13 +185,21 @@ def _seed_restriction(table_expr):
     and sends them back as one condition, so a very large seed makes a large
     query; restrict by the keys in batches if that becomes a problem.
     """
-    if table_expr._top is not None or any(_has_subquery(c) for c in table_expr.restriction):
-        return AndList([table_expr.keys()]), set(table_expr.primary_key)
+    if table_expr._top is not None or any(
+        _has_subquery(c, table_expr.connection.adapter.backend) for c in table_expr.restriction
+    ):
+        # A projection may rename primary-key attributes (``T.proj(sid="subject")``).
+        # The keys must name the table's own columns: a key that names no column
+        # of the table is no condition at all, and would select every row.
+        heading = table_expr.heading
+        names = {k: heading[k].original_name for k in table_expr.primary_key}
+        keys = [{names[k]: v for k, v in key.items()} for key in table_expr.keys()]
+        return AndList([keys]), set(names.values()), True
     # The seed's conditions are compiled SQL, with each % already escaped as %%
     # for the driver. The traversal applies them again through restrict(), which
     # escapes again, so the escape is undone here.
     restriction = AndList(c.replace("%%", "%") if isinstance(c, str) else c for c in table_expr.restriction)
-    return restriction, set(table_expr.restriction_attributes)
+    return restriction, set(table_expr.restriction_attributes), table_expr._restriction_attributes_exact
 
 
 class Diagram(nx.MultiDiGraph):  # noqa: C901
@@ -254,6 +264,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             self._cascade_restrictions = {k: copy.copy(v) for k, v in source._cascade_restrictions.items()}
             self._restrict_conditions = {k: copy.copy(v) for k, v in source._restrict_conditions.items()}
             self._restriction_attrs = {k: set(v) for k, v in source._restriction_attrs.items()}
+            self._inexact_attrs = set(source._inexact_attrs)
             super().__init__(source)
             return
 
@@ -281,6 +292,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         self._cascade_restrictions = {}
         self._restrict_conditions = {}
         self._restriction_attrs = {}
+        self._inexact_attrs = set()  # nodes whose restriction may name attributes not in _restriction_attrs
 
         # Enumerate nodes from all the items in the list
         self.nodes_to_show = set()
@@ -482,6 +494,12 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             New Diagram with cascade restrictions applied, trimmed to
             the seed table and its affected descendants.
 
+        Raises
+        ------
+        DataJointError
+            With ``part_integrity="enforce"``, if the cascade reaches a part
+            row whose master row it does not also reach.
+
         Examples
         --------
         >>> # Preview cascade impact across all downstream schemas
@@ -505,6 +523,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         result._cascade_restrictions = {}
         result._restrict_conditions = {}
         result._restriction_attrs = {}
+        result._inexact_attrs = set()
 
         # Include seed + all descendants
         descendants = set(nx.descendants(result, node)) | {node}
@@ -512,9 +531,11 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         result._expanded_nodes = set(descendants)
 
         # Seed restriction
-        restriction, restriction_attrs = _seed_restriction(table_expr)
+        restriction, restriction_attrs, exact = _seed_restriction(table_expr)
         result._cascade_restrictions[node] = [restriction] if restriction else []
         result._restriction_attrs[node] = restriction_attrs
+        if not exact:
+            result._inexact_attrs.add(node)
 
         # Propagate downstream
         result._propagate_restrictions(node, mode="cascade", part_integrity=part_integrity)
@@ -536,7 +557,57 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         result.remove_nodes_from(set(result.nodes()) - keep)
         result.nodes_to_show &= keep
         result._expanded_nodes &= keep
+
+        if part_integrity == "enforce":
+            result._enforce_part_integrity(node)
         return result
+
+    def _enforce_part_integrity(self, seed):
+        """
+        Refuse a cascade that reaches a part row without its master row.
+
+        For each part table in the cascade, the reached part rows whose master
+        row is not also reached are ``part - master.proj()``, or all reached
+        part rows when the master is not in the cascade. Any such row means the
+        delete would keep a master row but remove some of its parts.
+
+        A part other than the seed that is reached only through its own
+        ``-> master`` reference holds only rows of reached master rows, so it
+        is not queried.
+
+        Parameters
+        ----------
+        seed : str
+            Full table name of the cascade's seed table.
+
+        Raises
+        ------
+        DataJointError
+            If any reached part row's master row is not reached.
+        """
+        masters = {}
+        for node in topo_sort(self):
+            master = extract_master(node)
+            if not master or node not in self.nodes_to_show:
+                continue
+            if node != seed and all(
+                parent == master and not props.get("aliased", False) for parent, _, props in self.in_edges(node, data=True)
+            ):
+                continue
+            orphans = self._restricted_table(node)
+            if master in self.nodes_to_show:
+                if master not in masters:
+                    masters[master] = self._restricted_table(master).proj()
+                orphans = orphans - masters[master]
+            if orphans:
+                from .table import FreeTable
+
+                count = len(FreeTable(self._connection, master).proj() & orphans)
+                raise DataJointError(
+                    f"Attempt to delete part table {node} before its master {master}: "
+                    f"{count} master row(s) would be kept while losing part rows. "
+                    f"Delete from the master first, or use part_integrity='ignore' or 'cascade'."
+                )
 
     @classmethod
     def trace(cls, table_expr):
@@ -590,6 +661,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         result._cascade_restrictions = {}  # trace uses cascade-shape storage (OR semantics)
         result._restrict_conditions = {}
         result._restriction_attrs = {}
+        result._inexact_attrs = set()
         result._mode = "trace"
 
         # Include seed + all ancestors
@@ -598,9 +670,11 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         result._expanded_nodes = set(ancestors)
 
         # Seed restriction
-        restriction, restriction_attrs = _seed_restriction(table_expr)
+        restriction, restriction_attrs, exact = _seed_restriction(table_expr)
         result._cascade_restrictions[node] = [restriction] if restriction else []
         result._restriction_attrs[node] = restriction_attrs
+        if not exact:
+            result._inexact_attrs.add(node)
 
         # Propagate upstream
         result._propagate_restrictions_upstream(node)
@@ -799,9 +873,11 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         if node not in result.nodes():
             raise DataJointError(f"Table {node} is not in the diagram.")
         # Seed restriction (AND accumulation)
-        restriction, restriction_attrs = _seed_restriction(table_expr)
+        restriction, restriction_attrs, exact = _seed_restriction(table_expr)
         result._restrict_conditions.setdefault(node, AndList()).extend(restriction)
         result._restriction_attrs.setdefault(node, set()).update(restriction_attrs)
+        if not exact:
+            result._inexact_attrs.add(node)
         # Propagate downstream
         result._propagate_restrictions(node, mode="restrict")
         return result
@@ -937,10 +1013,13 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         another foreign key would select child rows by that attribute instead
         of by the parent rows they reference. A secondary foreign key may be
         NULL, and then the child row references no parent row at all.
+        Copying also requires the restriction's attributes to be known exactly:
+        those of a string condition are parsed from its SQL text.
         """
         child_pk = self.nodes[child_node].get("primary_key", set())
+        exact = parent_ft.full_table_name not in self._inexact_attrs
 
-        if not aliased and parent_attrs and parent_attrs <= set(attr_map) <= child_pk:
+        if exact and not aliased and parent_attrs and parent_attrs <= set(attr_map) <= child_pk:
             # Rule 1: copy parent restriction directly
             parent_restr = restrictions.get(
                 parent_ft.full_table_name,
@@ -1001,11 +1080,13 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         ``copy_allowed=False`` disables Rule 1, so the parent is restricted to
         the rows that the restricted child rows actually reference. Copying
         the child's condition would also select parent rows that no child row
-        references.
+        references. Rule 1 also requires the child restriction's attributes to
+        be known exactly, as in the forward rule.
         """
         parent_pk = self.nodes[parent_node].get("primary_key", set())
+        exact = child_ft.full_table_name not in self._inexact_attrs
 
-        if copy_allowed and not aliased and child_attrs and child_attrs <= parent_pk:
+        if copy_allowed and exact and not aliased and child_attrs and child_attrs <= parent_pk:
             # Backward Rule 1: copy child restriction directly
             child_restr = restrictions.get(
                 child_ft.full_table_name,
@@ -1110,6 +1191,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             node: (
                 copy.copy(restrictions[node]) if node in restrictions else None,
                 set(self._restriction_attrs[node]) if node in self._restriction_attrs else None,
+                node in self._inexact_attrs,
             )
             for node in intermediates
         }
@@ -1166,8 +1248,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                     # included with zero matches in counts/iter.
                     restrictions[master_name] = [False]
                 self._restriction_attrs.setdefault(master_name, set())
+                self._inexact_attrs.discard(master_name)  # now a literal primary-key condition
 
-        for node, (restriction, attrs) in saved.items():
+        for node, (restriction, attrs, inexact) in saved.items():
             if restriction is None:
                 restrictions.pop(node, None)
             else:
@@ -1176,6 +1259,10 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                 self._restriction_attrs.pop(node, None)
             else:
                 self._restriction_attrs[node] = attrs
+            if inexact:
+                self._inexact_attrs.add(node)
+            else:
+                self._inexact_attrs.discard(node)
 
         return any_propagated
 
@@ -1266,6 +1353,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                 if len(result._restricted_table(node)) == 0:
                     result._restrict_conditions.pop(node)
                     result._restriction_attrs.pop(node, None)
+                    result._inexact_attrs.discard(node)
                     result.nodes_to_show.discard(node)
         else:
             # Unrestricted: check physical row counts
@@ -1289,8 +1377,12 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         # primary-key attribute of their own beyond what they inherit through
         # foreign keys. These are drawn with an underlined label. ("Schema
         # dimension" / "axis" is the documented term for such a table.)
-        # Filter nodes_to_show to only include nodes that exist in the graph
-        valid_nodes = self.nodes_to_show.intersection(set(self.nodes()))
+        # Filter nodes_to_show to only include nodes that exist in the graph.
+        # Sorted, because the rendered output follows this order: table names
+        # are strings, whose hashes are salted per process, so iterating the set
+        # would emit nodes, edges and clusters in a different order on every
+        # run (#1551).
+        valid_nodes = sorted(self.nodes_to_show.intersection(set(self.nodes())))
         for name in valid_nodes:
             foreign_attributes = set(
                 attr for p in self.in_edges(name, data=True) for attr in p[2]["attr_map"] if p[2]["primary"]
@@ -1298,12 +1390,25 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             self.nodes[name]["introduces_dimension"] = (
                 "primary_key" in self.nodes[name] and foreign_attributes < self.nodes[name]["primary_key"]
             )
-        # construct subgraph and rename nodes to class names. A MultiDiGraph is
-        # used so parallel FKs between the same pair of tables (e.g. a renamed
-        # FK alongside a direct one) survive to the renderer as distinct edges.
-        # Subgraph a plain MultiDiGraph copy — subgraphing/copying Diagram itself
-        # would try to instantiate Diagram() (which requires a `source`).
-        graph = nx.MultiDiGraph(nx.MultiDiGraph(self).subgraph(valid_nodes))
+        # Construct the drawing graph and rename nodes to class names. A
+        # MultiDiGraph is used so parallel FKs between the same pair of tables
+        # (e.g. a renamed FK alongside a direct one) survive to the renderer as
+        # distinct edges. It is built here in sorted order rather than with
+        # subgraph(): a subgraph view holding fewer than half of the nodes
+        # iterates them in set order. to_pydot() writes every node attribute
+        # into the dot source with str(), so the primary-key set is stored sorted.
+        graph = nx.MultiDiGraph()
+        for name in valid_nodes:
+            attrs = dict(self.nodes[name])
+            if "primary_key" in attrs:
+                attrs["primary_key"] = sorted(attrs["primary_key"])
+            graph.add_node(name, **attrs)
+        graph.add_edges_from(
+            sorted(
+                ((u, v, k, d) for u, v, k, d in self.edges(valid_nodes, keys=True, data=True) if v in graph),
+                key=lambda edge: (edge[0], edge[1], str(edge[2])),
+            )
+        )
         nx.set_node_attributes(graph, name="node_type", values={n: _get_tier(n) for n in graph})
         # relabel nodes to class names
         mapping = {node: lookup_class_name(node, self.context) or node for node in graph.nodes()}
@@ -1353,7 +1458,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
 
         # Group collapsed nodes by schema
         collapsed_by_schema = {}  # schema_name -> list of class_names
-        for class_name in nodes_to_collapse:
+        for class_name in sorted(nodes_to_collapse):
             full_name = class_to_full.get(class_name)
             if full_name:
                 schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
@@ -1524,6 +1629,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         """
         Encapsulate edge attr_map in double quotes for pydot compatibility.
 
+        A double quote inside, from a column name such as ``a"b`` or ``a'b`` (whose
+        repr is double-quoted), is escaped, so the DOT source stays valid.
+
         Modifies graph in place.
 
         See Also
@@ -1532,7 +1640,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         """
         for u, v, k, edgedata in graph.edges(keys=True, data=True):
             if "attr_map" in edgedata:
-                graph.edges[u, v, k]["attr_map"] = '"{0}"'.format(edgedata["attr_map"])
+                graph.edges[u, v, k]["attr_map"] = '"{0}"'.format(str(edgedata["attr_map"]).replace('"', '\\"'))
 
     @staticmethod
     def _encapsulate_node_names(graph: nx.MultiDiGraph) -> None:
@@ -1589,7 +1697,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         schema_map = {}  # class_name -> schema_name
         schema_modules = {}  # schema_name -> set of module names
 
-        for full_name in self.nodes_to_show:
+        for full_name in sorted(self.nodes_to_show):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
                 class_name = lookup_class_name(full_name, self.context) or full_name
@@ -1656,7 +1764,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                     if child != parent
                 )
                 if renames:
-                    edata["tooltip"] = renames
+                    # pydot quotes the value but leaves backslashes as they are: double
+                    # them, so a column name ending in one does not escape the closing quote
+                    edata["tooltip"] = renames.replace("\\", "\\\\")
 
         self._encapsulate_node_names(graph)
         self._encapsulate_edge_attributes(graph)
@@ -1734,13 +1844,24 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             else:
                 cls = self._resolve_class(name)
                 if cls is not None:
-                    description = cls().describe(context=self.context).split("\n")
+                    try:
+                        with warnings.catch_warnings():
+                            # describe() warns when alter() cannot read its text back;
+                            # that does not concern the tooltip
+                            warnings.simplefilter("ignore")
+                            description = cls().describe(context=self.context).split("\n")
+                    except DataJointError as error:
+                        # one table that cannot be described must not stop the whole diagram:
+                        # its tooltip shows only its name
+                        logger.debug("No definition in the tooltip of %s: %s", name, error)
+                        description = [name]
                     description = (
                         ("-" * 30 if q.startswith("---") else (q.replace("->", "&#8594;") if "->" in q else q.split(":")[0]))
                         for q in description
                         if not q.startswith("#")
                     )
-                    node.set_tooltip("&#13;".join(description))
+                    # backslashes doubled, as in the edge tooltip
+                    node.set_tooltip("&#13;".join(description).replace("\\", "\\\\"))
                 # Strip module prefix from label if it matches the cluster label
                 display_name = name
                 if name in part_names:
@@ -1833,9 +1954,11 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                     fontname=fontname,  # the node font, not Graphviz's Times default
                 )
                 node_by_name = {n.get_name().strip('"'): n for n in nodes}
-                # masters in this schema that have at least one part present
+                # masters in this schema that have at least one part present,
+                # in sorted order so the entity clusters are emitted in a fixed
+                # order (#1551)
                 masters_here = {}
-                for pn in part_names:
+                for pn in sorted(part_names):
                     mn = part_master[pn]
                     if pn in node_by_name and mn in node_by_name:
                         masters_here.setdefault(mn, []).append(pn)
@@ -1959,7 +2082,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         schema_map = {}  # class_name -> schema_name
         schema_modules = {}  # schema_name -> set of module names
 
-        for full_name in self.nodes_to_show:
+        for full_name in sorted(self.nodes_to_show):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
                 class_name = lookup_class_name(full_name, self.context) or full_name
