@@ -237,9 +237,10 @@ class DatabaseAdapter(ABC):
         Quote a table or column comment as a string literal for this backend.
 
         The comment is stored exactly as given: quotes and backslashes in it are
-        part of the comment and cannot end the literal. One exception: on MySQL
-        with NO_BACKSLASH_ESCAPES set, each backslash is stored doubled (see
-        ``MySQLAdapter.quote_comment``).
+        part of the comment and cannot end the literal. A percent sign is
+        doubled, because ``Connection.query`` always formats the statement with
+        its arguments. One exception: on MySQL with NO_BACKSLASH_ESCAPES set,
+        each backslash is stored doubled (see ``MySQLAdapter.quote_comment``).
 
         Parameters
         ----------
@@ -251,7 +252,7 @@ class DatabaseAdapter(ABC):
         str
             Quoted string literal.
         """
-        return self.quote_string(comment)
+        return self.quote_string(comment).replace("%", "%%")
 
     @abstractmethod
     def get_master_table_name(self, part_table: str) -> str | None:
