@@ -6,7 +6,9 @@ build-backend = "hatchling.build"
 name = "datajoint"
 dynamic = ["version"]
 dependencies = [
-  "numpy>=1.22.4",
+  # numpy 1.23.2 is the first release with Python 3.11 wheels, and pandas
+  # 2.2.2 requires it on 3.11.
+  "numpy>=1.23.2",
   # pymysql 1.0 adds the ssl_disabled connection option; 1.1.1 fixes
   # CVE-2024-36039. Without TLS (use_tls=False), MySQL 8 logins with
   # caching_sha2_password or sha256_password need cryptography, which the rsa

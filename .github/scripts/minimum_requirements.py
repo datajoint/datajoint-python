@@ -9,34 +9,30 @@ Every applicable dependency must declare a minimum (>=, ==, or ~=). A
 dependency without one is an error: GitHub's dependency graph omits it, and
 its oldest release is untested.
 
-Usage: python minimum_requirements.py [pyproject.toml] [--python 3.10]
+Usage: python minimum_requirements.py [pyproject.toml] [--python 3.11]
 """
 
 import argparse
 import re
 import sys
+import tomllib
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib
-
 
 def python_version(value: str) -> str:
     if not re.fullmatch(r"3\.\d+", value):
-        raise argparse.ArgumentTypeError(f"expected a version like 3.10, got {value!r}")
+        raise argparse.ArgumentTypeError(f"expected a version like 3.11, got {value!r}")
     return value
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("pyproject", nargs="?", default="pyproject.toml")
-    parser.add_argument("--python", type=python_version, default="3.10", help="Python version to evaluate markers for")
+    parser.add_argument("--python", type=python_version, default="3.11", help="Python version to evaluate markers for")
     args = parser.parse_args()
 
     with open(args.pyproject, "rb") as f:
