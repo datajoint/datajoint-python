@@ -9,7 +9,9 @@ a DataJointError before any network access, whichever way the port was given:
 ``"mysql"`` or to ``"postgresql"``, allows port 3306. The message suggests
 ``dj.config`` for a connection that reads the global config, and the Instance's
 own sources (keywords, ``DJ_BACKEND``, ``datajoint.json``) for a ``dj.Instance``.
-No database server is needed.
+A ``backend`` passed to ``dj.Connection`` without a port connects on that
+backend's default port unless the config sets a port. No database server is
+needed.
 """
 
 import importlib
@@ -303,6 +305,35 @@ def test_mysql_instance_resolves_3306():
 
 def test_mysql_connection_argument_with_3306():
     assert _reached(_connection(Config(), 3306, backend="mysql")) == ("mysql", 3306)
+
+
+# --- A backend passed to Connection without a port takes that backend's port --------
+
+
+def test_connection_backend_argument_without_port():
+    """backend= with no port connects on that backend's default port, not the config's."""
+    assert _reached(_connection(Config(), backend="mysql")) == ("mysql", 3306)
+    config = Config()
+    config["database.backend"] = "mysql"
+    assert _reached(_connection(config, backend="postgresql")) == ("postgresql", 5432)
+    assert _reached(_connection(config, backend="postgres")) == ("postgres", 5432)
+
+
+def test_connection_backend_argument_without_port_global_config(monkeypatch):
+    """dj.Connection(..., backend="mysql") with no port, reading the global config, uses 3306."""
+    _use_global_config(monkeypatch)
+    connect = lambda: Connection("localhost", "user", "password", use_tls=False, backend="mysql")  # noqa: E731
+    assert _reached(connect) == ("mysql", 3306)
+
+
+def test_connection_backend_argument_keeps_configured_port(monkeypatch):
+    """A port set in config, by DJ_PORT or assignment, is kept when backend= is passed."""
+    monkeypatch.setenv("DJ_PORT", "3307")
+    assert _reached(_connection(Config(), backend="mysql")) == ("mysql", 3307)
+    monkeypatch.delenv("DJ_PORT")
+    config = Config()
+    config["database.port"] = 5433
+    assert _reached(_connection(config, backend="mysql")) == ("mysql", 5433)
 
 
 # --- An explicit postgresql backend allows 3306 -------------------------------------

@@ -360,6 +360,9 @@ def read_secret_file(secrets_dir: Path | None, name: str) -> str | None:
 
 VALID_BACKENDS = ("mysql", "postgresql")
 
+# Default port of each backend, used when no port is set.
+DEFAULT_PORTS = {"mysql": 3306, "postgresql": 5432}
+
 
 class DatabaseSettings(BaseSettings):
     """Database connection settings."""
@@ -461,7 +464,7 @@ class DatabaseSettings(BaseSettings):
             self.model_fields_set.discard("port")
         if "port" not in self.model_fields_set:
             # Write the derived port directly so that it is not recorded as set explicitly.
-            self.__dict__["port"] = 5432 if self.backend == "postgresql" else 3306
+            self.__dict__["port"] = DEFAULT_PORTS[self.backend]
         return self
 
 

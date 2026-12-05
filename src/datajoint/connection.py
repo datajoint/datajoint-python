@@ -17,7 +17,7 @@ from . import errors
 from .adapters import get_adapter
 from .blob import pack, unpack
 from .dependencies import Dependencies
-from .settings import config
+from .settings import DEFAULT_PORTS, config
 
 if TYPE_CHECKING:
     from .settings import Config
@@ -36,7 +36,7 @@ DEFAULT_BACKEND_HINT = (
     "set database.backend='mysql' (DJ_BACKEND=mysql) for a MySQL server."
 )
 
-MYSQL_DEFAULT_PORT = 3306
+MYSQL_DEFAULT_PORT = DEFAULT_PORTS["mysql"]
 
 
 def _check_mysql_port_without_backend(host: str, port, backend_is_default: bool, uses_global_config: bool = True) -> None:
@@ -245,9 +245,10 @@ class Connection:
     password : str
         Database password.
     port : int, optional
-        Port number. Overridden if specified in host. Default from
-        ``database.port`` in config: 5432 for PostgreSQL, 3306 for MySQL. Port
-        3306 requires the backend to be set (see Raises).
+        Port number. Overridden if specified in host. Default: ``database.port``
+        when it is set in config; otherwise the default port of the backend in
+        use, including one passed as ``backend``: 5432 for PostgreSQL, 3306 for
+        MySQL. Port 3306 requires the backend to be set (see Raises).
     use_tls : bool or dict, optional
         TLS encryption option. None (default): ``database.use_tls`` from
         config; when that is unset too, TLS when the server offers it, without
@@ -302,6 +303,12 @@ class Connection:
             port = int(port)
         elif port is None:
             port = self._config["database.port"]
+            # A backend passed here takes its own default port, since the config's
+            # derived port follows the config's backend. A port set in config
+            # (DJ_PORT, datajoint.json, assignment) is kept.
+            if backend is not None and "port" not in self._config.database.model_fields_set:
+                name = str(backend).strip().lower()
+                port = DEFAULT_PORTS.get("postgresql" if name == "postgres" else name, port)
         if database_name is None:
             database_name = self._config.get("database.name")
         self.conn_info = dict(host=host, port=port, user=user, passwd=password, database_name=database_name)
