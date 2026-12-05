@@ -119,7 +119,8 @@ test = [
 s3 = ["s3fs>=2023.1.0"]
 gcs = ["gcsfs>=2023.1.0"]
 azure = ["adlfs>=2023.1.0"]
-postgres = ["psycopg2-binary>=2.9.0"]
+# psycopg2-binary 2.9.5 is the first release with Python 3.11 wheels.
+postgres = ["psycopg2-binary>=2.9.5"]
 polars = ["polars>=0.20.0"]
 arrow = ["pyarrow>=14.0.0"]
 viz = ["matplotlib", "ipython"]
@@ -132,7 +133,7 @@ test = [
   "ipython",
   "s3fs>=2023.1.0",
   "testcontainers[mysql,postgres]>=4.0",
-  "psycopg2-binary>=2.9.0",
+  "psycopg2-binary>=2.9.5",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
 ]
