@@ -49,6 +49,8 @@ pixi run -e test pytest -m mysql                 # MySQL tests only
 pixi run -e test pytest -m postgresql            # PostgreSQL tests only
 ```
 
+MySQL tests run on the official `mysql:8.4` image. To test another MySQL version, set `DJ_TEST_MYSQL_IMAGE` (for example, `DJ_TEST_MYSQL_IMAGE=mysql:8.0`); with docker compose, set `MYSQL_VER=8.0`. CI runs both 8.0 and 8.4.
+
 **macOS Docker Desktop users:** If tests fail to connect:
 ```bash
 export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock
@@ -60,7 +62,7 @@ DataJoint supports PostgreSQL 15+ and MySQL 8.0.13+ as production database backe
 
 ```bash
 pip install -e ".[postgres]"    # Installs psycopg2-binary
-pip install -e ".[mysql]"       # Installs pymysql
+pip install -e ".[mysql]"       # Installs pymysql[rsa]
 ```
 
 Tests automatically spin up both MySQL and PostgreSQL containers via testcontainers. Backend-parameterized tests (those using the `backend` fixture in `tests/conftest.py`) run against both backends to ensure feature parity.
@@ -187,3 +189,10 @@ def insert(self, rows, *, replace=False):
 - **Don't:** Repeat function signature in description
 
 See [NumPy Docstring Guide](https://numpydoc.readthedocs.io/en/latest/format.html) for full reference.
+
+## Releases
+
+Releases are annotated tags whose messages are the release notes; there is no changelog file to
+update in a pull request. A pull request's title states its user-visible change, since the
+notes are written from the titles. See [RELEASE_MEMO.md](RELEASE_MEMO.md) for how a release is
+cut.

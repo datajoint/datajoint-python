@@ -105,7 +105,7 @@ test = [
   "ipython",
   "graphviz",
   "testcontainers[mysql,postgres]>=4.0",
-  "pymysql>=1.1.1",
+  "pymysql[rsa]>=1.2.4",
   "psycopg2-binary>=2.9.0",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
@@ -118,8 +118,10 @@ azure = ["adlfs>=2023.1.0"]
 # Database drivers: install the extra for each backend in use.
 postgres = ["psycopg2-binary>=2.9.0"]
 # pymysql 1.0 adds the ssl_disabled connection option; 1.1.1 fixes
-# CVE-2024-36039.
-mysql = ["pymysql>=1.1.1"]
+# CVE-2024-36039. Without TLS (use_tls=False), MySQL 8 logins with
+# caching_sha2_password or sha256_password need cryptography, which the rsa
+# extra installs. 1.2.1 to 1.2.3 fail that login even with cryptography.
+mysql = ["pymysql[rsa]>=1.2.4"]
 polars = ["polars>=0.20.0"]
 arrow = ["pyarrow>=14.0.0"]
 viz = ["matplotlib", "ipython"]
@@ -132,7 +134,7 @@ test = [
   "ipython",
   "s3fs>=2023.1.0",
   "testcontainers[mysql,postgres]>=4.0",
-  "pymysql>=1.1.1",
+  "pymysql[rsa]>=1.2.4",
   "psycopg2-binary>=2.9.0",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
@@ -144,7 +146,7 @@ dev = [
   # including test
   "pytest",
   "pytest-cov",
-  "pymysql>=1.1.1",
+  "pymysql[rsa]>=1.2.4",
   "psycopg2-binary>=2.9.0",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
