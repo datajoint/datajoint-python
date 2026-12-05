@@ -13,6 +13,7 @@ import decimal
 import inspect
 import json
 import logging
+import numbers
 import re
 import uuid
 from dataclasses import dataclass
@@ -29,6 +30,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__.split(".")[0])
 
 JSON_PATTERN = re.compile(r"^(?P<attr>\w+)(\.(?P<path>[\w.*\[\]]+))?(:(?P<type>[\w(,\s)]+))?$")
+
+# Return types accepted after ``:`` in a JSON attribute key, e.g. ``"attr.path:decimal(10,2)"``:
+# type names understood by MySQL (``JSON_VALUE ... RETURNING``) or PostgreSQL (``::`` cast),
+# with an optional length/precision, time zone qualifier, character set, and collation.
+_JSON_TYPE_PATTERN = re.compile(
+    r"\s*(?:(?:un)?signed(?:\s+int(?:eger)?)?|int[248]?|integer|tinyint|smallint|mediumint|bigint"
+    r"|real|float[48]?|double(?:\s+precision)?|decimal|numeric|dec|bool(?:ean)?|bit"
+    r"|char(?:acter)?(?:\s+varying)?|varchar|nchar|text|binary|varbinary|bytea|jsonb?|uuid"
+    r"|date|datetime|year|time(?:tz)?|timestamp(?:tz)?|interval)"
+    r"(?:\s*\(\s*\d+\s*(?:,\s*\d+\s*)?\))?"
+    r"(?:\s+with(?:out)?\s+time\s+zone)?"
+    r"(?:\s+(?:character\s+set|charset)\s+\w+)?(?:\s+collate\s+\w+)?\s*",
+    re.IGNORECASE,
+)
+
+# Text of a finite numeric value that may appear unquoted in a condition
+_NUMERIC_LITERAL_PATTERN = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|true|false", re.IGNORECASE)
 
 
 def translate_attribute(key: str, adapter=None) -> tuple[dict | None, str]:
@@ -56,6 +74,8 @@ def translate_attribute(key: str, adapter=None) -> tuple[dict | None, str]:
     if match["path"] is None:
         return match, match["attr"]
     else:
+        if match["type"] is not None and not _JSON_TYPE_PATTERN.fullmatch(match["type"]):
+            raise DataJointError(f"Unsupported return type `{match['type']}` in JSON attribute `{key}`.")
         # Use adapter's json_path_expr if available, otherwise fall back to MySQL syntax
         if adapter is not None:
             return match, adapter.json_path_expr(match["attr"], match["path"], match["type"])
@@ -167,15 +187,13 @@ class Top:
         Top
             New Top with merged limit/offset and preserved ordering.
         """
-        # Compute effective limit (minimum of defined limits)
-        if self.limit is None and other.limit is None:
-            new_limit = None
-        elif self.limit is None:
+        # other skips other.offset rows of self's window and takes up to other.limit of the
+        # rest, so the merged window never extends past self's limit
+        if self.limit is None:
             new_limit = other.limit
-        elif other.limit is None:
-            new_limit = self.limit
         else:
-            new_limit = min(self.limit, other.limit)
+            remaining = max(self.limit - other.offset, 0)
+            new_limit = remaining if other.limit is None else min(remaining, other.limit)
 
         return Top(
             limit=new_limit,
@@ -200,6 +218,17 @@ class Not:
 
     def __init__(self, restriction: Any) -> None:
         self.restriction = restriction
+
+
+class _RestrictionAttributes(set):
+    """
+    Attribute names collected by ``make_condition``.
+
+    ``exact`` is False once a string condition is read: its names come from
+    ``extract_column_names``, which parses the SQL text and can miss some.
+    """
+
+    exact = True
 
 
 def assert_join_compatibility(
@@ -330,28 +359,42 @@ def make_condition(
     - ``numpy.void``: Like dict, from record array
     - ``pandas.DataFrame``: Converted to records, then OR-ed
     """
-    from .expression import Aggregation, QueryExpression, U
+    from .expression import Aggregation, QueryExpression, U, Union
 
     # Get adapter for backend-agnostic SQL generation
     adapter = query_expression.connection.adapter
 
+    def literal(text):
+        """quoted string literal; % is doubled for the driver's parameter substitution"""
+        return adapter.quote_string(text).replace("%", "%%")
+
     def prep_value(k, v):
         """prepare SQL condition"""
+        key = k
         key_match, k = translate_attribute(k, adapter)
-        is_json_path = key_match is not None and key_match.get("path") is not None
+        if key_match is None:
+            raise DataJointError(f"Invalid JSON path `{key}` in restriction.")
+        is_json_path = key_match.get("path") is not None
 
         if not is_json_path:
             k = adapter.quote_identifier(k)
         if is_json_path and isinstance(v, dict):
-            return f"{k}='{json.dumps(v)}'"
+            # Keep non-ASCII characters as they are: the server renders the stored
+            # JSON with the characters themselves, not as \u escapes.
+            return f"{k}={literal(json.dumps(v, ensure_ascii=False))}"
+        if isinstance(v, numpy.timedelta64):
+            # from a DataFrame's timedelta column; NaT becomes None
+            if numpy.datetime_data(v.dtype)[0] in ("generic", "Y", "M"):
+                raise DataJointError(f"Cannot restrict by `{key}` with the timedelta64 value {v}, which has no fixed unit.")
+            v = v.astype("timedelta64[us]").item()
         if v is None:
             return f"{k} IS NULL"
-        if key_match is not None and query_expression.heading[key_match["attr"]].uuid:
+        if query_expression.heading[key_match["attr"]].uuid:
             if not isinstance(v, uuid.UUID):
                 try:
                     v = uuid.UUID(v)
-                except (AttributeError, ValueError):
-                    raise DataJointError("Badly formed UUID {v} in restriction by `{k}`".format(k=k, v=v))
+                except (AttributeError, TypeError, ValueError):
+                    raise DataJointError(f"Badly formed UUID {v!r} in restriction by `{key}`.")
             return f"{k}=X'{v.bytes.hex()}'"
         if isinstance(
             v,
@@ -363,13 +406,34 @@ def make_condition(
                 list,
             ),
         ):
-            # Use single quotes for string literals (works for both MySQL and PostgreSQL)
-            return f"{k}='{v}'"
+            text = str(v)
+            if isinstance(v, list) and adapter.backend == "postgresql" and "\\" in text:
+                # An E'' literal reads backslashes the same way whether or not
+                # standard_conforming_strings is on.
+                escaped = text.replace("\\", "\\\\").replace("'", "''").replace("%", "%%")
+                return f"{k}=E'{escaped}'"
+            return f"{k}={literal(text)}"
+        if isinstance(v, datetime.timedelta):
+            # MySQL fetches a time attribute as a timedelta. str(v) is not a TIME literal
+            # ("1 day, 2:00:00"), so write [-]HH:MM:SS[.ffffff] with hours past 24.
+            sign = "-" if v < datetime.timedelta(0) else ""
+            seconds, microseconds = divmod(abs(v) // datetime.timedelta(microseconds=1), 1_000_000)
+            minutes, seconds = divmod(seconds, 60)
+            hours, minutes = divmod(minutes, 60)
+            text = f"{sign}{hours:02d}:{minutes:02d}:{seconds:02d}" + (f".{microseconds:06d}" if microseconds else "")
+            return f"{k}={literal(text)}"
         if isinstance(v, str):
-            # Escape single quotes by doubling them, and escape % for driver
-            v = v.replace("'", "''").replace("%", "%%").replace("\\", "\\\\")
-            return f"{k}='{v}'"
-        return f"{k}={v}"
+            if adapter.backend == "postgresql":
+                # Backslashes are doubled as in previous releases so that string
+                # restrictions keep matching the same rows.
+                v = v.replace("\\", "\\\\")
+            return f"{k}={literal(v)}"
+        if isinstance(v, (numbers.Number, numpy.number, numpy.bool_)):
+            text = f"{v}"
+            if _NUMERIC_LITERAL_PATTERN.fullmatch(text):
+                return f"{k}={text}"
+            raise DataJointError(f"Cannot restrict by `{key}` with the non-finite or non-real value {text}.")
+        raise DataJointError(f"Unsupported value of type {type(v).__name__} in restriction by `{key}`.")
 
     def combine_conditions(negate, conditions):
         return f"{'NOT ' if negate else ''} ({')AND('.join(conditions)})"
@@ -379,9 +443,20 @@ def make_condition(
         negate = not negate
         condition = condition.restriction
 
+    # restrict() applies dj.Top itself; here it was negated or nested in a list or AndList
+    if isinstance(condition, Top):
+        raise DataJointError(
+            "dj.Top must be applied on its own, as `expression & dj.Top(...)`. It cannot be negated "
+            "(with - or dj.Not) or combined with other restrictions in a list, an AndList, or the "
+            "restrictions passed to populate() or progress(). For the rows after the first n, "
+            "use dj.Top(None, order_by=..., offset=n)."
+        )
+
     # restrict by string
     if isinstance(condition, str):
-        columns.update(extract_column_names(condition))
+        columns.update(extract_column_names(condition, adapter.backend))
+        if isinstance(columns, _RestrictionAttributes):
+            columns.exact = False
         return combine_conditions(negate, conditions=[condition.strip().replace("%", "%%")])  # escape %, see issue #376
 
     # restrict by AndList
@@ -442,7 +517,9 @@ def make_condition(
         # Match on all non-hidden namesakes (hidden attributes excluded)
         common_attributes = [q for q in condition.heading.names if q in query_expression.heading.names]
         columns.update(common_attributes)
-        if isinstance(condition, Aggregation):
+        # A dj.Top limit stays inside a subquery: it applies to the expression's rows before
+        # they are projected to the common attributes, and MySQL rejects LIMIT inside IN (...).
+        if isinstance(condition, (Aggregation, Union)) or condition._top is not None:
             condition = condition.make_subquery()
         return (
             # without common attributes, any non-empty set matches everything
@@ -473,7 +550,101 @@ def make_condition(
         return f"{'NOT ' if negate else ''} ({' OR '.join(or_list)})" if or_list else negate
 
 
-def extract_column_names(sql_expression: str) -> set[str]:
+# Quoted text in an SQL expression, read with the rules of DataJoint's sessions.
+#
+# MySQL: DataJoint sets the session's sql_mode without NO_BACKSLASH_ESCAPES or ANSI_QUOTES,
+# so a backslash escapes the next character, a quote is also escaped by doubling it, and
+# double quotes delimit strings. A literal may carry a prefix (N'', X'', B'', _utf8mb4'').
+#
+# PostgreSQL: with standard_conforming_strings on (the default), a backslash is an ordinary
+# character except in an E'...' literal, a quote is escaped by doubling it, double quotes
+# delimit identifiers, and $$...$$ or $tag$...$tag$ delimit dollar-quoted strings.
+#
+# Each pattern is applied in one left-to-right pass, so a quote character inside an earlier
+# literal or identifier never starts a new one. A literal without its closing quote is left
+# unmatched, so the names that follow it are still read. Quoted identifiers (backticks on
+# MySQL, double quotes on PostgreSQL) match the "identifier" group.
+_QUOTED_TEXT = {
+    "mysql": re.compile(
+        r"(?P<identifier>`(?:[^`]|``)*`)"
+        r"|(?:(?<![\w$])(?:[nNxXbB]|_[A-Za-z0-9]+))?'(?:[^'\\]|\\.|'')*'"
+        r'|"(?:[^"\\]|\\.|"")*"',
+        re.DOTALL,
+    ),
+    "postgresql": re.compile(
+        r"(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'"
+        r"|(?:(?<![\w$])(?:[bBxX]|[uU]&))?'(?:[^']|'')*'"
+        r'|(?P<identifier>"(?:[^"]|"")*")'
+        r"|(?<![\w$])\$(?P<tag>(?:[A-Za-z_][A-Za-z_0-9]*)?)\$.*?\$(?P=tag)\$",
+        re.DOTALL,
+    ),
+}
+
+
+# Quoted identifiers, read after string literals are removed. A quote inside the name is doubled.
+_QUOTED_IDENTIFIER = {
+    "mysql": re.compile(r"`((?:[^`]|``)*)`"),
+    "postgresql": re.compile(r'"((?:[^"]|"")*)"'),
+}
+_IDENTIFIER_QUOTE = {"mysql": "`", "postgresql": '"'}
+
+
+def strip_literals(sql_expression: str, backend: str = "mysql") -> str:
+    """
+    Replace each string literal in an SQL expression with a space.
+
+    Parameters
+    ----------
+    sql_expression : str
+        SQL expression, such as a restriction condition.
+    backend : str, optional
+        ``"mysql"`` (default) or ``"postgresql"``: whose quoting rules to read the text with.
+
+    Returns
+    -------
+    str
+        The expression without its string literals. Quoted identifiers (MySQL backticks,
+        PostgreSQL double quotes) are kept.
+    """
+    try:
+        pattern = _QUOTED_TEXT[backend]
+    except KeyError:
+        raise DataJointError(f"Unknown database backend {backend!r}.") from None
+    return pattern.sub(lambda match: match[0] if match["identifier"] is not None else " ", sql_expression)
+
+
+def quoted_identifiers(sql_expression: str, backend: str = "mysql") -> tuple[str, list[str]]:
+    """
+    Read the quoted identifiers in an SQL expression whose string literals are removed.
+
+    Parameters
+    ----------
+    sql_expression : str
+        Output of :func:`strip_literals`.
+    backend : str, optional
+        ``"mysql"`` (default, backticks) or ``"postgresql"`` (double quotes).
+
+    Returns
+    -------
+    tuple[str, list[str]]
+        The expression with each quoted identifier replaced by a space, and the names in
+        them, in order, with doubled quotes undoubled. Escapes in a PostgreSQL Unicode
+        identifier (``U&"..."``) are not decoded; DataJoint never writes that form.
+    """
+    try:
+        quote = _IDENTIFIER_QUOTE[backend]
+    except KeyError:
+        raise DataJointError(f"Unknown database backend {backend!r}.") from None
+    names: list[str] = []
+
+    def replace(match):
+        names.append(match[1].replace(quote * 2, quote))
+        return " "
+
+    return _QUOTED_IDENTIFIER[backend].sub(replace, sql_expression), names
+
+
+def extract_column_names(sql_expression: str, backend: str = "mysql") -> set[str]:
     r"""
     Extract column names from an SQL expression.
 
@@ -481,6 +652,8 @@ def extract_column_names(sql_expression: str) -> set[str]:
     ----------
     sql_expression : str
         SQL expression (e.g., WHERE clause) to parse.
+    backend : str, optional
+        ``"mysql"`` (default) or ``"postgresql"``: whose rules to read string literals with.
 
     Returns
     -------
@@ -489,23 +662,22 @@ def extract_column_names(sql_expression: str) -> set[str]:
 
     Notes
     -----
-    Parsing is MySQL-specific. Identifies columns by:
+    String literals are skipped first, with the backend's quoting rules (see
+    :func:`strip_literals`). Columns are then identified by:
 
-    1. Names in backticks (``\`column\```)
+    1. Quoted identifiers: names in backticks (``\`column\```) on MySQL and in double
+       quotes (``"column"``) on PostgreSQL
     2. Bare identifiers not followed by ``(`` (excludes functions)
     3. Excludes SQL reserved words (IS, IN, AND, OR, etc.)
+
+    Conditions are read with DataJoint's default session settings (MySQL without
+    ``NO_BACKSLASH_ESCAPES``, PostgreSQL with ``standard_conforming_strings`` on); a session
+    that changes these may read a hand-written literal with a backslash differently.
     """
     assert isinstance(sql_expression, str)
     result = set()
-    s = sql_expression  # for terseness
-    # remove escaped quotes
-    s = re.sub(r"(\\\")|(\\\')", "", s)
-    # remove quoted text
-    s = re.sub(r"'[^']*'", "", s)
-    s = re.sub(r'"[^"]*"', "", s)
-    # find all tokens in back quotes and remove them
-    result.update(re.findall(r"`([a-z][a-z_0-9]*)`", s))
-    s = re.sub(r"`[a-z][a-z_0-9]*`", "", s)
+    s, names = quoted_identifiers(strip_literals(sql_expression, backend), backend)
+    result.update(names)
     # remove space before parentheses
     s = re.sub(r"\s*\(", "(", s)
     # remove tokens followed by ( since they must be functions

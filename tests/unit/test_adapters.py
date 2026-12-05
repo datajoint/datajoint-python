@@ -4,6 +4,8 @@ Unit tests for database adapters.
 Tests adapter functionality without requiring actual database connections.
 """
 
+import re
+
 import pytest
 
 from datajoint.adapters import DatabaseAdapter, MySQLAdapter, PostgreSQLAdapter, get_adapter
@@ -75,6 +77,8 @@ class TestMySQLAdapter:
         # Should handle escaping
         result = adapter.quote_string("It's a test")
         assert "It" in result
+        # Quotes are doubled, not backslash-escaped
+        assert adapter.quote_string("It's") == "'It''s'"
 
     def test_core_type_to_sql_simple(self, adapter):
         """Test core type mapping for simple types."""
@@ -374,6 +378,14 @@ class TestPostgreSQLAdapter:
         assert """'"myschema"."enum_abc"'::regtype""" in sql
         assert "NOT attisdropped" in sql
 
+    def test_get_indexes_sql_leaves_out_primary_key(self, adapter):
+        """Secondary indexes only, one row per key column, expressions kept as NULL columns."""
+        sql = adapter.get_indexes_sql("myschema", "mytable")
+        assert "FROM pg_index " in sql
+        assert "NOT i.indisprimary" in sql
+        assert "LEFT JOIN pg_attribute" in sql
+        assert "k.ord <= i.indnkeyatts" in sql
+
     def test_drop_enum_type_sql(self, adapter):
         """Test PostgreSQL enum type dropping."""
         sql = adapter.drop_enum_type_sql("myschema", "mytable", "status")
@@ -447,6 +459,17 @@ class TestAdapterInterface:
         assert isinstance(adapter.default_port, int)
         assert hasattr(adapter, "parameter_placeholder")
         assert isinstance(adapter.parameter_placeholder, str)
+
+    @pytest.mark.parametrize("backend", ["mysql", "postgresql"])
+    def test_indexes_sql_names_heading_columns(self, backend):
+        """The index query returns the columns Heading reads (#1699)."""
+        if backend == "postgresql":
+            pytest.importorskip("psycopg2")
+        sql = get_adapter(backend).get_indexes_sql("myschema", "mytable")
+        for column in ("index_name", "column_name", "non_unique", "seq_in_index"):
+            assert re.search(rf"\bAS\s+{column}\b", sql, re.I), f"query does not return {column}"
+        assert "'myschema'" in sql
+        assert "'mytable'" in sql
 
 
 class TestDDLMethods:
@@ -611,3 +634,49 @@ class TestMySQLErrorTranslation:
         result = adapter.translate_error(mysql_error)
 
         assert isinstance(result, errors.AccessError)
+
+
+class TestPostgreSQLLostConnectionTranslation:
+    """psycopg2 reports a lost connection without a SQLSTATE (#1776)."""
+
+    @pytest.fixture
+    def psycopg2(self):
+        return pytest.importorskip("psycopg2")
+
+    @pytest.mark.parametrize(
+        "error_class, message",
+        [
+            ("OperationalError", "server closed the connection unexpectedly"),
+            ("InterfaceError", "connection already closed"),
+        ],
+    )
+    def test_lost_connection(self, psycopg2, error_class, message):
+        from datajoint import errors
+
+        result = PostgreSQLAdapter().translate_error(getattr(psycopg2, error_class)(message))
+        assert isinstance(result, errors.LostConnectionError)
+        assert message in str(result)
+
+    @pytest.mark.parametrize("pgcode", ["57P01", "57P02", "57P05", "25P03"])
+    def test_server_ended_session(self, pgcode):
+        from datajoint import errors
+
+        class ServerError(Exception):
+            pass
+
+        error = ServerError("terminating connection")
+        error.pgcode = pgcode
+        assert isinstance(PostgreSQLAdapter().translate_error(error), errors.LostConnectionError)
+
+    def test_other_error_without_sqlstate_unchanged(self, psycopg2):
+        error = psycopg2.ProgrammingError("can't execute an empty query")
+        assert PostgreSQLAdapter().translate_error(error) is error
+
+    def test_no_cursor_on_closed_connection(self, psycopg2):
+        from datajoint import errors
+
+        class Closed:
+            closed = 1
+
+        with pytest.raises(errors.LostConnectionError):
+            PostgreSQLAdapter().get_cursor(Closed())
