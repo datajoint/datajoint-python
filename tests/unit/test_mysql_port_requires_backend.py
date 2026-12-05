@@ -336,6 +336,34 @@ def test_connection_backend_argument_keeps_configured_port(monkeypatch):
     assert _reached(_connection(config, backend="mysql")) == ("mysql", 5433)
 
 
+def test_connection_backend_argument_with_config_file_without_port(tmp_path):
+    """A datajoint.json that sets the backend but no port leaves backend= its own default port."""
+    config_file = tmp_path / "datajoint.json"
+    config_file.write_text(json.dumps({"database": {"backend": "postgresql", "host": "localhost"}}))
+    config = Config()
+    config.load(config_file)
+    assert _reached(_connection(config, backend="mysql")) == ("mysql", 3306)
+
+
+def test_connection_backend_argument_with_config_file_port(tmp_path):
+    """A port set in datajoint.json is kept when backend= is passed."""
+    config_file = tmp_path / "datajoint.json"
+    config_file.write_text(json.dumps({"database": {"backend": "postgresql", "port": 5433}}))
+    config = Config()
+    config.load(config_file)
+    assert _reached(_connection(config, backend="mysql")) == ("mysql", 5433)
+
+
+def test_connection_backend_argument_with_template(tmp_path):
+    """The datajoint.json written by save_template sets no port, so backend="mysql" connects on 3306."""
+    config_file = tmp_path / "datajoint.json"
+    _module("datajoint.settings").Config.save_template(config_file, create_secrets_dir=False)
+    config = Config()
+    config.load(config_file)
+    assert _reached(_connection(config)) == ("postgresql", 5432)
+    assert _reached(_connection(config, backend="mysql")) == ("mysql", 3306)
+
+
 # --- An explicit postgresql backend allows 3306 -------------------------------------
 
 

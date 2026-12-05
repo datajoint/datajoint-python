@@ -1240,10 +1240,11 @@ class Config(BaseSettings):
         Set ``DJ_IGNORE_CONFIG_FILE=true`` to skip both ``datajoint.json`` and
         the secrets directory entirely (env-var-only configuration).
 
-        The template selects the PostgreSQL backend on port 5432. For a MySQL
-        server, set ``backend`` to ``"mysql"`` and ``port`` to 3306. Changing
-        only the port is not enough: the template sets the backend explicitly,
-        so port 3306 with ``"postgresql"`` is taken as a PostgreSQL server.
+        The template selects the PostgreSQL backend and sets no port, so the
+        port follows the backend: 5432 for PostgreSQL, 3306 for MySQL. For a
+        MySQL server, set ``backend`` to ``"mysql"``. Add ``port`` only for a
+        server on a non-default port; a port set in the file is used whatever
+        the backend, including by ``dj.Connection(..., backend=...)``.
 
         Parameters
         ----------
@@ -1281,7 +1282,6 @@ class Config(BaseSettings):
                 "database": {
                     "backend": "postgresql",
                     "host": "localhost",
-                    "port": 5432,
                 },
             }
         else:
@@ -1289,7 +1289,6 @@ class Config(BaseSettings):
                 "database": {
                     "backend": "postgresql",
                     "host": "localhost",
-                    "port": 5432,
                     "reconnect": True,
                     "use_tls": None,
                 },

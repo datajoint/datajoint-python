@@ -241,6 +241,12 @@ class TestTypeValidation:
 class TestContextManager:
     """Test the override context manager."""
 
+    @pytest.fixture(autouse=True)
+    def _isolate_dj_env(self, monkeypatch):
+        """Clear ambient DJ_* env vars, which ``Config()`` reads, so a backend or port set in the shell does not leak in."""
+        for var in ("DJ_HOST", "DJ_USER", "DJ_PASS", "DJ_PORT", "DJ_BACKEND"):
+            monkeypatch.delenv(var, raising=False)
+
     def test_override_simple_value(self):
         """Test overriding a simple value."""
         original = dj.config.safemode
@@ -955,7 +961,8 @@ class TestSaveTemplate:
         assert "database" in content
         assert content["database"]["backend"] == "postgresql"
         assert content["database"]["host"] == "localhost"
-        assert content["database"]["port"] == 5432
+        # No port: it follows the backend, so changing only the backend selects MySQL's port
+        assert "port" not in content["database"]
         # Minimal template should not have credentials
         assert "password" not in content["database"]
         assert "user" not in content["database"]
@@ -975,6 +982,8 @@ class TestSaveTemplate:
 
         # Full template should have all settings groups
         assert "database" in content
+        assert content["database"]["backend"] == "postgresql"
+        assert "port" not in content["database"]
         assert "connection" in content
         assert "display" in content
         assert "stores" in content
