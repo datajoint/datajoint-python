@@ -366,13 +366,15 @@ class MySQLAdapter(DatabaseAdapter):
         Quote a table or column comment as a double-quoted MySQL string literal.
 
         Comments are written in double quotes, as DataJoint has always written
-        them. Only two characters are escaped: a backslash is doubled, and a
-        double quote is doubled (``""``) rather than escaped with a backslash, so
-        the comment is stored as written. Under NO_BACKSLASH_ESCAPES, MySQL reads
-        a backslash literally, so a comment with a backslash is stored with each
-        backslash doubled; every other character is still stored as written.
-        Single quotes, which the ``:type:`` marker of an enum attribute contains,
-        are left as they are.
+        them. A backslash is doubled, and a double quote is doubled (``""``)
+        rather than escaped with a backslash, so the comment is stored as written.
+        Under NO_BACKSLASH_ESCAPES, MySQL reads a backslash literally, so a
+        comment with a backslash is stored with each backslash doubled; every
+        other character is still stored as written. Single quotes, which the
+        ``:type:`` marker of an enum attribute contains, are left as they are.
+        A percent sign is doubled, because ``Connection.query`` always formats
+        the statement with its arguments and would read a lone ``%`` as a
+        placeholder.
 
         Parameters
         ----------
@@ -389,7 +391,7 @@ class MySQLAdapter(DatabaseAdapter):
         >>> adapter.quote_comment('a "b" c')
         '"a ""b"" c"'
         """
-        escaped = comment.replace("\\", "\\\\").replace('"', '""')
+        escaped = comment.replace("\\", "\\\\").replace('"', '""').replace("%", "%%")
         return f'"{escaped}"'
 
     def get_master_table_name(self, part_table: str) -> str | None:
