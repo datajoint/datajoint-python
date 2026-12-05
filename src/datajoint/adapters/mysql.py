@@ -352,9 +352,12 @@ class MySQLAdapter(DatabaseAdapter):
     # SQL Syntax
     # =========================================================================
 
-    def quote_identifier(self, name: str) -> str:
+    @staticmethod
+    def quote_identifier(name: str) -> str:
         """
         Quote identifier with backticks for MySQL.
+
+        A static method: it needs no adapter instance, so no driver.
 
         Parameters
         ----------
@@ -391,7 +394,8 @@ class MySQLAdapter(DatabaseAdapter):
         escaped = client.converters.escape_string(value).replace("\\'", "''")
         return f"'{escaped}'"
 
-    def quote_comment(self, comment: str) -> str:
+    @staticmethod
+    def quote_comment(comment: str) -> str:
         """
         Quote a table or column comment as a double-quoted MySQL string literal.
 

@@ -88,3 +88,23 @@ def test_import_loads_no_database_driver():
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert result.stdout.strip() == "[]", f"import datajoint loaded database drivers: {result.stdout.strip()}"
+
+
+def test_attribute_sql_needs_no_mysql_driver():
+    """Attribute.sql quotes in MySQL syntax without the pymysql driver.
+
+    A fresh interpreter blocks pymysql, as on an install with only the
+    postgres extra; the MySQL quoting methods are static and need no adapter.
+    """
+    code = (
+        "import sys, warnings\n"
+        "warnings.simplefilter('ignore')\n"
+        "sys.modules['pymysql'] = None\n"
+        "from datajoint.heading import Attribute, default_attribute_properties\n"
+        "properties = dict(default_attribute_properties, name='note', type='varchar(16)',\n"
+        "                  original_type='varchar(16)', comment='say \"hi\"')\n"
+        "print(Attribute(**properties).sql)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == '`note` varchar(16) NOT NULL COMMENT ":varchar(16):say ""hi"""'

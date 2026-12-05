@@ -118,8 +118,10 @@ jobs:
         run: pytest tests/unit -v
 
   # Minimum versions: run the full suite on the oldest supported Python with
-  # every runtime dependency ([project].dependencies; extras are not pinned) at
-  # the minimum pyproject.toml declares, so those minimums stay true.
+  # every runtime dependency ([project].dependencies and the mysql extra) at
+  # the minimum pyproject.toml declares, so those minimums stay true. The
+  # postgres extra is not pinned here: psycopg2-binary 2.9.0 has no Python 3.10
+  # wheels.
   # minimum_requirements.py also fails the job when a runtime dependency
   # declares no minimum. Uses pip, not pixi, because pixi resolves the newest
   # versions from the lock file.
@@ -144,7 +146,7 @@ jobs:
       - name: Pin runtime dependencies at their minimums
         run: |
           python -m pip install tomli==2.5.0 packaging==26.3
-          python .github/scripts/minimum_requirements.py --python 3.10 > "$RUNNER_TEMP/minimum.txt"
+          python .github/scripts/minimum_requirements.py --python 3.10 --extra mysql > "$RUNNER_TEMP/minimum.txt"
           cat "$RUNNER_TEMP/minimum.txt"
 
       - name: Install package with test extras
