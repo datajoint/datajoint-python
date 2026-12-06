@@ -191,13 +191,18 @@ class Table(QueryExpression):
                 self._declare_check(primary_key, fk_attribute_map, foreign_keys)
         finally:
             self._declaring_foreign_keys = None
+        from .autopopulate import AutoPopulate
+
+        if isinstance(self, AutoPopulate):
+            self._check_primary_foreign_key(primary_key, fk_attribute_map)
 
         # A jobs table is declared only for an existing table, so one found under the
         # name of a table not yet declared was left by an earlier table of that name
         # (by a plain DROP TABLE, or by drop() in earlier releases). The new
         # table would inherit its records and skip their keys in populate().
+        existed = self.is_declared
         leftover_jobs = _own_jobs_table(self)
-        if leftover_jobs is not None and not self.is_declared:
+        if leftover_jobs is not None and not existed:
             logger.warning(
                 f"Dropping jobs table {leftover_jobs.full_table_name}, left by an earlier table "
                 f"{self.full_table_name}, before declaring the new one."
@@ -233,12 +238,20 @@ class Table(QueryExpression):
 
         # An auto-populated table's jobs table is declared with it, so running
         # populate() never changes the schema
-        from .autopopulate import AutoPopulate
-
         if isinstance(self, AutoPopulate):
             from .jobs import declare_jobs_table
 
-            declare_jobs_table(FreeTable(self.connection, self.full_table_name))
+            declared = FreeTable(self.connection, self.full_table_name)
+            try:
+                declare_jobs_table(declared)
+            except Exception as error:
+                # A table is declared together with its jobs table: one that
+                # cannot have a jobs table is not declared either.
+                if not existed:
+                    declared.drop_quick()
+                raise DataJointError(
+                    f"Cannot declare {self.full_table_name}: its jobs table cannot be declared: {error}"
+                ) from error
 
     def _declare_check(self, primary_key, fk_attribute_map, foreign_keys=None):
         """

@@ -246,6 +246,31 @@ class AutoPopulate:
 
     jobs: Job = _JobsDescriptor()
 
+    def _check_primary_foreign_key(self, primary_key: list[str], fk_attribute_map: dict[str, tuple[str, str]]) -> None:
+        """
+        Refuse an auto-populated table with no foreign key in its primary key.
+
+        Called by ``Table.declare`` before the table is created, whatever
+        ``dj.config.jobs.allow_new_pk_fields_in_computed_tables`` says.
+
+        Raises
+        ------
+        DataJointError
+            If no attribute of the primary key comes from a foreign key.
+        """
+        # A key source and a jobs table take their primary key from the foreign
+        # keys of the primary key, so at least one is required, with or without
+        # primary-key attributes of the table's own.
+        if not any(attr in fk_attribute_map for attr in primary_key):
+            raise DataJointError(
+                f"Auto-populated table {self.full_table_name} has no foreign key in its primary key. "
+                f"An Ingest or Compute table (dj.Imported or dj.Computed) must reference at least one "
+                f"table in its primary key: its key source and its jobs table take their primary key "
+                f"from those references, and make() reads from the rows they name. Declare the table "
+                f"as dj.Entry (dj.Manual) or dj.Lookup, or add a reference such as "
+                f"-> Parent above the --- line."
+            )
+
     def _declare_check(
         self,
         primary_key: list[str],

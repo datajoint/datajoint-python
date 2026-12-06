@@ -550,6 +550,9 @@ class _Schema:
         with a login that can create tables. It declares nothing when every jobs
         table exists.
 
+        A table whose jobs table cannot be declared is reported with a warning
+        and skipped, so the others are still declared.
+
         Returns
         -------
         list[Job]
@@ -563,7 +566,11 @@ class _Schema:
         for table_name in self.list_tables():
             full_name = adapter.make_full_table_name(self.database, table_name)
             if _get_tier(full_name) in (Computed, Imported):
-                jobs = declare_jobs_table(FreeTable(self.connection, full_name))
+                try:
+                    jobs = declare_jobs_table(FreeTable(self.connection, full_name))
+                except DataJointError as error:
+                    logger.warning(f"The jobs table of {full_name} could not be declared: {error}")
+                    continue
                 if jobs is not None:
                     declared.append(jobs)
         return declared

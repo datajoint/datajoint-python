@@ -41,13 +41,11 @@ class Topic(dj.Manual):
 
 class Item(dj.Computed):
     definition = """
+    -> Topic
     item_id : uuid  # internal identification of
     ---
-    -> Topic
     word : varchar(8000)
     """
-
-    key_source = Topic  # test key source that is not instantiated
 
     def make(self, key):
         for word in ("Habenula", "Hippocampus", "Hypothalamus", "Hypophysis"):

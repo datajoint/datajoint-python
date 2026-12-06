@@ -154,3 +154,71 @@ def test_drop_takes_no_part_integrity(schema_by_backend):
     with pytest.raises(TypeError):
         Analysis.Note.drop(part_integrity="ignore")
     assert "__analysis__note" in _all_tables(schema_by_backend)
+
+
+@pytest.mark.parametrize("allow_native", [False, True])
+def test_auto_populated_table_without_foreign_key_in_primary_key_is_refused(schema_by_backend, allow_native):
+    """An Ingest or Compute table must reference a table in its primary key, with or without the bypass."""
+    schema = schema_by_backend
+
+    @schema
+    class Source(dj.Lookup):
+        definition = """
+        source_id : int32
+        """
+        contents = [(1,)]
+
+    with dj.config.override(jobs__allow_new_pk_fields_in_computed_tables=allow_native):
+        for tier in (dj.Compute, dj.Ingest):
+            with pytest.raises(DataJointError, match="no foreign key in its primary key"):
+
+                @schema
+                class Lonely(tier):
+                    definition = """
+                    lonely_id : int32
+                    ---
+                    -> Source
+                    """
+
+                    def make(self, key):
+                        pass
+
+    assert not {name for name in _all_tables(schema) if "lonely" in name}
+
+
+def test_table_whose_jobs_table_fails_is_not_declared(schema_by_backend):
+    """A table is declared together with its jobs table: if the jobs table fails, so does the table."""
+    schema = schema_by_backend
+
+    @schema
+    class Source(dj.Lookup):
+        definition = """
+        source_id : int32
+        """
+        contents = [(1,)]
+
+    with mock.patch.object(Job, "declare", side_effect=DataJointError("no jobs table here")):
+        with pytest.raises(DataJointError, match="jobs table cannot be declared.*no jobs table here"):
+
+            @schema
+            class Derived(dj.Compute):
+                definition = """
+                -> Source
+                """
+
+                def make(self, key):
+                    self.insert1(key)
+
+    assert not {name for name in _all_tables(schema) if "derived" in name}
+
+    @schema
+    class Derived(dj.Compute):
+        definition = """
+        -> Source
+        """
+
+        def make(self, key):
+            self.insert1(key)
+
+    Derived.populate(reserve_jobs=True)
+    assert len(Derived()) == 1

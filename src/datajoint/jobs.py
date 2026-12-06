@@ -51,23 +51,18 @@ def declare_jobs_table(table: Table) -> Job | None:
     Returns
     -------
     Job or None
-        The jobs table it declared, or None if it was already declared or could
-        not be declared. A jobs table that cannot be declared, as for a table whose
-        primary key holds no attribute from a foreign key, is reported with a
-        warning and does not prevent declaring the table: ``populate()`` works
-        without reserving jobs.
+        The jobs table it declared, or None if it was already declared.
+
+    Raises
+    ------
+    DataJointError
+        If the jobs table cannot be declared. A table is declared together with
+        its jobs table, so declaring the table fails too.
     """
-    try:
-        jobs = Job(table)
-        if jobs.is_declared:
-            return None
-        jobs.declare()
-    except DataJointError as error:
-        logger.warning(
-            f"The jobs table of {table.full_table_name} could not be declared, so "
-            f"populate(reserve_jobs=True) is not available for it: {error}"
-        )
+    jobs = Job(table)
+    if jobs.is_declared:
         return None
+    jobs.declare()
     return jobs
 
 
