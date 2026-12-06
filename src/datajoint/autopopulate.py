@@ -9,6 +9,7 @@ import logging
 import multiprocessing as mp
 import signal
 import traceback
+import uuid
 from typing import TYPE_CHECKING, Any, Generator
 
 from . import provenance
@@ -74,6 +75,13 @@ def _call_populate1(key: dict[str, Any]) -> bool | tuple[dict[str, Any], Any]:
     """
     process = mp.current_process()
     return process.table._populate1(key, process.jobs, **process.populate_kwargs)
+
+
+def _query_parameter(value, adapter):
+    """A key value as a query parameter: a UUID as MySQL stores it (16 bytes) or as PostgreSQL reads it (text)."""
+    if isinstance(value, uuid.UUID):
+        return value.bytes if adapter.backend == "mysql" else str(value)
+    return value
 
 
 class AutoPopulate:
@@ -872,7 +880,7 @@ class AutoPopulate:
             if not pairs:
                 continue
             where = " AND ".join(f"{quote(parent_attr)} = %s" for _, parent_attr in pairs)
-            args = tuple(key[child_attr] for child_attr, _ in pairs)
+            args = tuple(_query_parameter(key[child_attr], connection.adapter) for child_attr, _ in pairs)
             if connection.query(f"SELECT 1 FROM {parent} WHERE {where} LIMIT 1", args=args).fetchone() is None:
                 parent_key = {parent_attr: key[child_attr] for child_attr, parent_attr in pairs}
                 return f"the row {parent_key} of {parent}, which the key references, no longer exists."

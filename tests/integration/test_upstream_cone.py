@@ -10,6 +10,7 @@ above it are served only after that.
 """
 
 import time
+import uuid
 from unittest import mock
 
 import pytest
@@ -591,3 +592,32 @@ def test_backslash_key_is_made(schema_by_backend):
 
     Derived.populate(suppress_errors=False)
     assert sorted(row["name"] for row in Derived.to_dicts()) == sorted(["plain", "back\\slash", "it's"])
+
+
+def test_uuid_key_is_made(schema_by_backend, db_creds_by_backend):
+    """A key below a uuid primary key is made, and not skipped as if its parent were gone."""
+    if db_creds_by_backend["backend"] == "postgresql":
+        pytest.skip("insert sends a uuid as bytes, which a PostgreSQL uuid column refuses")
+    schema = schema_by_backend
+
+    @schema
+    class Topic(dj.Lookup):
+        definition = """
+        topic_id : uuid
+        """
+        contents = [(uuid.UUID(int=1),), (uuid.UUID(int=2),)]
+
+    @schema
+    class Words(dj.Compute):
+        definition = """
+        -> Topic
+        ---
+        n : int32
+        """
+
+        def make(self, key):
+            self.insert1({**key, "n": len(self.upstream[Topic])})
+
+    Words.populate(suppress_errors=False)
+    assert len(Words()) == 2
+    assert Words.progress() == (0, 2)
