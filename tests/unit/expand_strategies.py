@@ -4,8 +4,8 @@ Hypothesis strategies for the ``Diagram.expand`` tests.
 They draw valid schemas in the reference model's format (``expand_model.py``),
 consistent databases over small integer domains, and seeds. A drawn schema
 follows the declaration rules: each part belongs to its master through a chain
-of required foreign keys, every foreign key inside a group maps the same
-attributes onto the master's key, and the graph of groups is acyclic (a part
+of required foreign keys, every foreign key inside a group gives the part the
+same route to its master, and the graph of groups is acyclic (a part
 references only its master, an earlier sibling, or tables declared before its
 master). The same schema can be declared in a database (``declare``), so that
 the engine and the model can be compared on it.
@@ -136,7 +136,7 @@ def schemas(draw, max_tables: int = 5) -> Drawn:
         fks.extend(my_fks)
         definitions[name] = (name.upper(), "\n".join(lines_pk + ["---"] + lines_sec), None)
 
-        siblings = []  # parts that carry the master's key in their primary key
+        siblings = []  # earlier parts, whatever chain they follow to the master
         for j in range(draw(st.integers(0, 2))):
             pname = f"{name}__p{j}"
             ppk, psec, pfks, plines_pk, plines_sec = [], [], [], [], []
@@ -159,8 +159,7 @@ def schemas(draw, max_tables: int = 5) -> Drawn:
             tables.append(part)
             fks.extend(pfks)
             definitions[pname] = (f"P{j}", "\n".join(plines_pk + ["---"] + plines_sec), name)
-            if chain != "secondary" and set(master.pk) <= set(ppk):
-                siblings.append(part)
+            siblings.append(part)
     return Drawn(Schema(tables, fks), definitions)
 
 

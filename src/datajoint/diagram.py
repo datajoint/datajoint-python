@@ -43,6 +43,7 @@ from .expand import (
     compile_term,
     difference,
     is_not_true,
+    lift,
     or_,
     plan,
     reads,
@@ -942,10 +943,7 @@ class Diagram:  # noqa: C901
 
     def _count_split(self, schema, seeds, kind, bounded, master, part, master_key, restrictions=None) -> int:
         """The number of master rows whose entity instance the expansion splits, for one part table."""
-        adapter = self._connection.adapter
-        quote = adapter.quote_identifier
         r = self._restrictions if restrictions is None else restrictions
-        carry = ", ".join(quote(schema.carry[part][m]) for m in schema.primary_key(master))
         if kind == "down":
             reached = r.get(part, False) is not False and (
                 bounded
@@ -954,17 +952,26 @@ class Diagram:  # noqa: C901
             )
             if not reached or r.get(master, False) is True:
                 return 0
-            where = [compile_term(r[part], adapter)] if r[part] is not True else []
+            # part rows held whose master row is not held
+            split = r[part]
             if r.get(master, False) is not False:
-                where.append(f"(({carry}) IN (SELECT {master_key} FROM {master}{_where(r[master], adapter)})) IS NOT TRUE")
+                split = and_([split, is_not_true(reexpand(schema, part, r[master]))])
         else:
             if r.get(master, False) is False or r.get(part, False) is True:
                 return 0
-            where = [f"({carry}) IN (SELECT {master_key} FROM {master}{_where(r[master], adapter)})"]
+            # part rows of the master rows held that are not held themselves
+            split = reexpand(schema, part, r[master])
             if r.get(part, False) is not False:
-                where.append(f"({compile_term(r[part], adapter)}) IS NOT TRUE")
-        clause = f" WHERE {' AND '.join(f'({w})' for w in where)}" if where else ""
-        return self._connection.query(adapter.count_distinct_sql(part, carry, clause)).fetchone()[0]
+                split = and_([split, is_not_true(r[part])])
+        return self._count_masters(schema, part, split, self._connection.query)
+
+    def _count_masters(self, schema, part, split, run) -> int:
+        """The number of master rows that the part rows ``split`` reach."""
+        if split is False:
+            return 0
+        master = schema.group_of[part]
+        adapter = self._connection.adapter
+        return run(f"SELECT COUNT(*) FROM {master}{_where(lift(schema, part, split), adapter)}").fetchone()[0]
 
     @staticmethod
     def _report_split(kind, part_integrity, master, part, count) -> None:
@@ -1253,11 +1260,8 @@ class Diagram:  # noqa: C901
             if held is not False:
                 held = keys.materialize(master, schema.primary_key(master), _where(held, adapter))
             for part in compared:
-                carry = ", ".join(quote(schema.carry[part][m]) for m in schema.primary_key(master))
                 split = and_([r[part], is_not_true(reexpand(schema, part, held))])
-                if split is False:
-                    continue
-                count = keys.run(adapter.count_distinct_sql(part, carry, _where(split, adapter))).fetchone()[0]
+                count = self._count_masters(schema, part, split, keys.run)
                 if count:
                     self._report_split("down", "enforce", master, part, count)
             for part in parts:

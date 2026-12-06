@@ -7,6 +7,7 @@ import re
 from .autopopulate import AutoPopulate
 from .dependencies import CHAIN_LEGEND, extract_master, group_cycle
 from .errors import DataJointError
+from .expand import TraversalSchema, anchor_through
 from .table import FreeTable, Table
 from .utils import from_camel_case
 
@@ -228,12 +229,16 @@ class Part(UserTable, metaclass=PartMeta):
            part of the same master that meets this rule, in the primary key or
            among the secondary attributes, possibly under renamed attributes.
         2. Every foreign key of the part to its master or to another part of the
-           same master maps the same attributes of the part onto the master's
-           primary key. Each such foreign key then connects rows of one entity
-           instance: a part row cannot reference another row of the master table,
-           or a part row of another instance. A foreign key to another part copies
-           that part's primary key only, so the other part must carry the master's
-           key in its primary key.
+           same master gives the part the same anchor and anchor attributes: the
+           member of the group whose key the part holds, and the attributes that
+           hold it. A foreign key to a member that holds its own anchor's key in
+           its primary key gives that member's anchor; a foreign key to a part
+           that holds its anchor's key among its secondary attributes gives that
+           part itself. The part then has one route to its master, and each such
+           foreign key connects rows of one entity instance: a part row cannot
+           reference another row of the master table, or a part row of another
+           instance. A part may reference any other part of its master, whatever
+           chain that part follows to the master.
         3. The graph of master-part groups stays acyclic: a foreign key of the part
            to a table outside its group may not reach a table that depends on the
            master, with each master and its parts taken as one node.
@@ -275,29 +280,29 @@ class Part(UserTable, metaclass=PartMeta):
             split = self.connection.adapter.split_full_table_name
             graph.load_all_upstream({self.database} | {split(fk["parent"])[0] for fk in foreign_keys})
 
-        carriers = _KeyCarriers(self.connection, graph, master, master_key)
+        # The anchor of each declared member of the group
+        key = tuple(sorted(master_key))
+        if graph is not None:
+            names = [n for n in graph.nodes if n == master or extract_master(n) == master]
+            members = TraversalSchema.from_graph(graph, names)
+            anchors = dict(members.anchor)
+            primary_key_of = members.primary_key
+        else:
+            anchors, primary_key_of = {}, lambda table: key
+        anchors.setdefault(master, (master, tuple((a, a) for a in key)))
 
-        # Rule 2: every foreign key inside the group maps the same attributes onto the master's key.
-        routes = []  # (foreign key, {master key attribute: part attribute})
+        # Rule 2: every foreign key inside the group gives the same anchor and anchor attributes.
+        routes = []  # (foreign key, (anchor, pairs))
         for fk in in_group:
             parent = fk["parent"]
-            carried = carriers(parent)
-            if carried is None:
+            if parent not in anchors:
                 raise DataJointError(
                     f"Part {part} cannot reference {parent}: {parent} is a part of {master} with no chain of "
-                    f"required foreign keys to its master, so it does not carry the master's key. A part may "
-                    f"reference another part of its master only when that part carries the master's key in its "
-                    f"primary key."
+                    f"required foreign keys to its master, so its rows do not reach a master row. A part may "
+                    f"reference its master or another part of its master that references the master through "
+                    f"foreign keys that are not nullable."
                 )
-            to_part = {parent_attr: attr for attr, parent_attr in fk["attr_map"].items()}
-            route = {k: to_part.get(carried[k]) for k in master_key}
-            if None in route.values():
-                raise DataJointError(
-                    f"Part {part} cannot reference {parent} through `{fk['line']}`: {parent} carries the key of its "
-                    f"master {master} among its secondary attributes, so a foreign key to it, which copies only its "
-                    f"primary key, could point into another entity instance. A part may reference another part of "
-                    f"its master only when that part carries the master's key in its primary key."
-                )
+            route = anchor_through(parent, fk["attr_map"].items(), anchors, primary_key_of)
             routes.append((fk, route))
         if routes:
             # The route the other foreign keys must agree with: a required one, to the master if there is one
@@ -310,14 +315,13 @@ class Part(UserTable, metaclass=PartMeta):
                         if fk["parent"] == master
                         else f"{fk['parent']}, another part of its master {master},"
                     )
-                    mapped = ", ".join(route[k] for k in master_key)
-                    carrying = ", ".join(expected[k] for k in master_key)
                     raise DataJointError(
-                        f"Part {part} cannot reference {target} through `{fk['line']}`, which maps {mapped} onto the "
-                        f"master's key: every foreign key of a part to its master or to the master's other parts "
-                        f"must carry the master's key in the same attributes, here {carrying}. A part row may "
-                        f"reference only rows of its own entity instance. To relate a row of the master to another "
-                        f"row of the master table, declare the reference in a table downstream of the master."
+                        f"Part {part} cannot reference {target} through `{fk['line']}`, which reaches the master "
+                        f"through {_describe_route(route, master)}: every foreign key of a part to its master or to the "
+                        f"master's other parts must reach the master by the same route, here "
+                        f"{_describe_route(expected, master)}. A part row may reference only rows of its own entity "
+                        f"instance. To relate a row of the master to another row of the master table, declare the "
+                        f"reference in a table downstream of the master."
                     )
 
         # Rule 1: a chain of required foreign keys leads to the master.
@@ -348,47 +352,15 @@ class Part(UserTable, metaclass=PartMeta):
         super().alter(prompt=prompt, context=context or self.declaration_context)
 
 
-class _KeyCarriers:
-    """
-    Find the attributes that carry a master's primary key in the declared members of its group.
-
-    For the master, these are its own primary-key attributes. For a part, they are
-    the attributes that its chain of required foreign keys maps onto the master's
-    key: a foreign key that is not nullable to the master, or to another part that
-    carries the master's key in its primary key. Called with a table, an instance
-    returns a dict from each master key attribute to the attribute of that table
-    that carries it, or None if the table has no such chain.
-    """
-
-    def __init__(self, connection, graph, master, master_key):
-        self._connection = connection
-        self._graph = graph
-        self._master = master
-        self._master_key = list(master_key)
-        self._known = {master: {k: k for k in master_key}}
-
-    def __call__(self, table, _visiting=frozenset()):
-        if table in self._known:
-            return self._known[table]
-        carried = None
-        if self._graph is not None and table in self._graph and table not in _visiting:
-            heading = FreeTable(self._connection, table).heading
-            for parent, _, props in self._graph.in_edges(table, data=True):
-                if parent != self._master and extract_master(parent) != self._master:
-                    continue
-                attr_map = props["attr_map"]
-                if any(heading.attributes[attr].nullable for attr in attr_map if attr in heading.attributes):
-                    continue
-                parent_carried = self(parent, _visiting | {table})
-                if parent_carried is None:
-                    continue
-                to_table = {parent_attr: attr for attr, parent_attr in attr_map.items()}
-                route = {k: to_table.get(parent_carried[k]) for k in self._master_key}
-                if None not in route.values():
-                    carried = route
-                    break
-        self._known[table] = carried
-        return carried
+def _describe_route(route, master) -> str:
+    """Words for an anchor and anchor attributes, as in an error message."""
+    if route is None:
+        return "no route"
+    anchor, pairs = route
+    attributes = ", ".join(c if c == a else f"{c} -> {a}" for c, a in pairs)
+    if anchor == master:
+        return attributes
+    return f"the row of {anchor} that {attributes} names"
 
 
 #: Tier names on a single axis -- what puts rows in the table. ``Manual`` names

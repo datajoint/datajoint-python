@@ -2,9 +2,9 @@
 Rules checked when a part table is declared.
 
 A part belongs to its master through a chain of required foreign keys; every
-foreign key inside a master-part group maps the same attributes onto the master's
-key, so it stays inside one entity instance; and the graph of master-part groups
-stays acyclic. A declaration that breaks a rule is refused before the part is
+foreign key inside a master-part group gives the part the same route to its master
+(its anchor and anchor attributes), so it stays inside one entity instance; and the
+graph of master-part groups stays acyclic. A declaration that breaks a rule is refused before the part is
 created.
 """
 
@@ -215,9 +215,10 @@ def test_renamed_reference_to_sibling_is_refused(schema_by_backend):
     assert "run__transition" not in _tables(schema)
 
 
-def test_reference_to_sibling_with_secondary_master_key_is_refused(schema_by_backend):
+def test_reference_to_sibling_with_secondary_master_key_beside_master_is_refused(schema_by_backend):
+    """Two routes to the master, through the segment's row and directly, could name different sessions."""
     schema = schema_by_backend
-    with pytest.raises(DataJointError, match="among its secondary attributes"):
+    with pytest.raises(DataJointError, match="same route") as excinfo:
 
         @schema
         class Session(dj.Entry):
@@ -239,8 +240,78 @@ def test_reference_to_sibling_with_secondary_master_key_is_refused(schema_by_bac
                 mark : int32
                 """
 
+    assert "session__segment" in str(excinfo.value)
     assert "session__segment" in _tables(schema)
     assert "session__mark" not in _tables(schema)
+
+
+def _segment_schema(schema):
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Score(dj.Part):
+            definition = """
+            -> master.Segment
+            score_id : int32
+            ---
+            score : float64
+            """
+
+        class Note(dj.Part):
+            definition = """
+            -> Session.Score
+            note_id : int32
+            """
+
+    Session.insert([(1,), (2,)])
+    Session.Segment.insert([(10, 1), (11, 1), (20, 2)])
+    Session.Score.insert([(10, 1, 0.5), (11, 1, 0.6), (20, 1, 0.7)])
+    Session.Note.insert([(10, 1, 1), (20, 1, 1)])
+    return Session
+
+
+def _rows(diagram, table):
+    return sorted(tuple(row.values()) for row in diagram[table].keys())
+
+
+def test_reference_to_sibling_with_secondary_master_key_is_accepted(schema_by_backend):
+    """A part may reference a sibling that holds the master's key among its secondary attributes."""
+    Session = _segment_schema(schema_by_backend)
+    assert {"session", "session__segment", "session__score", "session__note"} <= _tables(schema_by_backend)
+    # down from a score: lifted to its segment, then to its session, which brings the session's rows
+    d = (Session.Score & {"segment_id": 20}).cascade()
+    assert _rows(d, Session) == [(2,)]
+    assert _rows(d, Session.Segment) == [(20,)]
+    assert _rows(d, Session.Score) == [(20, 1)]
+    assert _rows(d, Session.Note) == [(20, 1, 1)]
+    # down from a session: its segments, their scores, and the notes on those
+    d = (Session & {"session_id": 1}).cascade()
+    assert _rows(d, Session.Segment) == [(10,), (11,)]
+    assert _rows(d, Session.Score) == [(10, 1), (11, 1)]
+    assert _rows(d, Session.Note) == [(10, 1, 1)]
+    # up from a note: the whole entity instance of its session
+    d = (Session.Note & {"segment_id": 10}).trace()
+    assert _rows(d, Session) == [(1,)]
+    assert _rows(d, Session.Score) == [(10, 1), (11, 1)]
+    # "enforce" refuses a delete that would split the instance
+    with pytest.raises(DataJointError):
+        (Session.Score & {"segment_id": 10}).cascade(part_integrity="enforce")
+    assert (Session & {"session_id": 2}).cascade(part_integrity="enforce").counts()[Session.Score.full_table_name] == 1
+    # the delete removes whole instances
+    deleted = (Session.Note & {"segment_id": 20}).delete(prompt=False)
+    assert deleted[Session.full_table_name] == 1 and deleted[Session.Score.full_table_name] == 1
+    assert Session.keys() == [{"session_id": 1}]
+    assert len(Session.Score()) == 2 and len(Session.Note()) == 1
 
 
 def test_relation_between_sessions_downstream_of_master_is_accepted(schema_by_backend):

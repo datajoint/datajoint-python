@@ -292,6 +292,69 @@ def test_lift_and_reexpansion():
     assert plan(ts, {"session__trial": True}, "down")["session"] is not True
 
 
+def g9_schema() -> Schema:
+    """Session.Segment holds the master's key among its secondary attributes; Session.Score references it."""
+    return Schema(
+        [
+            TableSpec("session", ("session_id",)),
+            TableSpec("session__segment", ("segment_id",), ("session_id",), master="session"),
+            TableSpec("session__score", ("segment_id", "score_id"), ("score",), master="session"),
+        ],
+        [
+            FK("session__segment", "session", {"session_id": "session_id"}),
+            FK("session__score", "session__segment", {"segment_id": "segment_id"}),
+        ],
+    )
+
+
+def test_part_anchored_on_a_sibling_part():
+    """A part reaches its master through the row of a sibling that holds the master's key among its secondary attributes."""
+    schema = g9_schema()
+    ts = traversal_schema(schema)
+    assert ts.group_of["session__score"] == "session"
+    assert ts.anchor["session__segment"] == ("session", (("session_id", "session_id"),))
+    assert ts.anchor["session__score"] == ("session__segment", (("segment_id", "segment_id"),))
+    assert "session__score" not in ts.carry and not ts.stray
+    (fk,) = ts.fks_of("session__score")
+    assert ts.is_free(fk)
+    db = make_db(
+        schema,
+        {
+            "session": [(1,), (2,)],
+            "session__segment": [(10, 1), (11, 1), (20, 2)],
+            "session__score": [(10, 1, 0), (11, 1, 0), (20, 1, 0)],
+        },
+    )
+    evaluate = Evaluator(schema, db)
+    seed = Cond("session__score", (repr(Condition("dict", "segment_id", 20)),), frozenset({"segment_id"}), True)
+    rows = rows_by_table(evaluate.rows(plan(ts, {"session__score": seed}, "down")))
+    assert rows == {"session": {(2,)}, "session__segment": {(20,)}, "session__score": {(20, 1)}}
+    seed = Cond("session", (repr(Condition("dict", "session_id", 1)),), frozenset({"session_id"}), True)
+    rows = rows_by_table(evaluate.rows(plan(ts, {"session": seed}, "down")))
+    assert rows["session__segment"] == {(10,), (11,)} and rows["session__score"] == {(10, 1), (11, 1)}
+    graph = RowGraph(schema, db)
+    assert graph.master(("session__score", (20, 1))) == ("session", (2,))
+
+
+def test_two_routes_to_the_master_are_stray():
+    """A part that references both its master and a sibling anchored on secondary attributes has two routes."""
+    schema = g9_schema()
+    ts = TraversalSchema(
+        [TableInfo(t.name, t.pk, schema.nullable[t.name], t.master) for t in schema.tables]
+        + [TableInfo("session__mark", ("mark", "segment_id", "session_id"), master="session")],
+        [ForeignKey(fk.child, fk.parent, tuple(fk.attr_map.items())) for fk in schema.fks]
+        + [
+            ForeignKey("session__mark", "session", (("session_id", "session_id"),)),
+            ForeignKey("session__mark", "session__segment", (("segment_id", "segment_id"),)),
+        ],
+    )
+    assert ts.anchor["session__mark"][0] == "session"
+    (stray,) = ts.stray
+    assert stray.parent == "session__segment"
+    with pytest.raises(DataJointError, match="cannot keep entity instances whole"):
+        plan(ts, {"session": True}, "down")
+
+
 def test_enforce_and_ignore_follow_foreign_keys_only():
     ts = traversal_schema(g1_schema())
     seed = cond("session__trial", "trial_id=2", {"trial_id"})

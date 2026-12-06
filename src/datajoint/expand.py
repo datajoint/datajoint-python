@@ -11,8 +11,8 @@ The rows are computed as restrictions on tables, without reading rows:
 
 1. A **schema description** (:class:`TraversalSchema`) holds the tables, their
    primary keys and nullable attributes, the foreign keys with their attribute
-   maps, and the master-part groups with the attributes that carry each
-   master's key in its parts. It is plain data, built from the connection's
+   maps, and the master-part groups with the anchor of each part: the member
+   of its group whose key it holds, and the attributes that hold it. It is plain data, built from the connection's
    dependency graph or by hand in tests.
 2. The **planner** (:func:`plan`) builds, for each table the expansion can reach,
    a restriction: a tree of terms (:class:`Cond`, :class:`Passed`, :class:`InSub`,
@@ -108,6 +108,43 @@ class ForeignKey:
         return any(c != p for c, p in self.attr_map)
 
 
+def anchor_through(parent: str, attr_map, anchors: Mapping, primary_key) -> tuple | None:
+    """
+    The anchor and anchor attributes that a foreign key to a member of a group gives the referencing part.
+
+    Parameters
+    ----------
+    parent : str
+        The referenced member: the master or another part of the same master.
+    attr_map : iterable of (str, str)
+        Each attribute of the part, paired with the parent attribute it references.
+    anchors : mapping
+        The anchor of each known member: ``(anchor, pairs)``, as in
+        :attr:`TraversalSchema.anchor`.
+    primary_key : callable
+        Returns the primary key of a table.
+
+    Returns
+    -------
+    tuple or None
+        ``(anchor, pairs)``: the parent's anchor, with the part's attributes
+        that the foreign key pairs with the parent's anchor attributes, when
+        these all lie in the parent's primary key; otherwise the parent itself,
+        with the part's attributes paired with the parent's primary key. None
+        if the parent's anchor is not known.
+    """
+    if parent not in anchors:
+        return None
+    anchor, pairs = anchors[parent]
+    by_parent = {p: c for c, p in attr_map}
+    key = set(primary_key(parent))
+    if all(q in key for q, _ in pairs):
+        mapped = tuple((by_parent.get(q), a) for q, a in pairs)
+        return None if any(c is None for c, _ in mapped) else (anchor, mapped)
+    mapped = tuple((by_parent.get(p), p) for p in primary_key(parent))
+    return None if any(c is None for c, _ in mapped) else (parent, mapped)
+
+
 class TraversalSchema:
     """
     The tables, foreign keys, and master-part groups a traversal needs.
@@ -127,13 +164,24 @@ class TraversalSchema:
     group_of : dict[str, str]
         For each table that belongs to a group through a chain of required
         foreign keys, and for each master with such parts, the master's name.
+    anchor : dict[str, tuple[str, tuple]]
+        For each member of a group, its anchor and anchor attributes: the member
+        of the group whose primary key it holds, and the pairs of each of its
+        attributes with the anchor's primary-key attribute it holds, in the
+        order of the anchor's primary key. The master is its own anchor. A part
+        whose foreign key leads to a member that holds the master's key in its
+        primary key has the master as its anchor; a part whose foreign key
+        leads to a part that holds its anchor's key among its secondary
+        attributes has that part as its anchor, and reaches the master through
+        that part's row.
     carry : dict[str, dict[str, str]]
-        For each member of a group, the attribute that carries each attribute of
-        the master's primary key. The master maps its key onto itself.
+        For each member of a group whose anchor is the master, the attribute
+        that carries each attribute of the master's primary key. The master
+        maps its key onto itself.
     stray : tuple[ForeignKey, ...]
-        Foreign keys between two members of one group that map the master's key
-        onto other attributes than the ones that carry it, such as a second,
-        renamed reference of a part to its master. They link rows of two entity
+        Foreign keys between two members of one group that reach the master by
+        another route than the child's anchor, such as a second, renamed
+        reference of a part to its master. They link rows of two entity
         instances of the group. Parts declared before DataJoint 2.4 may have
         them; later declarations are refused.
     """
@@ -153,6 +201,7 @@ class TraversalSchema:
                 parts[t.master].append(t.name)
         self.parts = {m: tuple(sorted(p)) for m, p in parts.items()}
         self.group_of: dict[str, str] = {}
+        self.anchor: dict[str, tuple[str, tuple]] = {}
         self.carry: dict[str, dict[str, str]] = {}
         for master, members in self.parts.items():
             self._find_chains(master, members)
@@ -195,9 +244,8 @@ class TraversalSchema:
         return cls(tables, fks)
 
     def _find_chains(self, master: str, parts: tuple) -> None:
-        """Find the parts that reach ``master`` through required foreign keys, and their carry attributes."""
-        key = self.tables[master].primary_key
-        carry = {master: {a: a for a in key}}
+        """Find the parts that reach ``master`` through required foreign keys, and their anchors."""
+        anchors = {master: (master, tuple((a, a) for a in self.tables[master].primary_key))}
         inner = nx.DiGraph()
         inner.add_nodes_from(parts)
         inner.add_edges_from((fk.parent, fk.child) for p in parts for fk in self._fks_of[p] if fk.parent in parts)
@@ -208,16 +256,18 @@ class TraversalSchema:
         for part in order:
             # a reference that keeps the attribute names is the chain when there is one
             for fk in sorted(self._fks_of[part], key=lambda fk: fk.renamed):
-                if fk.parent not in carry or self.is_nullable(fk):
+                if fk.parent not in anchors or self.is_nullable(fk):
                     continue
-                by_parent = {p: c for c, p in fk.attr_map}
-                mapped = {a: by_parent.get(carry[fk.parent][a]) for a in key}
-                if None not in mapped.values():
-                    carry[part] = mapped
+                found = anchor_through(fk.parent, fk.attr_map, anchors, self.primary_key)
+                if found is not None:
+                    anchors[part] = found
                     break
-        if len(carry) > 1:
-            self.carry.update(carry)
-            self.group_of.update({name: master for name in carry})
+        if len(anchors) > 1:
+            self.anchor.update(anchors)
+            for name, (anchor, pairs) in anchors.items():
+                if anchor == master:
+                    self.carry[name] = {m: c for c, m in pairs}
+            self.group_of.update({name: master for name in anchors})
 
     # --- facts about tables and foreign keys -------------------------------------
 
@@ -241,9 +291,7 @@ class TraversalSchema:
         group = self.group_of.get(fk.child)
         if group is None or self.group_of.get(fk.parent) != group:
             return False
-        by_parent = {p: c for c, p in fk.attr_map}
-        child, parent = self.carry[fk.child], self.carry[fk.parent]
-        return any(by_parent.get(parent[m]) != child[m] for m in self.tables[group].primary_key)
+        return anchor_through(fk.parent, fk.attr_map, self.anchor, self.primary_key) != self.anchor[fk.child]
 
     def is_free(self, fk: ForeignKey) -> bool:
         """True if the foreign key lies inside one group and stays inside one entity instance: it costs no step."""
@@ -263,7 +311,7 @@ class TraversalSchema:
                 attributes = ", ".join(c if c == p else f"{c} -> {p}" for c, p in fk.attr_map)
                 raise DataJointError(
                     f"The part {fk.child} references {fk.parent}, in its own master-part group, "
-                    f"under other attributes than the ones that carry the master's key ({attributes}). "
+                    f"by another route to the master than its chain of required foreign keys ({attributes}). "
                     "That foreign key links rows of two entity instances, so "
                     'part_integrity="cascade" cannot keep entity instances whole across it. '
                     "DataJoint 2.4 refuses such a part when it is declared; this one was declared "
@@ -726,11 +774,15 @@ def cross_up(schema: TraversalSchema, fk: ForeignKey, r) -> object:
 
 
 def lift(schema: TraversalSchema, part: str, r) -> object:
-    """R2's lift: the master rows of the part rows ``r``."""
-    master = schema.group_of[part]
-    carry = schema.carry[part]
-    pairs = tuple((carry[m], m) for m in schema.primary_key(master))
-    return step_up(schema, part, pairs, master, r, False)
+    """
+    R2's lift: the master rows of the part rows ``r``.
+
+    A part whose anchor is another part is lifted to its anchor's rows first,
+    and those to the master, one step per anchor.
+    """
+    anchor, pairs = schema.anchor[part]
+    up = step_up(schema, part, pairs, anchor, r, False)
+    return up if anchor == schema.group_of[part] else lift(schema, anchor, up)
 
 
 def reexpand(schema: TraversalSchema, part: str, r) -> object:
@@ -738,6 +790,11 @@ def reexpand(schema: TraversalSchema, part: str, r) -> object:
     if r is True or r is False:
         return r
     master = schema.group_of[part]
+    anchor, pairs = schema.anchor[part]
+    if anchor != master:
+        # the rows whose anchor row is in the selected entity instances
+        within = reexpand(schema, anchor, r)
+        return InSub(part, tuple(c for c, _ in pairs), anchor, tuple(a for _, a in pairs), within, names_rows=False)
     carry = schema.carry[part]
     key = schema.primary_key(master)
     rename = tuple((carry[m], m) for m in key)

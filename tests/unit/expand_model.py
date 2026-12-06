@@ -25,10 +25,12 @@ Model
   MATCH SIMPLE). Foreign keys can share attributes, so partial NULLs occur.
 - A part belongs to its master through a chain of required (not nullable)
   foreign keys, to the master or to another part of the same master, in the
-  primary key or not. The chain maps attributes of the part onto the master's
-  primary key: those attributes carry the master's key. The master and its parts
-  form a group, and an entity instance is a master row with the part rows that
-  carry its key.
+  primary key or not. Each member of a group has an anchor, the member whose
+  primary key it holds: the master for a part whose chain holds the master's key
+  in the primary key of every part along it, or the referenced part when that
+  part holds its anchor's key among its secondary attributes. A part row's master
+  row is its anchor row's master row. The master and its parts form a group, and
+  an entity instance is a master row with the part rows that reach it.
 - A database is ``{table: {pk_tuple: row_dict}}``, where ``pk_tuple`` lists the
   primary-key values in the order of ``TableSpec.pk``.
 """
@@ -110,9 +112,9 @@ class Schema:
     group : dict[str, str]
         For each master with parts in its group, and for each such part, the
         master's name.
-    carry : dict[str, dict[str, str]]
-        For each member of a group, the attribute that carries each attribute of
-        the master's key.
+    anchor : dict[str, tuple[str, dict[str, str]]]
+        For each member of a group, its anchor and, for each attribute of the
+        anchor's primary key, the member's attribute that holds it.
     """
 
     def __init__(self, tables: Iterable[TableSpec], fks: Iterable[FK]) -> None:
@@ -121,7 +123,7 @@ class Schema:
         self._by_name = {t.name: t for t in self.tables}
         self.nullable = {t.name: self._nullable(t) for t in self.tables}
         self.group = {}
-        self.carry = {}
+        self.anchor = {}
         for t in self.tables:
             parts = [p for p in self.tables if p.master == t.name]
             if parts:
@@ -159,19 +161,21 @@ class Schema:
         return frozenset(nullable)
 
     def _find_chains(self, master: TableSpec, parts: list) -> None:
-        carry = {master.name: {a: a for a in master.pk}}
+        anchors = {master.name: (master.name, {a: a for a in master.pk})}
         for part in parts:  # declaration order: a referenced sibling comes first
             for fk in self.fks_of(part.name):
-                if fk.parent not in carry or self.is_nullable(fk):
+                if fk.parent not in anchors or self.is_nullable(fk):
                     continue
                 by_parent = {p: c for c, p in fk.attr_map.items()}
-                mapped = {a: by_parent.get(carry[fk.parent][a]) for a in master.pk}
-                if None not in mapped.values():
-                    carry[part.name] = mapped
-                    break
-        if len(carry) > 1:
-            self.carry.update(carry)
-            self.group.update({name: master.name for name in carry})
+                anchor, held = anchors[fk.parent]
+                if set(held.values()) <= set(self.table(fk.parent).pk):
+                    anchors[part.name] = (anchor, {a: by_parent[q] for a, q in held.items()})
+                else:  # the parent holds its anchor's key among its secondary attributes
+                    anchors[part.name] = (fk.parent, {p: by_parent[p] for p in self.table(fk.parent).pk})
+                break
+        if len(anchors) > 1:
+            self.anchor.update(anchors)
+            self.group.update({name: master.name for name in anchors})
 
     def quotient(self) -> nx.DiGraph:
         """The graph of groups: each master merged with the parts in its group."""
@@ -230,12 +234,15 @@ class RowGraph:
                         self._free_children[p].add(c)
         self._master = {}
         instances = defaultdict(set)
-        for table, master in schema.group.items():
-            carry = schema.carry[table]
-            for key, row in db[table].items():
-                m = (master, tuple(row[carry[a]] for a in schema.table(master).pk))
-                self._master[(table, key)] = m
-                instances[m].add((table, key))
+        for table in schema.tables:  # declaration order: an anchor comes before the parts it anchors
+            if table.name not in schema.group:
+                continue
+            anchor, held = schema.anchor[table.name]
+            for key, row in db[table.name].items():
+                anchor_row = (anchor, tuple(row[held[a]] for a in schema.table(anchor).pk))
+                m = anchor_row if anchor == table.name else self._master[anchor_row]
+                self._master[(table.name, key)] = m
+                instances[m].add((table.name, key))
         self._inst = {r: frozenset(instances[m]) for r, m in self._master.items()}
 
     def child(self, r):
