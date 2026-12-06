@@ -380,6 +380,10 @@ class Connection:
         )
         if self.conn_info.get("database_name"):
             kwargs["dbname"] = self.conn_info["database_name"]
+        if not self.adapter.connects_to_server:
+            # Resource settings of an in-memory database, applied once when it opens
+            for name in ("memory_limit", "threads", "temp_directory"):
+                kwargs[name] = self._config[f"database.{name}"]
         return kwargs
 
     def connect(self) -> None:

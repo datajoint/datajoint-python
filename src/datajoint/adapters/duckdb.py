@@ -358,13 +358,35 @@ class DuckDBAdapter(DatabaseAdapter):
     # Connection Management
     # =========================================================================
 
-    def connect(self, host: str | None = None, port: int | None = None, user=None, password=None, **kwargs: Any) -> Any:
+    def connect(
+        self,
+        host: str | None = None,
+        port: int | None = None,
+        user=None,
+        password=None,
+        *,
+        memory_limit: str | None = None,
+        threads: int | None = None,
+        temp_directory: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """
         Open a new, empty database in memory.
 
         The server arguments are not used. File, URL, and extension access are
         turned off and DuckDB's settings are locked, so SQL text can reach only
         the tables of the database.
+
+        Parameters
+        ----------
+        memory_limit : str, optional
+            Most memory the database may use, such as ``"4GB"`` or ``"50%"``
+            (``database.memory_limit``). None keeps DuckDB's default.
+        threads : int, optional
+            Number of worker threads (``database.threads``). None keeps DuckDB's default.
+        temp_directory : str, optional
+            Directory where data larger than memory spills (``database.temp_directory``).
+            None keeps DuckDB's default.
 
         Returns
         -------
@@ -375,7 +397,14 @@ class DuckDBAdapter(DatabaseAdapter):
         try:
             # The settings are applied with SET after connecting: the order of a
             # config dict passed to connect() is not kept, and lock_configuration
-            # must come last.
+            # must come last. The resource settings are applied first: they cannot
+            # change once the settings are locked.
+            if memory_limit is not None:
+                con.execute(f"SET memory_limit = {self.quote_string(str(memory_limit))}")
+            if threads is not None:
+                con.execute(f"SET threads = {int(threads)}")
+            if temp_directory is not None:
+                con.execute(f"SET temp_directory = {self.quote_string(str(temp_directory))}")
             for setting in (
                 "SET enable_external_access = false",
                 "SET autoinstall_known_extensions = false",
@@ -554,20 +583,14 @@ class DuckDBAdapter(DatabaseAdapter):
         """DROP TABLE statement."""
         return f"DROP TABLE {'IF EXISTS ' if if_exists else ''}{table_name}"
 
-    alter_table_sql = PostgreSQLAdapter.alter_table_sql
-    _order_renames = staticmethod(PostgreSQLAdapter._order_renames)
+    supports_alter = False
 
-    def _alter_column_clauses(self, old: dict[str, Any], new: dict[str, Any]) -> list[str]:
-        """
-        ALTER COLUMN clauses as on PostgreSQL, with a ``CURRENT_TIMESTAMP`` default
-        written as the local time cut to the declared precision, as on declare.
-        """
-        clauses = PostgreSQLAdapter._alter_column_clauses(self, old, new)  # type: ignore[arg-type]
-        for i, clause in enumerate(clauses):
-            head, sep, default = clause.partition(" SET DEFAULT ")
-            if sep:
-                clauses[i] = head + sep + self._default_expression(default, new.get("comment"))
-        return clauses
+    def _refuse_alter(self, *args: Any, **kwargs: Any) -> Any:
+        raise errors.DataJointError(
+            "alter() is not available on the in-memory backend: declare the schema again with the new definitions."
+        )
+
+    alter_table_sql = _refuse_alter
 
     def alter_table_ddl(
         self,
@@ -576,42 +599,17 @@ class DuckDBAdapter(DatabaseAdapter):
         changes: list[dict[str, Any]],
         table_comment: str | None = None,
     ) -> list[str]:
-        """
-        Statements that apply ``Table.alter()`` changes, as on PostgreSQL.
-
-        DuckDB applies one change per ALTER TABLE statement. It refuses to drop,
-        rename, or change the type of a column of a table that has a secondary
-        index; that refusal is reported as a DataJointError.
-        """
-        statements = PostgreSQLAdapter.alter_table_ddl(self, full_table_name, drop, changes, table_comment)  # type: ignore[arg-type]
-        # PostgreSQL combines clauses in one ALTER TABLE; DuckDB takes one per statement
-        split = []
-        prefix = f"ALTER TABLE {full_table_name}\n\t"
-        for statement in statements:
-            if statement.startswith(prefix):
-                for clause in statement[len(prefix) :].split(",\n\t"):
-                    if clause.startswith("ADD COLUMN "):
-                        clause = self.add_column_clause(clause[len("ADD COLUMN ") :])
-                    split.append(f"ALTER TABLE {full_table_name} {clause}")
-            else:
-                split.append(statement)
-        return split
+        """Refused: an in-memory schema is revised by declaring it again."""
+        return self._refuse_alter()
 
     def add_column_clause(self, column_sql: str) -> str:
         """
         ADD COLUMN without the length check.
 
         DuckDB cannot add a column with a CHECK constraint, so an attribute added to
-        an existing table by ``alter()`` has no length check.
+        an existing table (``migrate_job_metadata``) has no length check.
         """
         return "ADD COLUMN " + re.sub(r" CHECK \(length\(.+\) <= \d+\)$", "", column_sql)
-
-    def _type_conversion(self, name: str, old_type: str, new_type: str) -> str | None:
-        """The USING expression for a type change; DuckDB converts as PostgreSQL does, JSON through to_json."""
-        using = PostgreSQLAdapter._type_conversion(self, name, old_type, new_type)  # type: ignore[arg-type]
-        if using is not None and using.startswith("to_jsonb("):
-            using = "to_json(" + using[len("to_jsonb(") :]
-        return using
 
     add_comment_sql = PostgreSQLAdapter.add_comment_sql
 
@@ -855,8 +853,8 @@ class DuckDBAdapter(DatabaseAdapter):
         elif upper.startswith("DECIMAL("):
             sql_type = "decimal" + data_type[7:].replace(" ", "")
         elif upper == "VARCHAR":
-            # The length is in DataJoint's CHECK, or, for an attribute added by alter(),
-            # which DuckDB cannot add with a CHECK, in the core-type marker of the comment
+            # The length is in DataJoint's CHECK, or, for an attribute added to an existing
+            # table, which DuckDB cannot add with a CHECK, in the core-type marker of the comment
             length = re.fullmatch(r"\(length\(.+\) <= (\d+)\)", row.get("check_expression") or "") or re.match(
                 r":(?:var)?char\((\d+)\):", row.get("column_comment") or ""
             )
@@ -1154,11 +1152,6 @@ class DuckDBAdapter(DatabaseAdapter):
         if isinstance(error, duckdb.CatalogException):
             if re.search(r"Table with name .* does not exist", message):
                 return errors.MissingTableError(message, query)
-            if "Cannot drop this column" in message or "Cannot alter entry" in message or "depends on it" in message:
-                return errors.DataJointError(
-                    "The in-memory backend cannot drop, rename, or change the type of an attribute of a table "
-                    "that has a secondary index. " + message
-                )
             schema_exists = re.match(r'.*Schema with name "(.+)" already exists', message, re.S)
             if schema_exists and re.match(r"\s*CREATE\s+SCHEMA", query, re.I):
                 return errors.DataJointError(
@@ -1167,19 +1160,11 @@ class DuckDBAdapter(DatabaseAdapter):
                 )
             return errors.DataJointError(message)
         if isinstance(error, duckdb.BinderException):
-            if "Cannot change the type of a column that has a CHECK constraint" in message:
-                return errors.DataJointError(
-                    "The in-memory backend cannot change the type of a char or varchar attribute, "
-                    "whose length is checked by a constraint. " + message
-                )
             if "Referenced column" in message and "not found" in message:
                 return errors.UnknownAttributeError(message)
             return errors.QuerySyntaxError(message, query)
         if isinstance(error, duckdb.DependencyException):
-            return errors.DataJointError(
-                "The in-memory backend cannot drop, rename, or change the type of an attribute of a table "
-                "that has a secondary index. " + message
-            )
+            return errors.DataJointError(message)
         if isinstance(error, duckdb.ConnectionException):
             return errors.DataJointError("The in-memory database was closed; its contents are gone. " + message)
         return error

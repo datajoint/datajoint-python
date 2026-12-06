@@ -131,6 +131,7 @@ def test_redeclare_from_describe(schema_indexes):
         ChildCopy.definition = CHILD_DEFINITION
 
 
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 def test_alter_unchanged_definition(schema_indexes, monkeypatch):
     """alter() with an unchanged definition runs no statement."""
     connection = Child.connection
@@ -198,6 +199,7 @@ class Unsorted(dj.Manual):
     """
 
 
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 @pytest.mark.parametrize(
     "table, expected",
     [

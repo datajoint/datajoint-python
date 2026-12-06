@@ -56,6 +56,7 @@ import copy
 import json
 import logging
 import os
+import re
 import stat
 import warnings
 from contextlib import contextmanager
@@ -67,6 +68,9 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .errors import DataJointError
+
+# An amount of memory in the units DuckDB reads, or a share of the machine's memory
+_MEMORY_LIMIT = re.compile(r"(\d+(?:\.\d+)?)\s*(?:(?:[KMGT]i?)?B|%)", re.IGNORECASE)
 
 CONFIG_FILENAME = "datajoint.json"
 SECRETS_DIRNAME = ".secrets"
@@ -398,6 +402,49 @@ class DatabaseSettings(BaseSettings):
         description="Default for Schema create_tables parameter. "
         "Set to False for production mode to prevent automatic table creation.",
     )
+
+    memory_limit: str | None = Field(
+        default=None,
+        validation_alias="DJ_MEMORY_LIMIT",
+        description=(
+            "In-memory backend only: the most memory a database may use, such as '4GB', '512MiB', or "
+            "'50%' of the machine's memory. None (default) keeps DuckDB's default of 80%. Read when "
+            "the connection opens."
+        ),
+    )
+    threads: int | None = Field(
+        default=None,
+        ge=1,
+        validation_alias="DJ_THREADS",
+        description=(
+            "In-memory backend only: the number of worker threads of a database. None (default) keeps "
+            "DuckDB's default, one per CPU core. Read when the connection opens."
+        ),
+    )
+    temp_directory: str | None = Field(
+        default=None,
+        min_length=1,
+        validation_alias="DJ_TEMP_DIRECTORY",
+        description=(
+            "In-memory backend only: the directory where data larger than memory spills. None "
+            "(default) keeps DuckDB's default, '.tmp' in the current working directory. Read when "
+            "the connection opens."
+        ),
+    )
+
+    @field_validator("memory_limit")
+    @classmethod
+    def _check_memory_limit(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not _MEMORY_LIMIT.fullmatch(value) or float(_MEMORY_LIMIT.fullmatch(value)[1]) <= 0:
+                raise ValueError(
+                    f"database.memory_limit must be a positive amount with a unit, such as '4GB', "
+                    f"'512MiB', or '50%'; got {value!r}"
+                )
+            if value.endswith("%") and float(value[:-1]) > 100:
+                raise ValueError(f"database.memory_limit cannot exceed 100%; got {value!r}")
+        return value
 
     @model_validator(mode="after")
     def set_default_port_from_backend(self) -> "DatabaseSettings":

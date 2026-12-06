@@ -18,6 +18,8 @@ import datajoint as dj
 from datajoint.declare import alter
 from datajoint.errors import DataJointError
 
+pytestmark = pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
+
 
 REFERENCE_NUMBERS = itertools.count()
 
@@ -58,8 +60,6 @@ def alter_to(schema, table, definition):
 
 @pytest.mark.backend_agnostic
 def test_change_type(schema_by_backend):
-    if schema_by_backend.connection.adapter.backend == "duckdb":
-        pytest.skip("DuckDB cannot change the type of a char or varchar column, which has a length check")
     Measurement = declare_measurement(
         schema_by_backend,
         """
@@ -251,8 +251,6 @@ def test_change_table_comment(schema_by_backend):
 
 @pytest.mark.backend_agnostic
 def test_combined_changes(schema_by_backend):
-    if schema_by_backend.connection.adapter.backend == "duckdb":
-        pytest.skip("DuckDB cannot change the type of a char or varchar column, which has a length check")
     Measurement = declare_measurement(
         schema_by_backend,
         """
@@ -361,8 +359,6 @@ def test_swap_and_chain_renames(schema_by_backend):
 
 @pytest.mark.backend_agnostic
 def test_change_to_enum(schema_by_backend):
-    if schema_by_backend.connection.adapter.backend == "duckdb":
-        pytest.skip("DuckDB cannot change the type of a char or varchar column, which has a length check")
     Measurement = declare_measurement(
         schema_by_backend,
         """

@@ -124,6 +124,44 @@ def test_closed_database_is_not_reopened(conn):
         conn.connect()
 
 
+def _setting(connection, name):
+    return connection.query(f"SELECT current_setting('{name}')").fetchone()[0]
+
+
+def test_resource_settings_apply_when_the_connection_opens(tmp_path):
+    spill = str(tmp_path / "spill")
+    with dj.config.override(database__memory_limit="512MiB", database__threads=2, database__temp_directory=spill):
+        connection = dj.Connection(backend="duckdb")
+    try:
+        assert _setting(connection, "memory_limit") == "512.0 MiB"
+        assert _setting(connection, "threads") == 2
+        assert _setting(connection, "temp_directory") == spill
+        # The settings are locked once the database is open
+        with pytest.raises(Exception, match="(?i)locked"):
+            connection.query("SET threads = 1")
+    finally:
+        connection.close()
+
+
+def test_resource_settings_default_to_duckdb_defaults():
+    connection = dj.Connection(backend="duckdb")
+    reference = duckdb.connect(":memory:")
+    try:
+        for name in ("memory_limit", "threads"):
+            assert _setting(connection, name) == reference.execute(f"SELECT current_setting('{name}')").fetchone()[0]
+    finally:
+        reference.close()
+        connection.close()
+
+
+def test_instance_takes_resource_settings():
+    instance = dj.Instance(backend="duckdb", database__threads=3)
+    try:
+        assert _setting(instance.connection, "threads") == 3
+    finally:
+        instance.connection.close()
+
+
 def test_import_does_not_import_duckdb():
     code = "import sys, datajoint; print('duckdb' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.strip() == "False"
@@ -396,7 +434,7 @@ def test_float32_out_of_range_is_refused(conn, safemode_off):
     assert Single.fetch1("value") == pytest.approx(3e38)
 
 
-def test_current_timestamp_default_reads_back_and_alters(conn, safemode_off):
+def test_current_timestamp_default_reads_back(conn, safemode_off):
     schema = dj.Schema("stamps", connection=conn)
 
     @schema
@@ -404,19 +442,37 @@ def test_current_timestamp_default_reads_back_and_alters(conn, safemode_off):
         definition = """
         id : int32
         ---
-        stamp = null : datetime(3)
+        stamp = CURRENT_TIMESTAMP : datetime(3)
         """
 
-    Stamped.definition = """
-    id : int32
-    ---
-    stamp = CURRENT_TIMESTAMP : datetime(3)
-    """
-    Stamped.alter(prompt=False)
     assert Stamped.heading.attributes["stamp"].default == "CURRENT_TIMESTAMP(3)"
     assert "stamp=CURRENT_TIMESTAMP(3)" in Stamped.describe(printout=False).replace(" ", "")
     Stamped.insert1(dict(id=1))
     assert Stamped.fetch1("stamp").microsecond % 1000 == 0
+
+
+def test_alter_is_refused(conn, safemode_off):
+    schema = dj.Schema("revised", connection=conn)
+
+    @schema
+    class Note(dj.Lookup):
+        definition = """
+        id : int32
+        ---
+        text : varchar(8)
+        """
+
+    Note.definition = """
+    id : int32
+    ---
+    text : varchar(16)
+    """
+    with pytest.raises(DataJointError, match="declare the schema again"):
+        Note.alter(prompt=False)
+    with pytest.raises(DataJointError, match="declare the schema again"):
+        described = Note.describe(printout=False)
+        dj.declare.alter(Note.definition, described, {}, conn.adapter, full_table_name=Note.full_table_name)
+    assert Note.heading.attributes["text"].type == "varchar(8)"
 
 
 def test_replace_overwrites_a_row(lab):
@@ -424,6 +480,27 @@ def test_replace_overwrites_a_row(lab):
     Subject.insert1(dict(subject_id=1, species="mouse"))
     Subject.insert1(dict(subject_id=1, species="rat"), replace=True)
     assert Subject.fetch1("species") == "rat"
+
+
+def test_replace_refuses_a_referenced_row(lab):
+    Subject, Session, *_ = lab
+    Subject.insert([dict(subject_id=1, species="mouse"), dict(subject_id=2, species="rat")])
+    Session.insert1(dict(subject_id=1, session=1, partner=2))
+    # Referenced by Session's primary key, and by its renamed secondary foreign key
+    for subject_id in (1, 2):
+        with pytest.raises(IntegrityError, match="delete or update a parent row"):
+            Subject.insert1(dict(subject_id=subject_id, species="vole"), replace=True)
+    with pytest.raises(IntegrityError, match="delete or update a parent row"):
+        Subject.insert(Subject.proj(species="'vole'"), replace=True)
+    assert sorted(Subject.to_arrays("species").tolist()) == ["mouse", "rat"]
+    # A row that nothing refers to is replaced, from rows or from a query
+    Subject.insert1(dict(subject_id=3, species="mouse"))
+    Subject.insert1(dict(subject_id=3, species="vole"), replace=True)
+    Subject.insert((Subject & "subject_id = 3").proj(species="'shrew'"), replace=True)
+    assert (Subject & "subject_id = 3").fetch1("species") == "shrew"
+    # A row of the child table is replaced: only rows referring to it matter
+    Session.insert1(dict(subject_id=1, session=1, partner=None), replace=True)
+    assert Session.fetch1("partner") is None
 
 
 def test_percent_signs_in_declared_text_are_kept(conn, safemode_off):

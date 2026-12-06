@@ -15,6 +15,8 @@ write they guard, so a refused write leaves an open transaction usable:
 - ``insert``, ``insert1`` and ``update1`` raise ``IntegrityError`` when a row
   refers to a parent row that does not exist. A row whose foreign-key
   attributes include a NULL is not checked, as on the servers.
+- ``insert(replace=True)`` raises ``IntegrityError`` when rows elsewhere refer
+  to a row it would replace, as MySQL's ``REPLACE`` does.
 - ``delete_quick`` raises ``IntegrityError`` when rows elsewhere refer to the
   rows it would remove. ``delete`` removes the referring rows first, so its
   cascade passes the check.
@@ -55,7 +57,7 @@ def _cache(connection) -> dict:
 
 
 def clear_cache(connection) -> None:
-    """Forget the foreign keys read so far: a table was declared, altered, or dropped."""
+    """Forget the foreign keys read so far: a table was declared or dropped."""
     connection._foreign_key_cache = {}
 
 
@@ -253,23 +255,82 @@ def check_update(table, where: str, changes: dict[str, tuple[str, Any]]) -> None
             _check_values(table.connection, fk, [tuple(key)])
 
 
+def _parent_foreign_keys(table) -> list[dict[str, Any]]:
+    """Recorded foreign keys of other tables that refer to ``table``."""
+    return [
+        fk
+        for fk in _foreign_keys(
+            table.connection, "f.parent_schema = %s AND f.parent_table = %s", (table.database, table.table_name)
+        )
+        if fk["child"] != (table.database, table.table_name)  # a table cannot refer to itself in DataJoint
+    ]
+
+
+def _referring_row_sql(adapter, fk: dict[str, Any], source: str) -> str:
+    """SQL returning a row when a row of the child table refers to a row of ``source`` (aliased d)."""
+    q = adapter.quote_identifier
+    match = " AND ".join(f"d.{q(ref)} = c.{q(col)}" for col, ref in zip(fk["columns"], fk["ref_columns"]))
+    return (
+        f"SELECT 1 FROM {_full_name(adapter, fk['child'])} AS c WHERE EXISTS ("
+        f"SELECT 1 FROM {source} AS d WHERE {match}) LIMIT 1"
+    )
+
+
+def check_replace_rows(table, rows: list[dict[str, Any]]) -> None:
+    """
+    Raise if rows elsewhere refer to a row that ``insert(replace=True)`` would replace.
+
+    MySQL's ``REPLACE`` removes the old row before writing the new one, so it fails
+    when the old row is referenced; the in-memory backend refuses the same writes.
+
+    Parameters
+    ----------
+    table : Table
+        The table inserted into.
+    rows : list[dict]
+        Rows as ``Table`` prepares them (see ``check_insert_rows``).
+    """
+    adapter = table.adapter
+    q = adapter.quote_identifier
+    for fk in _parent_foreign_keys(table):
+        found: set[tuple] = set()
+        for row in rows:
+            entry = dict(zip(row["names"], zip(row["placeholders"], row["values"])))
+            key = []
+            for ref in fk["ref_columns"]:
+                placeholder, value = entry.get(ref, (None, None))
+                if placeholder != "%s" or value is None:
+                    break  # a key attribute left out matches no existing row
+                key.append(value)
+            else:
+                found.add(tuple(key))
+        keys = sorted(found, key=repr)
+        casts = ", ".join(f"CAST(%s AS {data_type})" for data_type in fk["types"])
+        columns = ", ".join(q(ref) for ref in fk["ref_columns"])
+        for start in range(0, len(keys), _BATCH):
+            batch = keys[start : start + _BATCH]
+            source = f"(SELECT * FROM (VALUES {', '.join([f'({casts})'] * len(batch))}) AS v({columns}))"
+            sql = _referring_row_sql(adapter, fk, source)
+            if table.connection.query(sql, args=list(itertools.chain.from_iterable(batch))).fetchone():
+                raise _violation(adapter, fk, "Cannot delete or update a parent row")
+
+
+def check_replace_query(table, fields: list[str], select_sql: str) -> None:
+    """Raise if rows elsewhere refer to a row that an ``INSERT ... SELECT`` with replace would replace."""
+    for fk in _parent_foreign_keys(table):
+        if set(fk["ref_columns"]) <= set(fields):
+            if table.connection.query(_referring_row_sql(table.adapter, fk, f"({select_sql})")).fetchone():
+                raise _violation(table.adapter, fk, "Cannot delete or update a parent row")
+
+
 def check_delete(table) -> None:
     """Raise if rows elsewhere refer to the rows that ``delete_quick`` would remove."""
     adapter = table.adapter
     q = adapter.quote_identifier
-    for fk in _foreign_keys(
-        table.connection, "f.parent_schema = %s AND f.parent_table = %s", (table.database, table.table_name)
-    ):
-        if fk["child"] == (table.database, table.table_name):
-            continue  # a table cannot refer to itself in DataJoint
+    for fk in _parent_foreign_keys(table):
         selected = ", ".join(q(ref) for ref in fk["ref_columns"])
-        match = " AND ".join(f"d.{q(ref)} = c.{q(col)}" for col, ref in zip(fk["columns"], fk["ref_columns"]))
-        sql = (
-            f"SELECT 1 FROM {_full_name(adapter, fk['child'])} AS c WHERE EXISTS ("
-            f"SELECT 1 FROM (SELECT {selected} FROM {table.full_table_name}{table.where_clause()}) AS d WHERE {match}"
-            ") LIMIT 1"
-        )
-        if table.connection.query(sql).fetchone():
+        source = f"(SELECT {selected} FROM {table.full_table_name}{table.where_clause()})"
+        if table.connection.query(_referring_row_sql(adapter, fk, source)).fetchone():
             raise _violation(adapter, fk, "Cannot delete or update a parent row")
 
 

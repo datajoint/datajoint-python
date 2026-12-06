@@ -341,10 +341,15 @@ class Table(QueryExpression):
         Raises
         ------
         DataJointError
-            If called inside a transaction. On PostgreSQL, alter() runs its
-            statements in a transaction of its own, so that a failure in any of
-            them leaves the table as it was.
+            If called inside a transaction, or on the in-memory backend, whose
+            schemas are revised by declaring them again. On PostgreSQL, alter()
+            runs its statements in a transaction of its own, so that a failure in
+            any of them leaves the table as it was.
         """
+        if not self.connection.adapter.supports_alter:
+            raise DataJointError(
+                "alter() is not available on the in-memory backend: declare the schema again with the new definitions."
+            )
         if self.connection.in_transaction:
             raise DataJointError("Cannot update table declaration inside a transaction, e.g. from inside a populate/make call")
         if context is None:
@@ -397,8 +402,6 @@ class Table(QueryExpression):
                 else:
                     # reset heading
                     self.__class__._heading = Heading(table_info=self.heading.table_info)
-                    if adapter.records_foreign_keys:
-                        foreign_key_catalog.clear_cache(self.connection)  # column types may have changed
                     if prompt:
                         logger.info("Table altered")
 
@@ -849,7 +852,9 @@ class Table(QueryExpression):
             (b) a pathlib.Path object specifying a path relative to the current
             directory with a CSV file, the contents of which will be inserted.
         replace : bool, optional
-            If True, replaces the existing tuple.
+            If True, replaces the existing tuple. On MySQL and the in-memory
+            backend, replacing a row that other rows refer to raises
+            IntegrityError.
         skip_duplicates : bool, optional
             If True, silently skip rows with duplicate primary key values.
             On **PostgreSQL**, secondary unique constraint violations still
@@ -935,6 +940,8 @@ class Table(QueryExpression):
             select_sql = rows.make_sql(fields)
             if self.adapter.records_foreign_keys:
                 foreign_key_catalog.check_insert_query(self, fields, select_sql)
+                if replace:
+                    foreign_key_catalog.check_replace_query(self, fields, select_sql)
             query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {select_sql}{duplicate}"
             self.connection.query(query)
             return
@@ -973,6 +980,8 @@ class Table(QueryExpression):
         self._attach_provenance(rows, field_list)
         if rows and self.adapter.records_foreign_keys:
             foreign_key_catalog.check_insert_rows(self, rows)
+            if replace:
+                foreign_key_catalog.check_replace_rows(self, rows)
         if rows:
             try:
                 # Handle empty field_list (all-defaults insert)

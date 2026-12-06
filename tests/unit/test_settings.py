@@ -332,6 +332,9 @@ ENV_PRECEDENCE_CASES = {
     "database.use_tls": ("DJ_USE_TLS", "false", True),
     "database.database_prefix": ("DJ_DATABASE_PREFIX", "env_", "file_"),
     "database.create_tables": ("DJ_CREATE_TABLES", "false", True),
+    "database.memory_limit": ("DJ_MEMORY_LIMIT", "2GB", "1GB"),
+    "database.threads": ("DJ_THREADS", "4", 2),
+    "database.temp_directory": ("DJ_TEMP_DIRECTORY", "/env/spill", "/file/spill"),
     "display.diagram_direction": ("DJ_DIAGRAM_DIRECTION", "TB", "LR"),
     "display.diagram_theme": ("DJ_DIAGRAM_THEME", "dark", "light"),
     "display.diagram_fontname": ("DJ_DIAGRAM_FONTNAME", "Courier", "Times"),
@@ -1326,6 +1329,62 @@ class TestBackendConfiguration:
 
         assert "database.backend" in ENV_VAR_MAPPING
         assert ENV_VAR_MAPPING["database.backend"] == "DJ_BACKEND"
+
+
+class TestInMemoryResourceSettings:
+    """memory_limit, threads and temp_directory of the in-memory backend."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate_dj_env(self, monkeypatch):
+        for var in ("DJ_MEMORY_LIMIT", "DJ_THREADS", "DJ_TEMP_DIRECTORY"):
+            monkeypatch.delenv(var, raising=False)
+
+    def test_defaults_keep_duckdb_defaults(self):
+        from datajoint.settings import DatabaseSettings
+
+        settings = DatabaseSettings()
+        assert (settings.memory_limit, settings.threads, settings.temp_directory) == (None, None, None)
+
+    @pytest.mark.parametrize("value", ["4GB", "512MiB", "1.5gb", "50%", " 2 GB ", "100B"])
+    def test_memory_limit_accepted(self, value):
+        from datajoint.settings import DatabaseSettings
+
+        assert DatabaseSettings(DJ_MEMORY_LIMIT=value).memory_limit == value.strip()
+
+    @pytest.mark.parametrize("value", ["4", "lots", "-1GB", "0GB", "150%", "4 GBs"])
+    def test_memory_limit_refused(self, value):
+        from datajoint.settings import DatabaseSettings
+
+        with pytest.raises(ValidationError, match="memory_limit"):
+            DatabaseSettings(DJ_MEMORY_LIMIT=value)
+
+    @pytest.mark.parametrize("value", [0, -2, "many"])
+    def test_threads_refused(self, value):
+        from datajoint.settings import DatabaseSettings
+
+        with pytest.raises(ValidationError):
+            DatabaseSettings(DJ_THREADS=value)
+
+    def test_temp_directory_refuses_empty(self):
+        from datajoint.settings import DatabaseSettings
+
+        with pytest.raises(ValidationError):
+            DatabaseSettings(DJ_TEMP_DIRECTORY="")
+
+    def test_read_from_environment(self, monkeypatch):
+        from datajoint.settings import DatabaseSettings
+
+        monkeypatch.setenv("DJ_MEMORY_LIMIT", "2GB")
+        monkeypatch.setenv("DJ_THREADS", "4")
+        monkeypatch.setenv("DJ_TEMP_DIRECTORY", "/scratch/spill")
+        settings = DatabaseSettings()
+        assert (settings.memory_limit, settings.threads, settings.temp_directory) == ("2GB", 4, "/scratch/spill")
+
+    def test_assignment_is_validated(self):
+        with pytest.raises(ValidationError):
+            dj.config.database.threads = 0
+        with dj.config.override(database__memory_limit="1GB"):
+            assert dj.config["database.memory_limit"] == "1GB"
 
 
 class TestLogLevel:

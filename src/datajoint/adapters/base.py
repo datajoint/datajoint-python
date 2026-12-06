@@ -950,6 +950,10 @@ class DatabaseAdapter(ABC):
         """
         return True  # Default for MySQL, override in PostgreSQL
 
+    #: Whether ``Table.alter()`` can change a declared table. The in-memory
+    #: backend refuses it: its schemas are revised by declaring them again.
+    supports_alter = True
+
     @property
     def supports_transactional_ddl(self) -> bool:
         """

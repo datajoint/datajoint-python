@@ -170,6 +170,7 @@ def test_table_comments(connection_by_backend, backend, prefix):
 
 
 @pytest.mark.backend_agnostic
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 def test_alter_adds_enum_attribute(connection_by_backend, backend, prefix):
     """Altering a table to add an enum attribute works on both backends.
 

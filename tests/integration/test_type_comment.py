@@ -163,6 +163,8 @@ def test_declared_types_round_trip(schema_by_backend):
 
     assert _attribute_lines(Job(Analysis()).definition) == ["subject_id : int32", "sample_id : uuid"]
 
+    if not Sample.connection.adapter.supports_alter:
+        return  # the in-memory backend refuses alter()
     Sample.definition = Sample.definition.replace(
         "note = null : varchar(255)", "note = null : varchar(255)\n        size = 0 : int16"
     )

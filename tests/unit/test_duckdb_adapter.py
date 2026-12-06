@@ -55,6 +55,14 @@ def test_length_check(adapter):
     )
 
 
+def test_alter_is_refused(adapter):
+    assert not adapter.supports_alter
+    with pytest.raises(DataJointError, match="declare the schema again"):
+        adapter.alter_table_ddl('"s"."t"', ["a"], [])
+    with pytest.raises(DataJointError, match="declare the schema again"):
+        adapter.alter_table_sql('"s"."t"')
+
+
 def test_current_timestamp_default(adapter):
     column = adapter.format_column_definition(
         "t", "TIMESTAMP", default="NOT NULL DEFAULT CURRENT_TIMESTAMP", comment=":datetime(3):"
