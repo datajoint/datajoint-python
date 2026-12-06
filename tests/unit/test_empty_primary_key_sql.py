@@ -31,6 +31,7 @@ class _RecordingConnection:
 
     def __init__(self, backend):
         self.adapter = get_adapter(backend)
+        self._config = {"prune_subqueries": True}
         self.queries = []
 
     def query(self, sql, *args, **kwargs):

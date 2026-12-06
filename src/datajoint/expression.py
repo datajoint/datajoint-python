@@ -1594,10 +1594,13 @@ class Union(QueryExpression):
         """
         arg1, arg2 = self._support
         fields = list(fields or self.heading.names)
-        if self._top is not None and not set(self._required_fields(set())) <= set(fields):
+        if self._top is not None and not set(super()._required_fields(set())) <= set(fields):
             # dj.Top's ORDER BY names attributes outside `fields`: apply the limit in a subquery
             return self.make_subquery().make_sql(fields)
-        if not any(f in self.heading.secondary_attributes for f in fields):
+        # The operands' primary key, which ``dj.U(...) & union`` does not change in the
+        # union's own heading.
+        operand_key = set(arg1.primary_key)
+        if set(fields) <= operand_key:
             # only key attributes requested: UNION removes duplicates
             alias_quoted = self.connection.adapter.quote_identifier(f"_u{next(self.__count)}")
             # an Aggregation's HAVING may refer to aliases outside `fields`, so select from it as a subquery
@@ -1613,11 +1616,21 @@ class Union(QueryExpression):
         # when the primary key is selected no row can repeat and UNION ALL skips the comparison
         # of whole rows (blobs included). An operand built from a table without a primary key
         # can repeat rows, whatever the union's primary key: UNION removes them.
-        union = "UNION ALL" if self._built_from_keyed_tables() and set(self.primary_key) <= set(fields) else "UNION"
+        union = "UNION ALL" if self._built_from_keyed_tables() and operand_key <= set(fields) else "UNION"
         if self._top is not None:
             alias_quoted = self.connection.adapter.quote_identifier(f"_u{next(self.__count)}")
             return f"SELECT * FROM (({sql1}) {union} ({sql2})) as {alias_quoted}{self.sorting_clauses()}"
         return f"({sql1}) {union} ({sql2})"
+
+    def _required_fields(self, words):
+        """
+        As for QueryExpression, unless an operand is built from a table without a primary
+        key: its rows can repeat, and UNION then removes repeats of whole rows, so selecting
+        fewer columns would remove more rows. All attributes are kept.
+        """
+        if not self._built_from_keyed_tables():
+            return None
+        return super()._required_fields(words)
 
     def from_clause(self, fields=None):
         """The union does not use a FROM clause."""
@@ -1628,9 +1641,10 @@ class Union(QueryExpression):
         raise NotImplementedError("Union does not use a WHERE clause")
 
     def __len__(self):
-        # rows of a union are unique by primary key, so counting keys suffices
+        # rows of a union are unique by primary key, so counting keys suffices, unless an
+        # operand is built from a table without a primary key: then its rows can repeat
         alias = self.connection.adapter.quote_identifier(f"${next(QueryExpression._subquery_alias_count):x}")
-        sql = self.make_sql(self.primary_key)
+        sql = self.make_sql(self.primary_key if self._built_from_keyed_tables() else None)
         return self.connection.query(f"SELECT count(1) FROM ({sql}) {alias}").fetchone()[0]
 
     def __bool__(self):
