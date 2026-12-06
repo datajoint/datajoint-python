@@ -32,6 +32,8 @@ from .utils import is_camel_case, user_choice
 
 logger = logging.getLogger(__name__.split(".")[0])
 
+_NOT_GIVEN = object()  # an argument that was not passed
+
 # Note: Foreign key error parsing is now handled by adapter methods
 # Legacy regexp and query kept for reference but no longer used
 
@@ -1404,7 +1406,7 @@ class Table(QueryExpression):
         else:
             logger.info("Nothing to drop: table %s is not declared" % self.full_table_name)
 
-    def drop(self, prompt: bool | None = None):
+    def drop(self, prompt: bool | None = None, part_integrity=_NOT_GIVEN):
         """
         Drop the table and all tables that reference it, recursively.
 
@@ -1424,7 +1426,16 @@ class Table(QueryExpression):
         Args:
             prompt: If `True`, show what will be dropped and ask for confirmation.
                 If `False`, drop without confirmation. Default is `dj.config['safemode']`.
+            part_integrity: Not accepted. Through DataJoint 2.3, drop checked part
+                integrity; it no longer does, and passing this argument raises
+                ``DataJointError``.
         """
+        if part_integrity is not _NOT_GIVEN:
+            raise DataJointError(
+                "drop() no longer checks part integrity and takes no part_integrity argument. "
+                "It drops the tables that reference the table and the parts of every master it "
+                "drops; a part can be dropped like any other table. Call drop() without part_integrity."
+            )
         if self.restriction:
             raise DataJointError(
                 "A table with an applied restriction cannot be dropped. " "Call drop() on the unrestricted Table."

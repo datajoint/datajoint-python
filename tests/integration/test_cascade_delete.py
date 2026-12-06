@@ -566,7 +566,7 @@ def test_drop_takes_no_part_integrity(schema_by_backend):
 
     Keeper.insert([(1,)])
 
-    with pytest.raises(TypeError):
+    with pytest.raises(dj.DataJointError, match="no longer checks part integrity"):
         Keeper.drop(part_integrity="ignore")
 
     assert len(Keeper()) == 1

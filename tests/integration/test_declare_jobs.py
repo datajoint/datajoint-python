@@ -151,9 +151,12 @@ def test_drop_part_of_auto_populated_master(schema_by_backend):
 
 def test_drop_takes_no_part_integrity(schema_by_backend):
     _, _, _, Analysis = _pipeline(schema_by_backend)
-    with pytest.raises(TypeError):
-        Analysis.Note.drop(part_integrity="ignore")
-    assert "__analysis__note" in _all_tables(schema_by_backend)
+    for mode in ("ignore", "enforce", "cascade"):
+        with pytest.raises(DataJointError, match="no longer checks part integrity"):
+            Analysis.Note.drop(part_integrity=mode)
+    with pytest.raises(DataJointError, match="no longer checks part integrity"):
+        Analysis.drop(prompt=False, part_integrity="enforce")
+    assert {"__analysis", "__analysis__note"} <= _all_tables(schema_by_backend)
 
 
 @pytest.mark.parametrize("allow_native", [False, True])
