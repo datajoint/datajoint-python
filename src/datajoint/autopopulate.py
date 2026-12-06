@@ -161,9 +161,10 @@ class AutoPopulate:
             """
             Access the job table for this auto-populated table.
 
-            The job table (``~~table_name``) is created lazily on first access.
-            It tracks job status, priority, scheduling, and error information
-            for distributed populate operations.
+            The job table (``~~table_name``) is declared together with its
+            table, or by ``schema.declare_jobs()``; this never declares it. It
+            tracks job status, priority, scheduling, and error information for
+            distributed populate operations.
 
             Can be accessed on either the class or an instance::
 
@@ -179,6 +180,9 @@ class AutoPopulate:
             Raises
             ------
             DataJointError
+                If the jobs table is not declared: it is declared together with
+                its table, or by ``schema.declare_jobs()``, never here.
+            DataJointError
                 If the job table exists with a primary key other than the one
                 this table's job table is declared with, as when it was left by
                 an earlier table of the same name or is shared with a table whose
@@ -188,42 +192,46 @@ class AutoPopulate:
                 # Accessed on class - instantiate first
                 obj = objtype()
             if obj._jobs is None:
-                from .jobs import Job
+                from .jobs import Job, missing_jobs_table_error
 
                 jobs = Job(obj)
                 if not jobs.is_declared:
-                    jobs.declare()
-                else:
-                    # A job table keyed on other attributes matches the wrong keys,
-                    # so populate(reserve_jobs=True) would skip work without an error
-                    expected = [name for name, _ in jobs._pk_attrs]
-                    if set(jobs.primary_key) != set(expected):
-                        from .table import _jobs_table_namesake
+                    raise missing_jobs_table_error(jobs)
+                # A job table keyed on other attributes matches the wrong keys,
+                # so populate(reserve_jobs=True) would skip work without an error
+                expected = [name for name, _ in jobs._pk_attrs]
+                if set(jobs.primary_key) != set(expected):
+                    from .table import _jobs_table_namesake
 
-                        mismatch = (
-                            f"Jobs table {jobs.full_table_name} has primary key {jobs.primary_key}, "
-                            f"but the jobs table of {obj.full_table_name} needs {expected}"
-                        )
-                        namesake = _jobs_table_namesake(obj)
-                        if namesake is not None:
-                            # Dropping it would discard the other table's job records
-                            raise DataJointError(
-                                f"{mismatch}: {obj.full_table_name} and {namesake.full_table_name} "
-                                f"share this jobs table, and their primary keys differ. Rename one of "
-                                f"the two tables to give it a jobs table of its own."
-                            )
-                        class_name = type(obj).__name__
+                    mismatch = (
+                        f"Jobs table {jobs.full_table_name} has primary key {jobs.primary_key}, "
+                        f"but the jobs table of {obj.full_table_name} needs {expected}"
+                    )
+                    namesake = _jobs_table_namesake(obj)
+                    if namesake is not None:
+                        # Dropping it would discard the other table's job records
                         raise DataJointError(
-                            f"{mismatch}: it was left by an earlier table of the same name. Remove it with "
-                            f"dj.FreeTable({class_name}.connection, {jobs.full_table_name!r}).drop_quick(); "
-                            f"the next access to {class_name}.jobs declares a new one."
+                            f"{mismatch}: {obj.full_table_name} and {namesake.full_table_name} "
+                            f"share this jobs table, and their primary keys differ. Rename one of "
+                            f"the two tables to give it a jobs table of its own."
                         )
+                    class_name = type(obj).__name__
+                    raise DataJointError(
+                        f"{mismatch}: it was left by an earlier table of the same name. Remove it with "
+                        f"dj.FreeTable({class_name}.connection, {jobs.full_table_name!r}).drop_quick(), "
+                        f"then declare a new one with schema.declare_jobs()."
+                    )
                 obj._jobs = jobs
             return obj._jobs
 
     jobs: Job = _JobsDescriptor()
 
-    def _declare_check(self, primary_key: list[str], fk_attribute_map: dict[str, tuple[str, str]]) -> None:
+    def _declare_check(
+        self,
+        primary_key: list[str],
+        fk_attribute_map: dict[str, tuple[str, str]],
+        foreign_keys: list[dict] | None = None,
+    ) -> None:
         """
         Validate FK-only primary key constraint for auto-populated tables.
 
@@ -237,6 +245,9 @@ class AutoPopulate:
             List of primary key attribute names.
         fk_attribute_map : dict
             Mapping of child_attr -> (parent_table, parent_attr).
+        foreign_keys : list, optional
+            One entry per foreign key (see :func:`~datajoint.declare.prepare_declare`).
+            Not used here.
 
         Raises
         ------

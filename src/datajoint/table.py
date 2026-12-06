@@ -167,12 +167,18 @@ class Table(QueryExpression):
                 f"Table class name `{self.class_name}` is invalid. "
                 "Class names must be in CamelCase, starting with a capital letter."
             )
+        foreign_keys = []
         sql, _external_stores, primary_key, fk_attribute_map, pre_ddl, post_ddl = declare(
-            self.full_table_name, self.definition, context, self.connection.adapter, config=self.connection._config
+            self.full_table_name,
+            self.definition,
+            context,
+            self.connection.adapter,
+            config=self.connection._config,
+            foreign_keys=foreign_keys,
         )
 
-        # Call declaration hook for validation (subclasses like AutoPopulate can override)
-        self._declare_check(primary_key, fk_attribute_map)
+        # Declaration hook for validation (AutoPopulate and Part override it)
+        self._declare_check(primary_key, fk_attribute_map, foreign_keys)
 
         # A jobs table is declared only for an existing table, so one found under the
         # name of a table not yet declared was left by an earlier table of that name
@@ -213,12 +219,22 @@ class Table(QueryExpression):
         # Populate lineage table for this table's attributes
         self._populate_lineage(primary_key, fk_attribute_map)
 
-    def _declare_check(self, primary_key, fk_attribute_map):
+        # An auto-populated table's jobs table is declared with it, so running
+        # populate() never changes the schema
+        from .autopopulate import AutoPopulate
+
+        if isinstance(self, AutoPopulate):
+            from .jobs import declare_jobs_table
+
+            declare_jobs_table(FreeTable(self.connection, self.full_table_name))
+
+    def _declare_check(self, primary_key, fk_attribute_map, foreign_keys=None):
         """
         Hook for declaration-time validation. Subclasses can override.
 
         Called before the table is created in the database. Override this method
-        to add validation logic (e.g., AutoPopulate validates FK-only primary keys).
+        to add validation logic (e.g., AutoPopulate validates FK-only primary keys,
+        and Part checks its foreign keys against its master).
 
         Parameters
         ----------
@@ -226,6 +242,10 @@ class Table(QueryExpression):
             List of primary key attribute names.
         fk_attribute_map : dict
             Dict mapping child_attr -> (parent_table, parent_attr).
+        foreign_keys : list, optional
+            One entry per foreign key, with its parent, attribute map, and
+            whether it is in the primary key and nullable (see
+            :func:`~datajoint.declare.prepare_declare`).
         """
         pass  # Default: no validation
 
@@ -1375,30 +1395,27 @@ class Table(QueryExpression):
         else:
             logger.info("Nothing to drop: table %s is not declared" % self.full_table_name)
 
-    def drop(self, prompt: bool | None = None, part_integrity: str = "enforce"):
+    def drop(self, prompt: bool | None = None):
         """
         Drop the table and all tables that reference it, recursively.
 
-        Uses graph-driven traversal: builds a dependency diagram and drops
-        in reverse topological order (leaves first).
+        Drop is a schema operation: it removes tables, with their definitions and
+        all their rows. Dropping a table drops every table that references it,
+        directly or through other tables, and the parts of every master it drops.
+        A part can be dropped like any other table, including a part of an
+        auto-populated master: its master stays, and so do the master's other parts
+        that do not reference it. A part of another master that references a dropped
+        table is dropped without its master. The jobs table of each dropped
+        auto-populated table is dropped with it.
 
-        With ``safemode=True`` (the default), drop previews all affected
-        tables and row counts and asks for confirmation before proceeding.
+        The tables are dropped in reverse topological order (leaves first). With
+        ``safemode=True`` (the default), drop lists the tables and their row counts
+        and asks for confirmation before proceeding.
 
         Args:
             prompt: If `True`, show what will be dropped and ask for confirmation.
                 If `False`, drop without confirmation. Default is `dj.config['safemode']`.
-            part_integrity: Policy for master-part integrity. One of:
-                - ``"enforce"`` (default): Error if parts would be dropped without masters.
-                - ``"ignore"``: Allow dropping parts without masters.
         """
-        # Validate eagerly: "cascade" is delete-only (re-deriving rows makes no
-        # sense for drop), and a typo would otherwise silently behave as "ignore".
-        if part_integrity not in ("enforce", "ignore"):
-            raise ValueError(
-                f"part_integrity must be 'enforce' or 'ignore' for drop "
-                f"('cascade' applies to delete only), got {part_integrity!r}"
-            )
         if self.restriction:
             raise DataJointError(
                 "A table with an applied restriction cannot be dropped. " "Call drop() on the unrestricted Table."
@@ -1408,24 +1425,21 @@ class Table(QueryExpression):
 
         self.connection.dependencies.load_all_downstream()
         diagram = Diagram(self)
-        # Expand to include all descendants (cross-schema)
-        descendants = set(nx.descendants(diagram, self.full_table_name)) | {self.full_table_name}
-        diagram.nodes_to_show = descendants
-        diagram._expanded_nodes = set(descendants)
+        # The table, its descendants (across schemas), and the parts of every master
+        # among them, with their descendants in turn
+        dropped = {self.full_table_name}
+        while True:
+            grown = set(dropped)
+            for name in dropped:
+                grown |= nx.descendants(diagram, name)
+            grown |= {node for node in diagram.nodes if extract_master(node) in grown}
+            if grown == dropped:
+                break
+            dropped = grown
+        diagram.nodes_to_show = dropped
+        diagram._expanded_nodes = set(dropped)
         conn = self.connection
         prompt = conn._config["safemode"] if prompt is None else prompt
-
-        table_names = [ft.full_table_name for ft in diagram]
-
-        if part_integrity == "enforce":
-            for name in table_names:
-                master = extract_master(name)
-                if master and master not in table_names:
-                    raise DataJointError(
-                        "Attempt to drop part table {part} before its " "master {master}. Drop the master first.".format(
-                            part=name, master=master
-                        )
-                    )
 
         do_drop = True
         if prompt:

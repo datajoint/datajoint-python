@@ -24,6 +24,53 @@ TRUNCATION_APPENDIX = "...truncated"
 logger = logging.getLogger(__name__.split(".")[0])
 
 
+def missing_jobs_table_error(jobs: Job) -> DataJointError:
+    """
+    The error for an auto-populated table whose jobs table is not declared.
+
+    A jobs table is declared together with its table, and running ``populate()``
+    never creates one.
+    """
+    return DataJointError(
+        f"The jobs table {jobs.full_table_name} of {jobs.target.full_table_name} is not declared. "
+        f"A jobs table is declared together with its table, and populate() and jobs never create one. "
+        f"For a table declared without one, as before DataJoint 2.4, declare the missing jobs tables of "
+        f"its schema with schema.declare_jobs(), using a login that can create tables."
+    )
+
+
+def declare_jobs_table(table: Table) -> Job | None:
+    """
+    Declare the jobs table of an auto-populated table, if it is not declared yet.
+
+    Parameters
+    ----------
+    table : Table
+        A declared Computed or Imported table.
+
+    Returns
+    -------
+    Job or None
+        The jobs table it declared, or None if it was already declared or could
+        not be declared. A jobs table that cannot be declared, as for a table whose
+        primary key holds no attribute from a foreign key, is reported with a
+        warning and does not prevent declaring the table: ``populate()`` works
+        without reserving jobs.
+    """
+    try:
+        jobs = Job(table)
+        if jobs.is_declared:
+            return None
+        jobs.declare()
+    except DataJointError as error:
+        logger.warning(
+            f"The jobs table of {table.full_table_name} could not be declared, so "
+            f"populate(reserve_jobs=True) is not available for it: {error}"
+        )
+        return None
+    return jobs
+
+
 def _get_job_version(config=None) -> str:
     """
     Get version string based on config settings.
@@ -380,9 +427,8 @@ class Job(Table):
 
         4. Remove orphaned jobs: reserved jobs older than orphan_timeout (if specified)
         """
-        # Ensure jobs table exists
         if not self.is_declared:
-            self.declare()
+            raise missing_jobs_table_error(self)
 
         # Get defaults from config
         if priority is None:

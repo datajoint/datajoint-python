@@ -560,9 +560,8 @@ def test_diagram_cascade_rejects_invalid_part_integrity(schema_by_backend):
         dj.Diagram.cascade(Simple & {"sid": 1}, part_integrity="casade")
 
 
-def test_drop_rejects_invalid_part_integrity(schema_by_backend):
-    """Table.drop validates part_integrity: 'cascade' is delete-only and typos
-    must raise instead of silently behaving as 'ignore'. The table survives."""
+def test_drop_takes_no_part_integrity(schema_by_backend):
+    """drop() is a schema operation and takes no part_integrity argument. The table survives."""
 
     @schema_by_backend
     class Keeper(dj.Manual):
@@ -572,10 +571,7 @@ def test_drop_rejects_invalid_part_integrity(schema_by_backend):
 
     Keeper.insert([(1,)])
 
-    with pytest.raises(ValueError, match="part_integrity must be"):
-        Keeper.drop(part_integrity="cascade")
-    with pytest.raises(ValueError, match="part_integrity must be"):
-        Keeper.drop(part_integrity="enforcee")
+    with pytest.raises(TypeError):
+        Keeper.drop(part_integrity="ignore")
 
-    # validation fired before any drop work — table intact
     assert len(Keeper()) == 1

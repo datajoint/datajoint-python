@@ -134,12 +134,6 @@ def test_delete_parts_complex(schema_simp_pop):
     assert prev_len - len(G()) == 16, "Failed to delete parts"
 
 
-def test_drop_part(schema_simp_pop):
-    """test issue #374"""
-    with pytest.raises(dj.DataJointError):
-        Website().drop()
-
-
 def test_delete_1159(thing_tables):
     tbl_a, tbl_c, tbl_c, tbl_d, tbl_e = thing_tables
 

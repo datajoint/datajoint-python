@@ -280,33 +280,22 @@ def test_cascade_deletes_split_master(schema_by_backend):
     assert len(Group.Member()) == 2
 
 
-def test_enforce_checks_part_reached_through_renamed_master_reference(schema_by_backend):
-    """A part that references its master a second time under a renamed
-    attribute is checked even when every edge into it comes from the master:
-    deleting group 2 reaches link (1, 2) of group 1, which is kept."""
+def test_part_with_renamed_master_reference_is_refused(schema_by_backend):
+    """A part that references its master a second time under a renamed attribute
+    would reach rows of other entity instances; its declaration is refused."""
 
-    @schema_by_backend
-    class Group(dj.Manual):
-        definition = """
-        group_id : int32
-        """
+    with pytest.raises(DataJointError, match="cannot reference its master"):
 
-        class Link(dj.Part):
+        @schema_by_backend
+        class Group(dj.Manual):
             definition = """
-            -> master
-            -> Group.proj(target="group_id")
+            group_id : int32
             """
 
-    Group.insert([{"group_id": 1}, {"group_id": 2}])
-    Group.Link.insert([{"group_id": 1, "target": 2}, {"group_id": 2, "target": 2}])
+            class Link(dj.Part):
+                definition = """
+                -> master
+                -> Group.proj(target="group_id")
+                """
 
-    with pytest.raises(DataJointError, match="before its master"):
-        (Group & {"group_id": 2}).delete(prompt=False)
-    assert len(Group()) == 2
-    assert len(Group.Link()) == 2
-
-    # Without a link from a kept group, the master rows go with their parts.
-    (Group.Link & {"group_id": 1}).delete(prompt=False, part_integrity="ignore")
-    (Group & {"group_id": 2}).delete(prompt=False)
-    assert set(Group.to_arrays("group_id")) == {1}
-    assert len(Group.Link()) == 0
+    assert "group__link" not in schema_by_backend.list_tables()

@@ -300,9 +300,14 @@ def test_jobs_rejects_stale_jobs_table(schema_by_backend):
     assert "['item']" in message and "['item', 'param']" in message
     assert result._jobs is None  # the mismatched jobs table is not kept
 
+    assert "schema.declare_jobs()" in message
+
     # The hint runs as written
     hint = re.search(r"dj\.FreeTable\(.*\)\.drop_quick\(\)", message).group(0)
     eval(hint, {"dj": dj, "Result": Result})
+    with pytest.raises(DataJointError, match=r"schema\.declare_jobs\(\)"):
+        result.jobs
+    assert [jobs.table_name for jobs in schema.declare_jobs()] == ["~~result"]
     assert result.jobs.primary_key == ["item", "param"]
     Result.populate(reserve_jobs=True)
     assert len(Result()) == len(Result.key_source) == 6
@@ -329,7 +334,7 @@ def test_jobs_accepts_table_with_native_key_attribute(schema_by_backend, caplog)
             value : int32
             """
 
-    Result.jobs.refresh()  # declares the jobs table, keyed on item alone
+    Result.jobs.refresh()  # the jobs table, declared with the table, is keyed on item alone
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="datajoint"):
         assert Result.jobs.primary_key == ["item"]
@@ -390,8 +395,11 @@ def test_declare_drops_leftover_jobs_table(schema_by_backend, caplog, wider_key)
             def make(self, key):
                 self.insert1(dict(key, value=1))
 
-    assert "~~result" not in _table_names(schema)
+    # The leftover is dropped, and a new jobs table is declared with the table
     assert any("left by an earlier table" in r.getMessage() for r in caplog.records)
+    assert "~~result" in _table_names(schema)
+    assert len(Result.jobs) == 0
+    assert Result.jobs.primary_key == (["item", "param"] if wider_key else ["item"])
     # The three error records would have kept every key from being computed
     Result.populate(reserve_jobs=True)
     assert len(Result()) == 3

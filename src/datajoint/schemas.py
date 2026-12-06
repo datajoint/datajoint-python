@@ -506,9 +506,9 @@ class _Schema:
         Return Job objects for auto-populated tables with job tables.
 
         Only returns Job objects when both the target table and its
-        ``~~table_name`` job table exist in the database. Job tables are
-        created lazily on first access to ``table.jobs`` or
-        ``populate(reserve_jobs=True)``.
+        ``~~table_name`` job table exist in the database. A jobs table is
+        declared together with its table; :meth:`declare_jobs` declares the
+        missing ones. This property declares nothing.
 
         Returns
         -------
@@ -539,6 +539,34 @@ class _Schema:
                     jobs_list.append(Job(table))
 
         return jobs_list
+
+    def declare_jobs(self) -> list[Job]:
+        """
+        Declare the missing jobs tables of the schema's auto-populated tables.
+
+        A jobs table is declared together with its Ingest (``dj.Imported``) or
+        Compute (``dj.Computed``) table, and ``populate()`` never creates one.
+        Tables declared without one, as before DataJoint 2.4, get it here. Run it
+        with a login that can create tables. It declares nothing when every jobs
+        table exists.
+
+        Returns
+        -------
+        list[Job]
+            The jobs tables it declared.
+        """
+        from .jobs import declare_jobs_table
+
+        self._assert_exists()
+        adapter = self.connection.adapter
+        declared = []
+        for table_name in self.list_tables():
+            full_name = adapter.make_full_table_name(self.database, table_name)
+            if _get_tier(full_name) in (Computed, Imported):
+                jobs = declare_jobs_table(FreeTable(self.connection, full_name))
+                if jobs is not None:
+                    declared.append(jobs)
+        return declared
 
     def list_tables(self) -> list[str]:
         """

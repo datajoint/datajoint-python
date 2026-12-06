@@ -45,6 +45,81 @@ def extract_master(part_table: str) -> str | None:
     return None
 
 
+#: How to read a chain of tables joined by `` -> `` in an error message.
+CHAIN_LEGEND = "each table references the one before it, or is the master of the part before it"
+
+
+def _group(graph: nx.MultiDiGraph, table: str) -> str:
+    """The master of ``table`` if it is a part whose master is in ``graph``, else ``table``."""
+    master = extract_master(table)
+    return master if master in graph else table
+
+
+def group_cycle(graph: nx.MultiDiGraph, part: str, parents: list[str]) -> list[str] | None:
+    """
+    Find the cycle of master-part groups that a new part's foreign keys would close.
+
+    Each master and its parts are taken as one node, the master's group. The
+    groups must not depend on each other in a cycle. A new part joins its
+    master's group, so a foreign key of the part to a table outside the group
+    closes a cycle exactly when that table's group already depends on the
+    master's group. A table that is not a part is referenced by no table when it
+    is declared, and a new master has no parts yet, so only a new part can close
+    such a cycle.
+
+    Parameters
+    ----------
+    graph : nx.MultiDiGraph
+        Dependency graph of the declared tables, which does not include ``part``.
+        It must hold every table upstream of ``parents``.
+    part : str
+        Full name of the part table being declared.
+    parents : list[str]
+        Full names of the tables the part references.
+
+    Returns
+    -------
+    list[str] or None
+        The cycle as a chain of tables (read with :data:`CHAIN_LEGEND`) that
+        starts and ends at the part's master, or None if the foreign keys close
+        no cycle.
+    """
+    master = extract_master(part)
+    if master not in graph:
+        return None
+    groups = nx.DiGraph()
+    witness = {}  # (group, group) -> one foreign key (parent, child) between them
+    for u, v in graph.edges():
+        gu, gv = _group(graph, u), _group(graph, v)
+        if gu != gv:
+            groups.add_edge(gu, gv)
+            witness.setdefault((gu, gv), (u, v))
+    for parent in parents:
+        target = _group(graph, parent)
+        if parent not in graph or target == master or master not in groups or target not in groups:
+            continue
+        try:
+            path = nx.shortest_path(groups, master, target)
+        except nx.NetworkXNoPath:
+            continue
+        chain = [master]
+        for a, b in zip(path, path[1:]):
+            u, v = witness[(a, b)]
+            if u != chain[-1]:
+                if chain[-1] != a:
+                    chain.append(a)
+                if u != a:
+                    chain.append(u)
+            chain.append(v)
+        if parent != chain[-1]:
+            if chain[-1] != target:
+                chain.append(target)
+            if parent != target:
+                chain.append(parent)
+        return chain + [part, master]
+    return None
+
+
 def topo_sort(graph: nx.MultiDiGraph) -> list[str]:
     """
     Topological sort keeping part tables with their masters.
@@ -264,7 +339,7 @@ class Dependencies(nx.MultiDiGraph):
             return
         self.load(force=True, schema_names=known_schemas)
 
-    def load_all_upstream(self) -> None:
+    def load_all_upstream(self, schema_names: set[str] | None = None) -> None:
         """
         Load dependencies including all upstream schemas referenced via FK chains.
 
@@ -276,9 +351,14 @@ class Dependencies(nx.MultiDiGraph):
 
         Called automatically by ``Diagram.trace()``. Symmetric to
         :meth:`load_all_downstream`.
+
+        Parameters
+        ----------
+        schema_names : set[str], optional
+            Schemas to start from in addition to the activated ones.
         """
         adapter = self._conn.adapter
-        known_schemas = set(self._conn.schemas)
+        known_schemas = set(self._conn.schemas) | set(schema_names or ())
         if not known_schemas:
             self.load()
             return
