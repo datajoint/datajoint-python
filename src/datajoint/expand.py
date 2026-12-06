@@ -403,8 +403,8 @@ class Cond:
         condition and for a condition with a subquery.
     held : bool
         True if the condition lists primary keys read when the diagram was built,
-        as for a ``dj.Top`` seed. A delete holds such keys in a temporary table
-        on the server instead of repeating the list in each of its statements.
+        as for a ``dj.Top`` seed. A delete reads such keys into a key list of its
+        own, like any restriction it must not evaluate live.
     """
 
     table: str
@@ -469,23 +469,27 @@ class InSub:
 @dataclass(frozen=True)
 class Keys:
     """
-    ``(attrs) IN (SELECT attrs FROM source)``: rows whose primary key is among keys held on the server.
+    ``(attrs) IN (...)``: rows whose key is among the keys of a delete's key list.
 
     A delete replaces a restriction that it must not evaluate live by the keys
-    the restriction selects, held in a temporary table of keys.
+    the restriction selects, read into a key list in client memory before
+    anything is deleted. The term compiles to a marker naming the list and the
+    target columns; the delete replaces the marker with the keys, sent as query
+    parameters, when it runs each statement. Keeping the keys on the server
+    instead is left for a later release (#1798).
 
     Parameters
     ----------
     table : str
-        The table whose keys are held.
-    source : str
-        The quoted name of the table of keys.
+        The table whose keys are listed.
+    marker : str
+        The name of the key list, unique to one delete.
     attrs : tuple[str, ...]
-        The primary-key attributes, the columns of the table of keys.
+        The key attributes, in the order of each listed key.
     """
 
     table: str
-    source: str
+    marker: str
     attrs: tuple
 
 
@@ -611,7 +615,7 @@ def tables_read(term) -> set:
     The tables a restriction's subqueries read, at any depth; None in the set when unknown.
 
     A condition that lists keys read when the diagram was built counts as unknown
-    too, so that a delete holds those keys on the server.
+    too, so that a delete reads those keys into a key list of its own.
     """
     found: set = set()
 
@@ -1092,9 +1096,9 @@ def compile_term(term, adapter, names: Mapping[str, str] | None = None) -> str:
         sources = ", ".join(quote(a) for a in term.source_attrs)
         return f"({targets}) IN (SELECT {sources} FROM {term.source}{clause})"
     if isinstance(term, Keys):
+        # a marker that the delete replaces with the listed keys, as query parameters
         targets = ", ".join(name(a) for a in term.attrs)
-        sources = ", ".join(quote(a) for a in term.attrs)
-        return f"({targets}) IN (SELECT {sources} FROM {term.source})"
+        return f"/*{term.marker}*/({targets})"
     if isinstance(term, IsNotTrue):
         return f"({compile_term(term.term, adapter, names)}) IS NOT TRUE"
     joiner = " OR " if isinstance(term, Or) else " AND "

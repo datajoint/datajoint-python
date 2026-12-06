@@ -1276,10 +1276,10 @@ class Table(QueryExpression):
         ``self.delete(part_integrity=m)`` is ``self.cascade(part_integrity=m).delete()``:
         it deletes exactly the rows that ``self.cascade(part_integrity=m)``
         previews, in one transaction. The cascade is built inside the
-        transaction; the delete then holds the keys of every restriction it could
-        not evaluate after other tables are deleted from in temporary tables on
-        the server, runs the ``"enforce"`` check again, and deletes table by
-        table, leaves first.
+        transaction; the delete then reads the keys of every restriction it could
+        not evaluate after other tables are deleted from into key lists in client
+        memory, runs the ``"enforce"`` check again, and deletes table by table,
+        leaves first.
 
         With ``prompt=True`` (the default while ``safemode=True``), the delete
         logs the number of rows to delete from each table, runs the deletes, and

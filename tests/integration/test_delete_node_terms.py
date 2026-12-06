@@ -3,8 +3,8 @@ Deleting diagrams whose nodes share one restriction term.
 
 The engine lets several tables hold the same term object: a restriction passed
 from a parent to its children unchanged, or kept by a difference for the nodes
-the right operand does not reach. A delete that holds one node's keys on the
-server, or replaces the parts of an ``"enforce"`` expansion, changes that node
+the right operand does not reach. A delete that reads one node's keys into a
+key list, or replaces the parts of an ``"enforce"`` expansion, changes that node
 only, and the tables below it, never another table that happens to hold the
 same term. The rows deleted equal the preview.
 """
@@ -15,7 +15,8 @@ import time
 import pytest
 
 import datajoint as dj
-from datajoint.delete import KeyTables
+from datajoint.delete import KeyLists
+from datajoint.expand import Keys, compile_term
 from datajoint.errors import DataJointError
 
 
@@ -258,18 +259,18 @@ def test_enforce_parts_are_deleted_by_their_held_masters(scan_schema):
     d = (Subject & {"subject_id": 2}).cascade(part_integrity="enforce")
     conn = Subject.connection
     with conn.transaction:
-        keys = KeyTables(conn)
-        try:
-            steps = dict(d._delete_steps(keys))
-        finally:
-            keys.drop()
-    # the parts are deleted as the parts of the masters held, read from a table of keys
-    assert "_dj_keys_" in steps[Scan.Unit.full_table_name]
-    assert "_dj_keys_" not in (steps[Subject.full_table_name] or "")
+        steps = dict(d._delete_steps(KeyLists(conn)))
+
+    def where(term):
+        return "" if term is None or term is True else compile_term(term, conn.adapter)
+
+    # the parts are deleted as the parts of the masters held, read from a key list
+    assert "dj_keys_" in where(steps[Scan.Unit.full_table_name])
+    assert "dj_keys_" not in where(steps[Subject.full_table_name])
 
 
-def test_top_seed_keys_are_held_on_the_server(schema_by_backend):
-    """A dj.Top seed's keys are held in a table of keys: no DELETE lists them."""
+def test_top_seed_keys_are_read_into_a_key_list(schema_by_backend):
+    """A dj.Top seed's keys are read into a key list: each DELETE refers to that list."""
     schema = schema_by_backend
 
     @schema
@@ -299,13 +300,9 @@ def test_top_seed_keys_are_held_on_the_server(schema_by_backend):
     d = seed.cascade()
     conn = Subject.connection
     with conn.transaction:
-        keys = KeyTables(conn)
-        try:
-            steps = d._delete_steps(keys)
-        finally:
-            keys.drop()
-    for name, where in steps:
-        assert " OR " not in where and "_dj_keys_" in where, (name, where)
+        steps = d._delete_steps(KeyLists(conn))
+    for name, term in steps:
+        assert isinstance(term, Keys), (name, term)
     delete_matches_preview(seed.cascade(), [Subject, Session, Trial])
     assert _keys(Subject) == [(1,), (2,)]
     assert _keys(Trial) == [(1, 0, 0), (2, 0, 0)]

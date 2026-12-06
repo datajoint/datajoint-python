@@ -39,6 +39,10 @@ JSON_BINARY_TYPES = frozenset(("binary", "varbinary", "bytea"))
 JSON_JSON_TYPES = frozenset(("json", "jsonb"))
 JSON_TIME_TYPES = frozenset(("date", "time", "timetz", "datetime", "timestamp", "timestamptz", "interval"))
 JSON_OTHER_TYPES = frozenset(("bit", "uuid"))
+
+# A single-precision float column, as the server reports its type
+_SINGLE_PRECISION = re.compile(r"\s*(float|float4|real)\s*(\([^)]*\))?(\s+unsigned)?\s*$", re.IGNORECASE)
+
 _JSON_TYPE_NAMES = (
     JSON_INTEGER_TYPES
     | JSON_FLOAT_TYPES
@@ -1337,45 +1341,33 @@ class DatabaseAdapter(ABC):
         ...
 
     # =========================================================================
-    # Temporary tables
+    # Key lists
     # =========================================================================
 
-    def temporary_table_name(self, schema_name: str, table_name: str) -> str:
+    def exact_key_column(self, column: str, sql_type: str) -> str:
         """
-        The quoted name of a temporary table created next to the tables of a schema.
+        The expression that reads a key column so that its value compares equal when sent back.
+
+        A delete reads keys into client memory and sends them back as query
+        parameters. A single-precision float is read as double precision: the
+        server prints it with the fewest digits of its own precision, which read
+        back as a double would not equal the stored value.
 
         Parameters
         ----------
-        schema_name : str
-            A schema the session writes to.
-        table_name : str
-            The temporary table's unquoted name.
-
-        Returns
-        -------
-        str
-            The name to use in SQL. PostgreSQL keeps temporary tables in the
-            session's own schema, so the name is not qualified.
+        column : str
+            The quoted column name.
+        sql_type : str
+            The column's database type.
         """
-        return self.quote_identifier(table_name)
-
-    def create_temporary_table_sql(self, name: str, select_sql: str) -> str:
-        """``CREATE TEMPORARY TABLE`` holding the result of a query."""
-        return f"CREATE TEMPORARY TABLE {name} AS {select_sql}"
-
-    def drop_temporary_table_sql(self, name: str) -> str:
-        """Drop a temporary table if it exists."""
-        return f"DROP TABLE IF EXISTS {name}"
+        if _SINGLE_PRECISION.match(sql_type):
+            return f"CAST({column} AS {self.double_precision_cast})"
+        return column
 
     @property
-    def temporary_table_once_per_statement(self) -> bool:
-        """True if a statement can name a temporary table only once (MySQL)."""
-        return False
-
-    @property
-    def temporary_table_privilege(self) -> str:
-        """The privilege a session needs to create temporary tables, for error messages."""
-        return "TEMP on the database"
+    def double_precision_cast(self) -> str:
+        """The type name that casts to a double-precision float."""
+        return "double precision"
 
     def count_distinct_sql(self, table: str, columns: str, where: str) -> str:
         """

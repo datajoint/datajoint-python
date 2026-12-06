@@ -513,8 +513,8 @@ def test_many_lifted_masters_finish(schema_by_backend):
     """
     #1787: a cascade that lifts about 15,000 master rows counts and deletes in time on both backends.
 
-    The lifted masters are a subquery while the cascade is read, and a
-    temporary table of keys during the delete, never a list of literal keys.
+    The lifted masters are a subquery while the cascade is read, and a key list
+    sent in batches during the delete.
     """
     schema = schema_by_backend
 

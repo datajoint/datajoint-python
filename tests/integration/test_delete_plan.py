@@ -4,8 +4,8 @@ Integration tests for deleting a diagram.
 ``Diagram.delete()`` deletes exactly the rows of a diagram that is closed
 downward, and refuses any other diagram. ``Table.delete()`` is
 ``self.cascade().delete()``. A restriction that a DELETE could not evaluate
-once other tables are deleted from is held as keys in a temporary table first,
-so the rows deleted equal the preview's counts.
+once other tables are deleted from is read into a key list in client memory
+first, so the rows deleted equal the preview's counts.
 """
 
 import logging
@@ -15,8 +15,8 @@ from unittest import mock
 import pytest
 
 import datajoint as dj
-from datajoint.delete import KeyTables
-from datajoint.errors import AccessError, DataJointError
+from datajoint.delete import KeyLists
+from datajoint.errors import DataJointError
 
 
 @pytest.fixture(scope="function")
@@ -229,11 +229,11 @@ def test_parallel_foreign_keys_to_a_node_held_as_keys(schema_by_backend):
 
 def test_a_statement_that_refers_to_the_same_keys_twice(schema_by_backend):
     """
-    A DELETE that names one table of keys twice gets a copy for the second reference on MySQL.
+    A DELETE that refers to one key list twice deletes the rows the preview counts.
 
     An "enforce" delete deletes the parts it compares with their master as the
-    parts of the masters it holds, read from a table of keys; a child that
-    references two such parts under renamed attributes reads that table twice.
+    parts of the masters it holds, read from a key list; a child that
+    references two such parts under renamed attributes reads that list twice.
     """
     schema = schema_by_backend
 
@@ -285,62 +285,28 @@ def test_a_statement_that_refers_to_the_same_keys_twice(schema_by_backend):
             {"rig_a": 2, "left_id": 0, "rig_b": 2, "right_id": 0},
         ]
     )
-    copy = KeyTables._copy
-    copies = []
-
-    def recording_copy(self, name, number):
-        copies.append(name)
-        return copy(self, name, number)
-
-    with mock.patch.object(KeyTables, "_copy", recording_copy):
-        counts = (Lab & {"lab_id": 1}).cascade(part_integrity="enforce").counts()
-        deleted = (Lab & {"lab_id": 1}).delete(prompt=False, part_integrity="enforce")
-    # MySQL names a temporary table once per statement: the second reference uses a copy
-    assert bool(copies) == schema.connection.adapter.temporary_table_once_per_statement
+    counts = (Lab & {"lab_id": 1}).cascade(part_integrity="enforce").counts()
+    deleted = (Lab & {"lab_id": 1}).delete(prompt=False, part_integrity="enforce")
     assert deleted[Lab.full_table_name] == counts[Lab.full_table_name] == 1
     assert counts[Rig.full_table_name] == 1 and counts[Link.full_table_name] == 2
     assert Link.keys() == [{"rig_a": 2, "left_id": 0, "rig_b": 2, "right_id": 0}]
 
 
-def test_temporary_tables_are_dropped(k_schema, connection_by_backend):
+def test_no_temporary_table_is_created(k_schema):
+    """The keys a delete reads stay in client memory: no statement creates a table."""
     Subject, Session, Trial, Flag = k_schema
-    created, dropped = [], []
-    run = KeyTables.run
-    drop = KeyTables.drop
+    statements = []
+    run = KeyLists.run
 
-    def recording_run(self, sql):
-        if sql.startswith("CREATE TEMPORARY"):
-            created.append(sql)
-        return run(self, sql)
+    def recording_run(self, sql, args=()):
+        statements.append(sql)
+        return run(self, sql, args)
 
-    def recording_drop(self):
-        dropped.extend(self._created)
-        return drop(self)
-
-    with mock.patch.object(KeyTables, "run", recording_run), mock.patch.object(KeyTables, "drop", recording_drop):
-        (Subject & (Session & "quality = 0")).delete(prompt=False)
-    assert created and len(dropped) >= len(created)
-    for name in dropped:
-        with pytest.raises(Exception):
-            connection_by_backend.query(f"SELECT 1 FROM {name}")
-
-
-def test_missing_temporary_table_privilege(k_schema):
-    """Without the privilege to create temporary tables, the delete raises naming it and deletes nothing."""
-    Subject, Session, Trial, Flag = k_schema
-    run = KeyTables.run
-
-    def refuse(self, sql):
-        if sql.startswith("CREATE TEMPORARY"):
-            raise AccessError("Insufficient privileges.", "denied", sql)
-        return run(self, sql)
-
-    before = _rows([Subject, Session, Trial, Flag])
-    with mock.patch.object(KeyTables, "run", refuse):
-        with pytest.raises(DataJointError, match="temporary tables") as error:
-            (Subject & (Session & "quality = 0")).delete(prompt=False)
-    assert "TEMP" in str(error.value)
-    assert _rows([Subject, Session, Trial, Flag]) == before
+    with mock.patch.object(KeyLists, "run", recording_run):
+        counts = (Subject & (Session & "quality = 0")).cascade().counts()
+        deleted = (Subject & (Session & "quality = 0")).delete(prompt=False)
+    assert deleted == counts and counts[Subject.full_table_name] == 2
+    assert statements and not any("CREATE" in sql.upper() or "TEMPORARY" in sql.upper() for sql in statements)
 
 
 def test_blocked_delete_says_whether_it_was_rolled_back(k_schema):

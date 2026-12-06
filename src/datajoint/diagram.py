@@ -959,15 +959,18 @@ class Diagram:  # noqa: C901
             split = reexpand(schema, part, r[master])
             if r.get(part, False) is not False:
                 split = and_([split, is_not_true(r[part])])
-        return self._count_masters(schema, part, split, self._connection.query)
+        return self._count_masters(schema, part, split, self._count_rows)
 
-    def _count_masters(self, schema, part, split, run) -> int:
-        """The number of master rows that the part rows ``split`` reach."""
+    def _count_rows(self, table, restriction) -> int:
+        """The number of rows of ``table`` that ``restriction`` selects."""
+        where = _where(restriction, self._connection.adapter)
+        return self._connection.query(f"SELECT COUNT(*) FROM {table}{where}").fetchone()[0]
+
+    def _count_masters(self, schema, part, split, count) -> int:
+        """The number of master rows that the part rows ``split`` reach, counted by ``count(table, restriction)``."""
         if split is False:
             return 0
-        master = schema.group_of[part]
-        adapter = self._connection.adapter
-        return run(f"SELECT COUNT(*) FROM {master}{_where(lift(schema, part, split), adapter)}").fetchone()[0]
+        return count(schema.group_of[part], lift(schema, part, split))
 
     @staticmethod
     def _report_split(kind, part_integrity, master, part, count) -> None:
@@ -1049,11 +1052,12 @@ class Diagram:  # noqa: C901
         upward, such as a trace. Its rows are then deleted with no row left that
         references a deleted one.
 
-        Inside the transaction, the delete holds the keys of every restriction
-        that it could not evaluate after other tables are deleted from in
-        temporary tables on the server, runs the check of each
+        Inside the transaction, the delete reads the keys of every restriction
+        that it could not evaluate after other tables are deleted from into key
+        lists in client memory, runs the check of each
         ``part_integrity="enforce"`` expansion again, and deletes table by
-        table, leaves first.
+        table, leaves first. A long key list is sent in batches, so the DELETE
+        of one table may run as several statements.
 
         Parameters
         ----------
@@ -1122,7 +1126,7 @@ class Diagram:  # noqa: C901
 
     def _delete_steps(self, keys) -> list:
         """
-        The DELETE of each node, leaves first: its full table name and its WHERE clause.
+        The DELETE of each node, leaves first: its full table name and its restriction.
 
         A delete runs leaves first, so a restriction evaluated when its own DELETE
         runs must not read a table deleted from before it. Every restriction that
@@ -1130,8 +1134,8 @@ class Diagram:  # noqa: C901
         of a master from its parts, a seed restricted by a descendant, a subquery
         on the node's own table, or the right operand of a difference), a string
         condition with a subquery, or keys read when the diagram was built, is
-        replaced by the primary keys it selects, held in a temporary table on the
-        server before anything is deleted. The others stay subqueries: the tables
+        replaced by the primary keys it selects, read into a key list in client
+        memory before anything is deleted. The others stay subqueries: the tables
         they read are deleted after their node.
 
         Each replacement belongs to its own node. A node whose restriction is the
@@ -1150,22 +1154,21 @@ class Diagram:  # noqa: C901
 
         Parameters
         ----------
-        keys : KeyTables
-            The temporary tables of keys of this delete.
+        keys : KeyLists
+            The key lists of this delete.
 
         Returns
         -------
-        list[tuple[str, str | None]]
-            Each node's full table name and the WHERE clause of its DELETE, empty
-            for all rows, or None for a node that holds no rows.
+        list[tuple[str, object]]
+            Each node's full table name and the restriction of its DELETE, as a
+            term: True for all rows, or None for a node that holds no rows.
         """
-        adapter = self._connection.adapter
         graph = self._graph
         schema = _traversal_schema(self._connection)
         node_level: dict = {}
         for record in self._enforced:
             self._check_again(record, schema, keys, node_level)
-        held: dict = {}  # node -> the keys (or False) its restriction selects, held on the server
+        held: dict = {}  # node -> the key list (or False) its restriction selects
         restrictions = {}
         order = self._order()
         for name in order:
@@ -1178,13 +1181,11 @@ class Diagram:  # noqa: C901
                     if shared is not None:
                         r = shared
                     else:
-                        r = keys.materialize(name, self._primary_key(name, schema), _where(r, adapter))
+                        r = keys.materialize(name, self._primary_key(name, schema), r)
                     if name not in node_level:
                         held[name] = r
             restrictions[name] = r
-        return [
-            (name, None if restrictions[name] is False else _where(restrictions[name], adapter)) for name in reversed(order)
-        ]
+        return [(name, None if restrictions[name] is False else restrictions[name]) for name in reversed(order)]
 
     def _parent_keys(self, schema, name, r, held):
         """
@@ -1242,7 +1243,6 @@ class Diagram:  # noqa: C901
                     if count:
                         self._report_split("up", "enforce", master, part, count)
             return
-        adapter = self._connection.adapter
         narrowed: dict = {}
         for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
             parts = schema.members(master)[1:]
@@ -1251,10 +1251,10 @@ class Diagram:  # noqa: C901
                 continue
             held = r.get(master, False)
             if held is not False:
-                held = keys.materialize(master, schema.primary_key(master), _where(held, adapter))
+                held = keys.materialize(master, schema.primary_key(master), held)
             for part in compared:
                 split = and_([r[part], is_not_true(reexpand(schema, part, held))])
-                count = self._count_masters(schema, part, split, keys.run)
+                count = self._count_masters(schema, part, split, keys.count)
                 if count:
                     self._report_split("down", "enforce", master, part, count)
             for part in parts:

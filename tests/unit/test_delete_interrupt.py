@@ -31,7 +31,7 @@ class _Cascade:
         self.name = name
 
     def _delete_steps(self, keys):
-        return [(self.name, "")]
+        return [(self.name, True)]
 
 
 def _delete(table, cascade, **kwargs):
