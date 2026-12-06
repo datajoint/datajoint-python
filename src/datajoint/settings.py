@@ -627,8 +627,9 @@ class Config(BaseSettings):
         description="If True (default), nested subqueries select only the attributes their enclosing query uses "
         "(the primary key plus any attribute it names). Avoids carrying unused columns, such as blobs, "
         "through subqueries the database materializes (ORDER BY/LIMIT, GROUP BY, UNION). Set to False "
-        "to render every nested subquery with all of its attributes, as before 2.4. Applies to query "
-        "expressions built after the setting changes. *New in 2.4*.",
+        "to render every nested subquery with all of its attributes, as before 2.4. Read when the SQL "
+        "is generated, so it also applies to expressions built earlier, except for subqueries inside "
+        "restrictions, whose SQL is fixed when the restriction is applied. *New in 2.4*.",
     )
 
     ignore_config_file: bool = Field(
