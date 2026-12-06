@@ -1,9 +1,11 @@
 """
-A cascade seed from a projection that renames primary-key attributes (#1784).
+Cascade seeds and projections (#1784, #1797).
 
-A ``dj.Top`` seed, or one restricted by a subquery, is replaced by the primary
-keys it selects. Those keys must name the table's own columns, not the
-projection's new names.
+A projection is a query expression, not a table, so it is not a cascade or
+trace seed: it raises a ``DataJointError`` that says to restrict the table.
+The cases from #1784, a ``dj.Top`` seed and a seed restricted by a subquery,
+are covered with restricted-table seeds, which are replaced by the primary
+keys they select.
 """
 
 import time
@@ -11,6 +13,7 @@ import time
 import pytest
 
 import datajoint as dj
+from datajoint.errors import DataJointError
 
 
 @pytest.fixture(scope="function")
@@ -47,18 +50,41 @@ def parent_child(schema_by_backend):
     return Parent, Child
 
 
-SEEDS = {
+PROJECTION_SEEDS = {
+    "proj": lambda P: P.proj(),
+    "renamed": lambda P: P.proj(sid="subject"),
     "top": lambda P: P.proj(sid="subject") & dj.Top(1),
     "top_order_by_new_name": lambda P: P.proj(sid="subject") & dj.Top(1, order_by="sid DESC"),
     "top_with_computed_attr": lambda P: P.proj(sid="subject", n="notes") & dj.Top(1),
     "restrict_then_rename_then_top": lambda P: (P & "subject > 'b'").proj(sid="subject") & dj.Top(1),
+    "top_then_proj": lambda P: (P & dj.Top(1, order_by="subject DESC")).proj(),
+}
+
+TABLE_SEEDS = {
+    "top": lambda P: P & dj.Top(1),
+    "top_order_by": lambda P: P & dj.Top(1, order_by="subject DESC"),
+    "restrict_then_top": lambda P: P & "subject > 'b'" & dj.Top(1),
 }
 
 
-def test_renamed_key_seed_restricted_by_subquery(parent_child):
+@pytest.mark.parametrize("seed_name", list(PROJECTION_SEEDS))
+def test_projection_seed_raises(parent_child, seed_name):
+    Parent, Child = parent_child
+    seed = PROJECTION_SEEDS[seed_name](Parent)
+    for build in (dj.Diagram.cascade, dj.Diagram.trace):
+        with pytest.raises(DataJointError, match="restrict the table"):
+            build(seed)
+    with pytest.raises(DataJointError, match="restrict the table"):
+        dj.Diagram(Parent).restrict(seed)
+    assert not hasattr(seed, "delete")
+    assert len(Parent()) == 3 and len(Child()) == 3
+
+
+def test_seed_restricted_by_subquery(parent_child):
     """A seed restricted by another query takes the keys path without dj.Top."""
     Parent, Child = parent_child
-    seed = (Parent & (Child & {"subject": "a"}).proj()).proj(sid="subject")
+    seed = Parent & (Child & {"subject": "a"}).proj()
+    assert isinstance(seed, Parent)
     assert seed._top is None
     assert len(seed) == 1
 
@@ -70,12 +96,13 @@ def test_renamed_key_seed_restricted_by_subquery(parent_child):
     assert len(Child()) == 2
 
 
-@pytest.mark.parametrize("seed_name", list(SEEDS))
-def test_renamed_key_seed_selects_only_its_rows(parent_child, seed_name):
+@pytest.mark.parametrize("seed_name", list(TABLE_SEEDS))
+def test_top_seed_selects_only_its_rows(parent_child, seed_name):
     Parent, Child = parent_child
-    seed = SEEDS[seed_name](Parent)
+    seed = TABLE_SEEDS[seed_name](Parent)
+    assert isinstance(seed, Parent)
     assert len(seed) == 1
-    selected = seed.keys()[0]["sid"]
+    selected = seed.keys()[0]["subject"]
 
     counts = dj.Diagram.cascade(seed).counts()
     assert sorted(counts.values()) == [1, 1], counts
@@ -85,9 +112,9 @@ def test_renamed_key_seed_selects_only_its_rows(parent_child, seed_name):
     assert len(Child()) == 2
 
 
-def test_renamed_key_seed_with_no_rows(parent_child):
+def test_top_seed_with_no_rows(parent_child):
     Parent, Child = parent_child
-    seed = (Parent & "subject = 'none'").proj(sid="subject") & dj.Top(1)
+    seed = Parent & "subject = 'none'" & dj.Top(1)
     assert len(seed) == 0
     assert all(n == 0 for n in dj.Diagram.cascade(seed).counts().values())
     assert len(Parent()) == 3 and len(Child()) == 3

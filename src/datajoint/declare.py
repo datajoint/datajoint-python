@@ -560,6 +560,8 @@ def compile_foreign_key(
     if (
         not isinstance(ref, QueryExpression)
         or len(ref.restriction)
+        or ref._top is not None
+        or ref._distinct
         or len(ref.support) != 1
         or not isinstance(ref.support[0], str)
     ):
