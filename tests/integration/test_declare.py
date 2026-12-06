@@ -518,6 +518,27 @@ class TestSingletonTables:
         # _singleton is hidden, implementation detail
 
 
+def test_reference_to_a_table_without_a_primary_key_is_refused(connection_by_backend, db_creds_by_backend):
+    """A table without a declared primary key cannot be referenced, on every backend."""
+    schema = dj.Schema(f"djtest_singleton_ref_{db_creds_by_backend['backend']}", connection=connection_by_backend)
+    try:
+
+        @schema
+        class Settings(dj.Lookup):
+            definition = """
+            ---
+            level : int32
+            """
+
+        for definition in ("-> Settings\nrun : int32", "run : int32\n---\n-> [nullable] Settings"):
+            run = type("Run", (dj.Entry,), {"definition": definition})
+            with pytest.raises(dj.DataJointError, match="Settings declares no primary key"):
+                schema(run, context={"Settings": Settings})
+        assert "run" not in schema.list_tables()
+    finally:
+        schema.drop(prompt=False)
+
+
 def test_native_blob_rejects_non_bytes(schema_any):
     """
     A native blob column stores raw bytes. Handing it an object silently stored

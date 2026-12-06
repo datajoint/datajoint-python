@@ -565,6 +565,14 @@ def compile_foreign_key(
     ):
         raise DataJointError('Dependency "%s" is not supported (yet). Use a base table or its projection.' % result.ref_table)
 
+    # A table without a declared primary key holds at most one row, and its key
+    # (`_singleton`) is hidden: there is nothing for a reference to inherit.
+    if not ref.primary_key:
+        raise DataJointError(
+            f'Cannot declare the reference "{line.strip()}": {result.ref_table} declares no primary key, '
+            "so there are no attributes to inherit."
+        )
+
     # declare new foreign key attributes
     for attr in ref.primary_key:
         if attr not in attributes:
