@@ -565,6 +565,11 @@ def compile_foreign_key(
     ):
         raise DataJointError('Dependency "%s" is not supported (yet). Use a base table or its projection.' % result.ref_table)
 
+    # The parent's schema and table name, from its full table name: ref may be a
+    # projection, which is a query expression, not a table, and has no `database`.
+    # ref.support[0] may carry another backend's quoting.
+    parent_database, parent_table_name = adapter.split_full_table_name(ref.support[0])
+
     # declare new foreign key attributes
     for attr in ref.primary_key:
         if attr not in attributes:
@@ -578,7 +583,7 @@ def compile_foreign_key(
             # For PostgreSQL enum types, qualify with schema name
             # Enum type names start with "enum_" (generated hash-based names)
             if sql_type.startswith("enum_") and adapter.backend == "postgresql":
-                sql_type = f"{adapter.quote_identifier(ref.database)}.{adapter.quote_identifier(sql_type)}"
+                sql_type = f"{adapter.quote_identifier(parent_database)}.{adapter.quote_identifier(sql_type)}"
             comment = parent_attr.sql_comment
             col_def = adapter.format_column_definition(
                 name=attr,
@@ -603,13 +608,8 @@ def compile_foreign_key(
     fk_cols = ", ".join(adapter.quote_identifier(col) for col in ref.primary_key)
     pk_cols = ", ".join(adapter.quote_identifier(ref.heading[name].original_name) for name in ref.primary_key)
 
-    # Build referenced table name with proper quoting
-    # ref.support[0] may have cached quoting from a different backend
-    # Extract database and table name and rebuild with current adapter
-    parent_full_name = ref.support[0]
-    # Parse as database.table using the adapter's quoting convention
-    parts = adapter.split_full_table_name(parent_full_name)
-    ref_table_name = adapter.make_full_table_name(parts[0], parts[1])
+    # Rebuild the referenced table name with the current adapter's quoting.
+    ref_table_name = adapter.make_full_table_name(parent_database, parent_table_name)
 
     foreign_key_sql.append(
         f"FOREIGN KEY ({fk_cols}) REFERENCES {ref_table_name} ({pk_cols}) ON UPDATE CASCADE ON DELETE RESTRICT"
