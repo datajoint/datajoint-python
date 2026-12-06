@@ -9,7 +9,7 @@ from unittest import mock
 import pytest
 
 import datajoint as dj
-from datajoint.table import FreeTable
+from datajoint.delete import KeyTables
 
 
 @pytest.fixture(scope="function")
@@ -76,16 +76,17 @@ def test_interruption_at_prompt_rolls_back(tables, interruption):
 def test_interruption_while_deleting_rolls_back(tables, prompt):
     """Ctrl-C between the cascade's DELETE statements rolls back those already run."""
     Subject, Session = tables
-    delete_quick = FreeTable.delete_quick
+    run = KeyTables.run
     calls = []
 
-    def interrupt_second_delete(self, get_count=False):
-        calls.append(self.full_table_name)
-        if len(calls) == 2:
-            raise KeyboardInterrupt
-        return delete_quick(self, get_count=get_count)
+    def interrupt_second_delete(self, sql):
+        if sql.startswith("DELETE FROM "):
+            calls.append(sql[len("DELETE FROM ") :].split(" WHERE ")[0])
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+        return run(self, sql)
 
-    with mock.patch.object(FreeTable, "delete_quick", interrupt_second_delete):
+    with mock.patch.object(KeyTables, "run", interrupt_second_delete):
         with pytest.raises(KeyboardInterrupt):
             (Subject & {"subject_id": 1}).delete(prompt=prompt)
     assert calls == [Session.full_table_name, Subject.full_table_name]  # Session's rows were deleted first

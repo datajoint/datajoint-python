@@ -84,9 +84,9 @@ def test_delete_lookup_restricted(schema_simp_pop):
     # E.G references L in a secondary attribute, so the cascade reaches E.G
     # rows whose E rows it does not remove: enforce refuses the delete.
     with pytest.raises(dj.DataJointError, match="before its master"):
-        rel.delete()
+        rel.delete(part_integrity="enforce")
     assert len(L()) == original_count
-    rel.delete(part_integrity="cascade")
+    rel.delete()  # part_integrity="cascade" by default
     assert len(L()) == original_count - deleted_count
 
 

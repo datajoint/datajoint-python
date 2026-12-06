@@ -376,6 +376,29 @@ class InSub:
 
 
 @dataclass(frozen=True)
+class Keys:
+    """
+    ``(attrs) IN (SELECT attrs FROM source)``: rows whose primary key is among keys held on the server.
+
+    A delete replaces a restriction that it must not evaluate live by the keys
+    the restriction selects, held in a temporary table of keys.
+
+    Parameters
+    ----------
+    table : str
+        The table whose keys are held.
+    source : str
+        The quoted name of the table of keys.
+    attrs : tuple[str, ...]
+        The primary-key attributes, the columns of the table of keys.
+    """
+
+    table: str
+    source: str
+    attrs: tuple
+
+
+@dataclass(frozen=True)
 class Or:
     """Rows for which any term holds."""
 
@@ -455,6 +478,8 @@ def reads(term) -> frozenset | None:
         return frozenset(t for t, s in term.rename if s in inner)
     if isinstance(term, InSub):
         return frozenset(term.target_attrs)
+    if isinstance(term, Keys):
+        return frozenset(term.attrs)
     if isinstance(term, IsNotTrue):
         return reads(term.term)
     found: frozenset = frozenset()
@@ -536,7 +561,7 @@ def substitute(term, replace: Mapping[int, object]):
             return t
         if id(t) in memo:
             return memo[id(t)]
-        if isinstance(t, Cond):
+        if isinstance(t, (Cond, Keys)):
             result = t
         elif isinstance(t, Passed):
             inner = visit(t.term)
@@ -959,6 +984,10 @@ def compile_term(term, adapter, names: Mapping[str, str] | None = None) -> str:
         targets = ", ".join(name(a) for a in term.target_attrs)
         sources = ", ".join(quote(a) for a in term.source_attrs)
         return f"({targets}) IN (SELECT {sources} FROM {term.source}{clause})"
+    if isinstance(term, Keys):
+        targets = ", ".join(name(a) for a in term.attrs)
+        sources = ", ".join(quote(a) for a in term.attrs)
+        return f"({targets}) IN (SELECT {sources} FROM {term.source})"
     if isinstance(term, IsNotTrue):
         return f"({compile_term(term.term, adapter, names)}) IS NOT TRUE"
     joiner = " OR " if isinstance(term, Or) else " AND "

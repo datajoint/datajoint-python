@@ -1016,6 +1016,24 @@ class MySQLAdapter(DatabaseAdapter):
             return f"START TRANSACTION WITH CONSISTENT SNAPSHOT, {isolation_level}"
         return "START TRANSACTION WITH CONSISTENT SNAPSHOT"
 
+    def temporary_table_name(self, schema_name: str, table_name: str) -> str:
+        """A temporary table in ``schema_name``, so that no default database is needed."""
+        return f"{self.quote_identifier(schema_name)}.{self.quote_identifier(table_name)}"
+
+    def drop_temporary_table_sql(self, name: str) -> str:
+        """Drop a temporary table if it exists, without committing the transaction."""
+        return f"DROP TEMPORARY TABLE IF EXISTS {name}"
+
+    @property
+    def temporary_table_once_per_statement(self) -> bool:
+        """MySQL cannot open a temporary table twice in one statement (error 1137)."""
+        return True
+
+    @property
+    def temporary_table_privilege(self) -> str:
+        """The privilege a session needs to create temporary tables, for error messages."""
+        return "CREATE TEMPORARY TABLES on the schema"
+
     def commit_sql(self) -> str:
         """Generate COMMIT statement."""
         return "COMMIT"

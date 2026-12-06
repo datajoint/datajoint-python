@@ -16,6 +16,8 @@ _base_regexp = r"[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*"
 
 
 supported_class_attrs = {
+    "cascade",
+    "trace",
     "key_source",
     "describe",
     "alter",
@@ -214,29 +216,6 @@ class Part(UserTable, metaclass=PartMeta):
         + _base_regexp
         + ")"
     )
-
-    def delete(self, part_integrity: str = "enforce", **kwargs):
-        """
-        Delete from a Part table.
-
-        Args:
-            part_integrity: Policy for master-part integrity. One of:
-                - ``"enforce"`` (default): Error - delete from master instead.
-                - ``"ignore"``: Allow direct deletion (breaks master-part integrity).
-                - ``"cascade"``: Delete parts AND cascade up to delete master.
-            **kwargs: Additional arguments passed to Table.delete()
-                      (transaction, prompt)
-
-        Raises:
-            DataJointError: If part_integrity="enforce" (direct Part deletes prohibited)
-        """
-        if part_integrity == "enforce":
-            raise DataJointError(
-                "Cannot delete from a Part directly. Delete from master instead, "
-                "or use part_integrity='ignore' to break integrity, "
-                "or part_integrity='cascade' to also delete master."
-            )
-        return super().delete(part_integrity=part_integrity, **kwargs)
 
     def _declare_check(self, primary_key, fk_attribute_map, foreign_keys=None):
         """

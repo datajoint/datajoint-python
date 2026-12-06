@@ -17,18 +17,21 @@ def _table(delete_side_effect=None):
     conn.adapter = MySQLAdapter()
     conn._config = {"safemode": True}
     conn.in_transaction = False
+    conn.query.return_value.rowcount = 1
+    conn.query.return_value.fetchone.return_value = (1,)
+    conn.query.side_effect = delete_side_effect
     table = FreeTable(conn, "`s`.`subject`")
-    step = mock.MagicMock(full_table_name=table.full_table_name)
-    step.delete_quick.side_effect = delete_side_effect
-    step.delete_quick.return_value = 1
-    return table, conn, _Cascade([step])
+    return table, conn, _Cascade(table.full_table_name)
 
 
-class _Cascade(list):
-    """Stands in for the Diagram that Diagram.expand() returns: iterable, with the restrictions a delete applies."""
+class _Cascade:
+    """Stands in for the Diagram that Diagram.expand() returns: one DELETE of all rows of the table."""
 
-    def _delete_restrictions(self):
-        return [(step.full_table_name, step) for step in reversed(self)]
+    def __init__(self, name):
+        self.name = name
+
+    def _delete_steps(self, keys):
+        return [(self.name, "")]
 
 
 def _delete(table, cascade, **kwargs):

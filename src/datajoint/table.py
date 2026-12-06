@@ -23,7 +23,6 @@ from .errors import (
     AccessError,
     DataJointError,
     DuplicateError,
-    IntegrityError,
     UnknownAttributeError,
 )
 from .expression import QueryExpression
@@ -1238,42 +1237,36 @@ class Table(QueryExpression):
         self,
         transaction: bool = True,
         prompt: bool | None = None,
-        part_integrity: str = "enforce",
+        part_integrity: str = "cascade",
+        verify: dict | None = None,
     ) -> int:
         """
-        Deletes the contents of the table and its dependent tables, recursively.
+        Delete the selected rows and every row that depends on them.
 
-        Uses graph-driven cascade: builds a dependency diagram, propagates
-        restrictions to all descendants, then deletes in reverse topological
-        order (leaves first).
+        ``self.delete(part_integrity=m)`` is ``self.cascade(part_integrity=m).delete()``:
+        it deletes exactly the rows that ``self.cascade(part_integrity=m)``
+        previews, in one transaction. The cascade is built inside the
+        transaction; the delete then holds the keys of every restriction it could
+        not evaluate after other tables are deleted from in temporary tables on
+        the server, runs the ``"enforce"`` check again, and deletes table by
+        table, leaves first.
 
-        With ``prompt=True`` (the default while ``safemode=True``), delete logs
-        all affected tables and row counts, runs the deletes inside a
-        transaction, and then, if any rows matched, asks for confirmation
-        before committing: ``yes`` commits; ``no`` or Enter (the default) rolls
-        back; any other answer repeats the question. The transaction stays open
-        while the prompt waits, so other users' writes and schema changes on
-        the affected tables may wait until it is answered, and reads can queue
-        behind a waiting schema change. This mode is meant for interactive
-        development and prototyping, where holding the transaction open is not
-        critical.
+        With ``prompt=True`` (the default while ``safemode=True``), the delete
+        logs the number of rows to delete from each table, runs the deletes, and
+        then, if any rows matched, asks for confirmation before committing:
+        ``yes`` commits; ``no`` or Enter (the default) rolls back; any other
+        answer repeats the question. The transaction stays open while the prompt
+        waits, so other users' writes and schema changes on the affected tables
+        may wait until it is answered.
 
-        In production, or on a database shared with other users, preview the
-        delete first, then delete without the prompt. The deletes then run in
-        a short transaction that commits as soon as they finish::
+        For a delete that runs unattended, preview it as a separate step, then
+        delete with the counts of the preview, so that the delete rolls back if
+        the rows changed in between::
 
-            restricted = MyTable & restriction
-            cascade = restricted.cascade(part_integrity="enforce")
-            cascade.counts()  # rows per affected table
-            restricted.delete(prompt=False)
-
-        The preview covers the same tables and restrictions as delete, as long
-        as both get the same ``part_integrity``, and reading it opens no
-        transaction. The ``part_integrity="enforce"`` check itself runs only in
-        delete. To see the rows themselves, iterate over the cascade: each
-        item is a table restricted to the rows that would be deleted, so
-        ``len()``, ``keys()`` and ``head()`` work on it. The preview holds no
-        locks, so rows can change before the delete runs.
+            preview = (MyTable & restriction).cascade()
+            counts = preview.counts()  # rows per affected table
+            preview.delete(verify=True, prompt=False)
+            # or: (MyTable & restriction).delete(verify=counts, prompt=False)
 
         Args:
             transaction: If `True`, use of the entire delete becomes an atomic transaction.
@@ -1282,14 +1275,19 @@ class Table(QueryExpression):
                 is asked, even when `prompt=True`, and delete does not roll back its own
                 deletes: an enclosing transaction, if any, decides whether they are committed.
             prompt: If `True`, show what will be deleted and ask for confirmation before
-                committing, with the delete transaction held open until the answer; meant for
-                interactive use. If `False`, delete without confirmation and commit as soon as
-                the deletes finish (inside an open transaction, the delete joins it instead);
-                use this in production, after a preview. Default is `dj.config['safemode']`.
+                committing, with the delete transaction held open until the answer. If `False`,
+                delete without confirmation and commit as soon as the deletes finish (inside an
+                open transaction, the delete joins it instead). Default is `dj.config['safemode']`.
             part_integrity: Policy for master-part integrity. One of:
-                - ``"enforce"`` (default): Error if parts would be deleted without masters.
-                - ``"ignore"``: Allow deleting parts without masters (breaks integrity).
-                - ``"cascade"``: Also delete masters when parts are deleted (maintains integrity).
+                - ``"cascade"`` (default): delete whole entity instances: a part row reached
+                  brings its master row and the master's other part rows.
+                - ``"enforce"``: follow foreign keys only, and raise before deleting anything
+                  if the delete would remove part rows without their master rows.
+                - ``"ignore"``: follow foreign keys only; part rows can be deleted while their
+                  master rows stay (breaks entity integrity on purpose; logs a warning).
+            verify: The expected number of rows deleted from each table, by full table name,
+                such as the ``counts()`` of a preview built with the same ``part_integrity``.
+                If any count differs, the delete rolls back and raises.
 
         Returns:
             Number of deleted rows (excluding those from dependent tables).
@@ -1297,104 +1295,33 @@ class Table(QueryExpression):
         Raises:
             DataJointError: When `prompt=True`, `transaction=True` and a transaction is already
                 open. With `prompt=False`, the delete joins the open transaction instead.
-            DataJointError: Deleting a part table before its master (when part_integrity="enforce").
+            DataJointError: With part_integrity="enforce", when the delete would remove part rows
+                without their master rows.
+            DataJointError: When `verify=True`: a table delete builds its own cascade and has no
+                earlier counts; pass the counts as a dict.
             ValueError: Invalid part_integrity value.
         """
+        from .delete import run_delete
+
         if part_integrity not in ("enforce", "ignore", "cascade"):
-            raise ValueError(f"part_integrity must be 'enforce', 'ignore', or 'cascade', " f"got {part_integrity!r}")
+            raise ValueError(f"part_integrity must be 'enforce', 'ignore', or 'cascade', got {part_integrity!r}")
+        if verify is True:
+            raise DataJointError(
+                "Table.delete(verify=True) has no counts to compare with: it builds its own cascade. "
+                "Pass the counts of a preview as a dict, as in "
+                "delete(verify=(Table & cond).cascade().counts()), or delete the preview itself "
+                "with preview.delete(verify=True)."
+            )
+        if verify is not None and verify is not False and not isinstance(verify, dict):
+            raise DataJointError(f"verify takes a dict of counts, not {verify!r}.")
+        expected = dict(verify) if isinstance(verify, dict) else None
         from .diagram import Diagram
 
-        diagram = Diagram.expand(self, "down", part_integrity=part_integrity)
+        def build():
+            return Diagram.expand(self, "down", part_integrity=part_integrity)
 
-        conn = self.connection
-        prompt = conn._config["safemode"] if prompt is None else prompt
-
-        # Preview
-        if prompt:
-            for ft in diagram:
-                logger.info("{table} ({count} tuples)".format(table=ft.full_table_name, count=len(ft)))
-
-        # Start transaction
-        if transaction:
-            if not conn.in_transaction:
-                conn.start_transaction()
-            else:
-                if not prompt:
-                    transaction = False
-                else:
-                    raise DataJointError(
-                        "Delete cannot use a transaction within an "
-                        "ongoing transaction. Set transaction=False "
-                        "or prompt=False."
-                    )
-
-        # Execute deletes in reverse topological order (leaves first)
-        root_count = 0
-        try:
-            for _, ft in diagram._delete_restrictions():
-                count = ft.delete_quick(get_count=True)
-                logger.info("Deleting {count} rows from {table}".format(count=count, table=ft.full_table_name))
-                if ft.full_table_name == self.full_table_name:
-                    root_count = count
-        except IntegrityError as error:
-            if transaction:
-                conn.cancel_transaction()
-            match = conn.adapter.parse_foreign_key_error(error.args[0])
-            if match:
-                raise DataJointError(
-                    "Delete blocked by table {child} in an unloaded "
-                    "schema. Activate all dependent schemas before "
-                    "deleting.".format(child=match["child"])
-                ) from None
-            raise DataJointError("Delete blocked by FK in unloaded/inaccessible schema.") from None
-        except Exception:
-            if transaction:
-                conn.cancel_transaction()
-            raise
-        except BaseException:
-            # KeyboardInterrupt (Ctrl-C) or SystemExit while deleting
-            if transaction:
-                _cancel_interrupted_transaction(conn)
-            raise
-
-        # Confirm and commit
-        if root_count == 0:
-            if prompt:
-                logger.warning("Nothing to delete.")
-            if transaction:
-                conn.cancel_transaction()
-        elif not transaction:
-            logger.info("Delete completed")
-        else:
-            try:
-                confirmed = not prompt or user_choice("Commit deletes?", default="no") == "yes"
-            except BaseException:
-                # Ctrl-C (KeyboardInterrupt) or end of input (EOFError) at the prompt:
-                # roll back, so the connection is not left inside the transaction
-                _cancel_interrupted_transaction(conn)
-                raise
-            if confirmed:
-                if transaction:
-                    try:
-                        conn.commit_transaction()
-                    except BaseException as error:
-                        # Ctrl-C or an error during COMMIT: the server may or may not
-                        # have committed, and the connection may be out of step with it
-                        logger.warning(
-                            f"Committing the deletes failed or was interrupted ({error!r}); "
-                            "the server may or may not have committed them. Closing the connection."
-                        )
-                        _discard_transaction(conn)
-                        raise
-                if prompt:
-                    logger.info("Delete committed.")
-            else:
-                if transaction:
-                    conn.cancel_transaction()
-                if prompt:
-                    logger.warning("Delete cancelled")
-                root_count = 0
-        return root_count
+        counts = run_delete(self.connection, build, transaction, prompt, expected)
+        return counts.get(self.full_table_name, 0)
 
     def drop_quick(self):
         """

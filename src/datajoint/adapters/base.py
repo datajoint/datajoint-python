@@ -1337,6 +1337,47 @@ class DatabaseAdapter(ABC):
         ...
 
     # =========================================================================
+    # Temporary tables
+    # =========================================================================
+
+    def temporary_table_name(self, schema_name: str, table_name: str) -> str:
+        """
+        The quoted name of a temporary table created next to the tables of a schema.
+
+        Parameters
+        ----------
+        schema_name : str
+            A schema the session writes to.
+        table_name : str
+            The temporary table's unquoted name.
+
+        Returns
+        -------
+        str
+            The name to use in SQL. PostgreSQL keeps temporary tables in the
+            session's own schema, so the name is not qualified.
+        """
+        return self.quote_identifier(table_name)
+
+    def create_temporary_table_sql(self, name: str, select_sql: str) -> str:
+        """``CREATE TEMPORARY TABLE`` holding the result of a query."""
+        return f"CREATE TEMPORARY TABLE {name} AS {select_sql}"
+
+    def drop_temporary_table_sql(self, name: str) -> str:
+        """Drop a temporary table if it exists."""
+        return f"DROP TABLE IF EXISTS {name}"
+
+    @property
+    def temporary_table_once_per_statement(self) -> bool:
+        """True if a statement can name a temporary table only once (MySQL)."""
+        return False
+
+    @property
+    def temporary_table_privilege(self) -> str:
+        """The privilege a session needs to create temporary tables, for error messages."""
+        return "TEMP on the database"
+
+    # =========================================================================
     # Functions and Expressions
     # =========================================================================
 

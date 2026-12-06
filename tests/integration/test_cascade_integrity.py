@@ -68,7 +68,7 @@ def test_enforce_refuses_part_without_master(schema_by_backend):
 
     # Cascade from Ext reaches the Part but not the Master -> enforce refuses.
     with pytest.raises(DataJointError, match="before its master"):
-        (Ext & {"ext_id": 1}).delete(prompt=False)  # part_integrity="enforce" default
+        (Ext & {"ext_id": 1}).delete(prompt=False, part_integrity="enforce")
 
     # Nothing was deleted.
     assert len(Ext()) == 1, "the seed row must survive"
@@ -204,7 +204,7 @@ def test_enforce_refuses_split_master(schema_by_backend):
     Probe, Group = _declare_probe_groups(schema_by_backend)
 
     with pytest.raises(DataJointError, match="before its master"):
-        (Probe & {"probe": 1}).delete(prompt=False)
+        (Probe & {"probe": 1}).delete(prompt=False, part_integrity="enforce")
 
     assert len(Probe()) == 3
     assert len(Group()) == 3
@@ -243,12 +243,12 @@ def test_enforce_refuses_part_seed(schema_by_backend):
     through the Part class and through a FreeTable of the part table."""
     Probe, Group = _declare_probe_groups(schema_by_backend)
 
-    with pytest.raises(DataJointError):
-        (Group.Member & {"group_id": 7, "probe": 1}).delete(prompt=False)
+    with pytest.raises(DataJointError, match="before its master"):
+        (Group.Member & {"group_id": 7, "probe": 1}).delete(prompt=False, part_integrity="enforce")
 
     part = dj.FreeTable(schema_by_backend.connection, Group.Member.full_table_name)
     with pytest.raises(DataJointError, match="before its master"):
-        (part & {"group_id": 7, "probe": 1}).delete(prompt=False)
+        (part & {"group_id": 7, "probe": 1}).delete(prompt=False, part_integrity="enforce")
     with pytest.raises(DataJointError, match="before its master"):
         (part & {"group_id": 7, "probe": 1}).cascade(part_integrity="enforce")
 

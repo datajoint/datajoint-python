@@ -95,7 +95,7 @@ def test_topo_sort_keeps_part_with_master(parts_schema):
 def test_delete_enforce_refuses_part_without_master(parts_schema):
     _, Stimulus, Session = parts_schema
     with pytest.raises(DataJointError, match="before its master"):
-        (Stimulus & {"stim_id": 1}).delete(prompt=False)
+        (Stimulus & {"stim_id": 1}).delete(prompt=False, part_integrity="enforce")
     assert len(Stimulus()) == 2
     assert len(Session()) == 2
     assert len(Session.Trial()) == 2

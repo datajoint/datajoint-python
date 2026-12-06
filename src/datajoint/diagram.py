@@ -9,7 +9,10 @@ and iteration. Every diagram on a connection shares the connection's dependency
 graph; a diagram holds one mapping from each of its tables to the condition that
 selects its rows (see ``datajoint.expand``).
 
-Mutation operations (delete, drop) live in Table, which uses Diagram internally.
+``Diagram.delete()`` deletes the rows of a diagram that is closed downward, such
+as a cascade; ``Table.delete()`` is ``self.cascade().delete()`` (see
+``datajoint.delete``). ``Table.drop()`` is a schema operation and builds no
+diagram.
 
 Visualization methods (draw, make_dot, make_svg, etc.) require matplotlib and
 pygraphviz. All other methods are always available.
@@ -39,9 +42,11 @@ from .expand import (
     and_,
     compile_term,
     difference,
+    is_not_true,
     or_,
     plan,
     reads,
+    reexpand,
     substitute,
     tables_read,
 )
@@ -341,6 +346,55 @@ def _removed(message):
     return staticmethod(removed)
 
 
+_BUILT_BY_CONSTRUCTOR = "it was built by dj.Diagram(), which follows no foreign keys"
+
+
+def _operand_reasons(left_reason, left_closed, right_reason, right_closed) -> str:
+    """Why a ``+`` or ``*`` of two diagrams lacks a closure property: each operand's reason, in order."""
+    reasons = []
+    if not left_closed:
+        reasons.append(f"its left operand is not ({left_reason})")
+    if not right_closed:
+        reasons.append(f"its right operand is not ({right_reason})")
+    return " and ".join(reasons)
+
+
+def _difference_reason(left, right, kind, other_kind) -> str:
+    """Why ``left - right`` is not closed ``kind`` ("downward" or "upward")."""
+    left_closed, left_reason = (
+        (left._closed_down, left._down_reason) if kind == "downward" else (left._closed_up, left._up_reason)
+    )
+    right_closed, right_reason = (
+        (right._closed_up, right._up_reason) if kind == "downward" else (right._closed_down, right._down_reason)
+    )
+    reasons = []
+    if not left_closed:
+        reasons.append(f"its left operand is not closed {kind} ({left_reason})")
+    if not right_closed:
+        reasons.append(f"its right operand is not closed {other_kind} ({right_reason})")
+    return " and ".join(reasons)
+
+
+class _Enforced:
+    """
+    An expansion built with ``part_integrity="enforce"``, kept for the check a delete runs again.
+
+    Parameters
+    ----------
+    direction : str
+        "down" or "up".
+    restrictions : dict
+        The expansion's restriction of each of its nodes.
+    seeds : dict
+        The restrictions of its seed.
+    """
+
+    def __init__(self, direction, restrictions, seeds) -> None:
+        self.direction = direction
+        self.restrictions = restrictions
+        self.seeds = seeds
+
+
 def _where(restriction, adapter) -> str:
     """A WHERE clause for a restriction, empty for one that holds all rows."""
     if restriction is True:
@@ -381,8 +435,8 @@ class Diagram:  # noqa: C901
 
     In ``d + X`` and ``d - X``, ``X`` is anything the constructor accepts.
     ``dj.Diagram.expand(seed, "down" | "up")`` follows foreign keys from a seed;
-    ``remove()`` and ``prune()`` take tables out of a diagram. No operation
-    changes data.
+    ``remove()`` and ``prune()`` take tables out of a diagram. Only
+    ``delete()`` changes data, and only on a diagram that is closed downward.
 
     Layout direction is controlled via ``dj.config.display.diagram_direction``
     (default ``"TB"``). Use ``dj.config.override()`` to change temporarily::
@@ -444,6 +498,9 @@ class Diagram:  # noqa: C901
         self._expanded_nodes = set()
         self._closed_down = False
         self._closed_up = False
+        self._down_reason = _BUILT_BY_CONSTRUCTOR  # why the diagram is not closed downward
+        self._up_reason = _BUILT_BY_CONSTRUCTOR  # why it is not closed upward
+        self._enforced = []  # the "enforce" expansions in its plan
         self._last_counts = None
         self._seed_table = None  # the table of a diagram built from one restricted table
 
@@ -454,6 +511,9 @@ class Diagram:  # noqa: C901
         self._expanded_nodes = set(source._expanded_nodes)
         self._closed_down = source._closed_down
         self._closed_up = source._closed_up
+        self._down_reason = source._down_reason
+        self._up_reason = source._up_reason
+        self._enforced = list(source._enforced)
         self._last_counts = None if source._last_counts is None else dict(source._last_counts)
         self._seed_table = source._seed_table
 
@@ -551,9 +611,16 @@ class Diagram:  # noqa: C901
         for table in list(self._restrictions) + [t for t in other._restrictions if t not in self._restrictions]:
             result._restrictions[table] = or_([self._restrictions.get(table, False), other._restrictions.get(table, False)])
         result._expanded_nodes = self._expanded_nodes | other._expanded_nodes
-        result._closed_down = self._closed_down and other._closed_down
-        result._closed_up = self._closed_up and other._closed_up
+        result._combine_closure(self, other)
         return result
+
+    def _combine_closure(self, left, right) -> None:
+        """The closure flags of ``left + right`` and ``left * right``: closed when both operands are."""
+        self._closed_down = left._closed_down and right._closed_down
+        self._closed_up = left._closed_up and right._closed_up
+        self._down_reason = _operand_reasons(left._down_reason, left._closed_down, right._down_reason, right._closed_down)
+        self._up_reason = _operand_reasons(left._up_reason, left._closed_up, right._up_reason, right._closed_up)
+        self._enforced = left._enforced + right._enforced
 
     def __mul__(self, arg) -> "Diagram":
         """Intersection: the nodes of both operands; each holds the rows both hold."""
@@ -563,8 +630,7 @@ class Diagram:  # noqa: C901
             if table in other._restrictions:
                 result._restrictions[table] = and_([r, other._restrictions[table]])
         result._expanded_nodes = (self._expanded_nodes | other._expanded_nodes) & set(result._restrictions)
-        result._closed_down = self._closed_down and other._closed_down
-        result._closed_up = self._closed_up and other._closed_up
+        result._combine_closure(self, other)
         return result
 
     def __sub__(self, arg) -> "Diagram":
@@ -582,6 +648,9 @@ class Diagram:  # noqa: C901
         result._expanded_nodes = set(self._expanded_nodes)
         result._closed_down = self._closed_down and other._closed_up
         result._closed_up = self._closed_up and other._closed_down
+        result._down_reason = _difference_reason(self, other, "downward", "upward")
+        result._up_reason = _difference_reason(self, other, "upward", "downward")
+        result._enforced = self._enforced + other._enforced
         return result
 
     def remove(self, arg) -> "Diagram":
@@ -630,6 +699,7 @@ class Diagram:  # noqa: C901
         result._expanded_nodes &= set(result._restrictions)
         if removed:
             result._closed_down = result._closed_up = False
+            result._down_reason = result._up_reason = "it was built by remove(), which takes tables out of the diagram"
         return result
 
     def prune(self) -> "Diagram":
@@ -659,6 +729,10 @@ class Diagram:  # noqa: C901
             del result._restrictions[table]
         result._expanded_nodes &= set(result._restrictions)
         result._closed_down = result._closed_up = False
+        result._down_reason = result._up_reason = (
+            "it was built by prune(), which takes out the tables that hold no rows, and a table empty "
+            "now can gain rows before the delete runs"
+        )
         return result
 
     # --- expansion -----------------------------------------------------------------
@@ -741,8 +815,18 @@ class Diagram:  # noqa: C901
         if max_steps is None:
             result._closed_down = direction == "down"
             result._closed_up = direction == "up"
+            result._down_reason = result._up_reason = f'it was built by expand(..., "{direction}")'
+        else:
+            result._down_reason = (
+                f"it was built by expand() with max_steps={max_steps}, and a bounded expansion is never "
+                "closed downward; the same call without max_steps can be deleted"
+            )
+            result._up_reason = f"it was built by expand() with max_steps={max_steps}"
         if part_integrity != "cascade":
             result._check_part_integrity(schema, seeds, direction, part_integrity, bounded=max_steps is not None)
+        result._enforced = list(source._enforced)
+        if part_integrity == "enforce" and max_steps is None:
+            result._enforced.append(_Enforced(direction, dict(restrictions), seeds))
         return result
 
     expand = _ClassOnly(
@@ -775,11 +859,11 @@ class Diagram:  # noqa: C901
                     if count:
                         self._report_split(kind, part_integrity, master, part, count)
 
-    def _count_split(self, schema, seeds, kind, bounded, master, part, master_key) -> int:
+    def _count_split(self, schema, seeds, kind, bounded, master, part, master_key, restrictions=None) -> int:
         """The number of master rows whose entity instance the expansion splits, for one part table."""
         adapter = self._connection.adapter
         quote = adapter.quote_identifier
-        r = self._restrictions
+        r = self._restrictions if restrictions is None else restrictions
         carry = ", ".join(quote(schema.carry[part][m]) for m in schema.primary_key(master))
         if kind == "down":
             reached = r.get(part, False) is not False and (
@@ -865,45 +949,218 @@ class Diagram:  # noqa: C901
         result._restriction_attributes_exact = table._restriction_attributes_exact and attributes is not None
         return result
 
-    def _delete_restrictions(self) -> list:
+    # --- delete --------------------------------------------------------------------
+
+    def delete(self, transaction: bool = True, prompt: bool | None = None, verify=False) -> dict:
         """
-        The nodes in reverse topological order, each with the restriction its DELETE applies.
+        Delete the rows the diagram holds, in one transaction.
+
+        Only a diagram that is closed downward can be deleted: a downward
+        expansion without ``max_steps``, such as ``(Table & cond).cascade()``, a
+        ``+`` or ``*`` of such diagrams, or one less a diagram that is closed
+        upward, such as a trace. Its rows are then deleted with no row left that
+        references a deleted one.
+
+        Inside the transaction, the delete holds the keys of every restriction
+        that it could not evaluate after other tables are deleted from in
+        temporary tables on the server, runs the check of each
+        ``part_integrity="enforce"`` expansion again, and deletes table by
+        table, leaves first.
+
+        Parameters
+        ----------
+        transaction : bool, optional
+            If True (default), delete in a transaction of its own. With False,
+            the delete runs in the caller's transaction, if any, asks nothing,
+            and neither commits nor rolls back.
+        prompt : bool, optional
+            If True, show the number of rows to delete from each table and ask
+            before committing, with the transaction open until the answer.
+            Default: ``dj.config["safemode"]``.
+        verify : bool or dict, optional
+            ``True`` compares the number of rows deleted from each table with the
+            diagram's last ``counts()``; a ``dict`` gives the expected counts by
+            full table name. If any count differs, the delete rolls back and
+            raises. Default False: nothing is compared.
+
+        Returns
+        -------
+        dict[str, int]
+            The number of rows deleted from each table, leaves first.
+
+        Raises
+        ------
+        DataJointError
+            If the diagram is not closed downward, if ``verify=True`` and
+            ``counts()`` was never called, if an ``"enforce"`` check fails, or if
+            the counts differ from ``verify``. Nothing is deleted.
+
+        Examples
+        --------
+        >>> d = (Session & {"subject_id": 1}).cascade()
+        >>> d.counts()  # the preview: rows per table
+        >>> d.delete(verify=True, prompt=False)  # rolls back unless the counts still hold
+        """
+        from .delete import run_delete
+
+        self._check_deletable()
+        if verify is True:
+            if self._last_counts is None:
+                raise DataJointError(
+                    "delete(verify=True) compares the rows deleted with the diagram's last counts(), "
+                    "but counts() was never called on this diagram. Call counts() first, or pass "
+                    "the expected counts as a dict."
+                )
+            expected = dict(self._last_counts)
+        elif isinstance(verify, dict):
+            expected = dict(verify)
+        elif verify is False or verify is None:
+            expected = None
+        else:
+            raise DataJointError(f"verify takes True, False, or a dict of counts, not {verify!r}.")
+        return run_delete(self._connection, lambda: self, transaction, prompt, expected)
+
+    def _check_deletable(self) -> None:
+        """Raise unless the diagram is closed downward."""
+        if self._closed_down:
+            return
+        raise DataJointError(
+            f"This diagram cannot be deleted: it is not closed downward, because {self._down_reason}. "
+            "Deleting it could leave rows that reference deleted rows. Build a diagram to delete with "
+            'seed.cascade() or dj.Diagram.expand(seed, "down"), combine such diagrams with + and *, '
+            "and subtract from them only diagrams that are closed upward, such as traces. "
+            'See "Deleting a diagram" in the Diagram specification.'
+        )
+
+    def _delete_steps(self, keys) -> list:
+        """
+        The DELETE of each node, leaves first: its full table name and its WHERE clause.
 
         A delete runs leaves first, so a restriction evaluated when its own DELETE
         runs must not read a table deleted from before it. Every restriction that
         reads a table other than a proper ancestor of its node (such as the lift
-        of a master from its parts, a seed restricted by a descendant, or a
-        subquery on the node's own table), or a string condition with a subquery,
-        is replaced by the primary keys it selects, read before anything is
+        of a master from its parts, a seed restricted by a descendant, a subquery
+        on the node's own table, or the right operand of a difference), or a
+        string condition with a subquery, is replaced by the primary keys it
+        selects, held in a temporary table on the server before anything is
         deleted. The others stay subqueries: the tables they read are deleted
-        after their node. A restriction that refers to one already replaced reads
-        its keys.
+        after their node. A restriction that refers to one already replaced
+        reads its keys.
+
+        Before that, the check of each ``"enforce"`` expansion runs again. For a
+        downward one, the master rows it holds are held as keys, each of its
+        part rows must have its master among them, and its parts are deleted as
+        all part rows of those masters.
 
         Call it inside the delete's transaction.
 
+        Parameters
+        ----------
+        keys : KeyTables
+            The temporary tables of keys of this delete.
+
         Returns
         -------
-        list[tuple[str, FreeTable]]
-            Each node's full table name and its table restricted for the DELETE.
+        list[tuple[str, str | None]]
+            Each node's full table name and the WHERE clause of its DELETE, empty
+            for all rows, or None for a node that holds no rows.
         """
-        from .table import FreeTable
-
+        adapter = self._connection.adapter
         graph = self._graph
-        replace = {}
+        schema = _traversal_schema(self._connection)
+        rewrite: dict = {}
+        node_level: dict = {}
+        for record in self._enforced:
+            self._check_again(record, schema, keys, rewrite, node_level)
+        replace: dict = {}
         restrictions = {}
-        for name in self._order():
+        order = self._order()
+        for name in order:
             original = self._restrictions[name]
-            r = substitute(original, replace) if replace else original
+            r = node_level.get(name, original)
+            if rewrite or replace:
+                r = substitute(r, {**rewrite, **replace})
             if r is not True and r is not False:
                 ancestors = nx.ancestors(graph, name) if name in graph else set()
                 if any(t is None or t not in ancestors for t in tables_read(r)):
-                    table = FreeTable(self._connection, name)
-                    keys = self._restricted(name, table, r).keys()
-                    sql = make_condition(table, keys, set()) if keys else False
-                    r = sql if isinstance(sql, bool) else Cond(name, (sql,), frozenset(table.primary_key), True)
-                    replace[id(original)] = r
+                    r = keys.materialize(name, self._primary_key(name, schema), _where(r, adapter))
+                    if original is not True and original is not False:
+                        replace[id(original)] = r
             restrictions[name] = r
-        return [(name, self._restricted(name, restriction=restrictions[name])) for name in reversed(self._order())]
+        return [
+            (name, None if restrictions[name] is False else _where(restrictions[name], adapter)) for name in reversed(order)
+        ]
+
+    def _primary_key(self, name, schema) -> tuple:
+        if name in schema.tables:
+            return schema.primary_key(name)
+        from .table import FreeTable
+
+        return tuple(FreeTable(self._connection, name).primary_key)
+
+    def _check_again(self, record, schema, keys, rewrite, node_level) -> None:
+        """
+        Run the check of one ``"enforce"`` expansion again, inside the delete's transaction.
+
+        Down: for each master whose parts the check compares, the master rows the
+        expansion holds are held as keys; every part row the expansion holds, of
+        each compared part, must have its master among them. Each part of the
+        group that the expansion reaches is then deleted as every part row of
+        those masters, so a part row inserted since the diagram was built is
+        deleted only with its master. Up: every master row the expansion holds
+        must still come with all its part rows.
+        """
+        r = record.restrictions
+        if record.direction == "up":
+            quote = self._connection.adapter.quote_identifier
+            for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
+                master_key = ", ".join(quote(m) for m in schema.primary_key(master))
+                for part in schema.members(master)[1:]:
+                    count = self._count_split(schema, record.seeds, "up", False, master, part, master_key, r)
+                    if count:
+                        self._report_split("up", "enforce", master, part, count)
+            return
+        adapter = self._connection.adapter
+        quote = adapter.quote_identifier
+        # the diagram is this expansion alone: a part that holds all rows can be rewritten too
+        alone = r.keys() == self._restrictions.keys() and all(self._restrictions[t] is r[t] for t in r)
+        for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
+            parts = schema.members(master)[1:]
+            compared = [p for p in parts if self._compared_down(schema, record, p)]
+            if not compared or r.get(master, False) is True:
+                continue
+            held = r.get(master, False)
+            if held is not False:
+                held = keys.materialize(master, schema.primary_key(master), _where(held, adapter))
+            for part in compared:
+                carry = ", ".join(quote(schema.carry[part][m]) for m in schema.primary_key(master))
+                split = and_([r[part], is_not_true(reexpand(schema, part, held))])
+                if split is False:
+                    continue
+                count = keys.run(
+                    f"SELECT COUNT(*) FROM (SELECT DISTINCT {carry} FROM {part}{_where(split, adapter)}) AS _split"
+                ).fetchone()[0]
+                if count:
+                    self._report_split("down", "enforce", master, part, count)
+            for part in parts:
+                term = r.get(part, False)
+                if term is False:
+                    continue
+                new = reexpand(schema, part, held)
+                if term is not True:
+                    rewrite[id(term)] = new
+                elif alone:
+                    node_level[part] = new
+
+    @staticmethod
+    def _compared_down(schema, record, part) -> bool:
+        """Whether the downward check compares ``part``: the seed, or reached through a foreign key from outside its group."""
+        r = record.restrictions
+        if r.get(part, False) is False:
+            return False
+        if record.seeds.get(part, False) is not False:
+            return True
+        return any(fk.parent in r and r[fk.parent] is not False for fk in schema.fks_of(part) if not schema.is_free(fk))
 
     def __getitem__(self, key):
         """
