@@ -172,7 +172,8 @@ def test_queries_are_refused_as_sources_with_the_restriction_to_write(k):
         dj.Diagram.expand(dj.U("subject_id"), "down")
 
 
-def test_a_dict_that_names_no_attribute_warns_as_a_seed(k, caplog):
+def test_a_dict_that_names_no_attribute_selects_all_rows_without_warning(k, caplog):
+    """A dict that names no attribute of the seed's table restricts nothing, as in any restriction, and is not reported."""
     Session = k["Session"]
     seed = Session & {"no_such_attr": 1}
     assert len(seed) == len(Session())  # all rows, as in any restriction
@@ -181,13 +182,7 @@ def test_a_dict_that_names_no_attribute_warns_as_a_seed(k, caplog):
         with caplog.at_level(logging.WARNING, logger="datajoint"):
             d = build()
         assert d.counts()[Session.full_table_name] == len(Session())
-        messages = [r.getMessage() for r in caplog.records]
-        assert any("names none of its attributes" in m and "no_such_attr" in m for m in messages), messages
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="datajoint"):
-        dj.Diagram(Session & {"subject_id": 1})
-        dj.Diagram(Session & {})
-    assert not [r for r in caplog.records if "names none of its attributes" in r.getMessage()]
+        assert not [r for r in caplog.records if "no_such_attr" in r.getMessage()]
 
 
 def test_expand_is_called_on_the_class(k):

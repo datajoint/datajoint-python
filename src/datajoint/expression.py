@@ -58,7 +58,6 @@ class QueryExpression:
     _heading = None
     _support = None
     _top = None
-    _unmatched_dicts = ()  # the keys of each dict restriction that named none of the attributes
 
     # If the query will be using distinct
     _distinct = False
@@ -332,11 +331,6 @@ class QueryExpression:
             return result
         new_condition = make_condition(self, restriction, attributes, semantic_check=semantic_check)
         if new_condition is True:
-            if attributes.unmatched:
-                # all rows, as for any restriction; a diagram seed warns about it
-                result = copy.copy(self)
-                result._unmatched_dicts = self._unmatched_dicts + attributes.unmatched
-                return result
             return self  # restriction has no effect, return the same object
         # check that all attributes in condition are present in the query
         try:

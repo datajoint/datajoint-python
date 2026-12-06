@@ -251,11 +251,6 @@ def _seed_term(table_expr):
     from .table import FreeTable
 
     name = table_expr.full_table_name
-    for keys in getattr(table_expr, "_unmatched_dicts", ()):
-        logger.warning(
-            f"The seed restricts {name} by a dict that names none of its attributes "
-            f"({', '.join(map(str, keys))}), so it selects all rows of {name}."
-        )
     if table_expr._top is not None:
         keys = table_expr.keys()
         if not keys:
@@ -1330,7 +1325,6 @@ class Diagram:  # noqa: C901
             table._restriction_attributes = None
             table._restriction_attributes_exact = True
             table._top = None
-            table._unmatched_dicts = ()
         elif isinstance(key, str):
             if "`" in key or '"' in key:
                 full_name = key
