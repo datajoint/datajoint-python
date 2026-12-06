@@ -4,7 +4,7 @@ Type definitions for DataJoint.
 This module defines type aliases used throughout the DataJoint codebase
 to improve code clarity and enable better static type checking.
 
-Python 3.10+ is required.
+Python 3.11+ is required.
 """
 
 from __future__ import annotations

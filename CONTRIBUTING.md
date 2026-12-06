@@ -5,7 +5,7 @@
 ### Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) (Docker daemon must be running)
-- [pixi](https://pixi.sh) (recommended) or Python 3.10+
+- [pixi](https://pixi.sh) (recommended) or Python 3.11+
 
 ### Quick Start with pixi
 
