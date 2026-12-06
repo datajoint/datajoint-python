@@ -105,6 +105,7 @@ datajoint = "datajoint.cli:cli"
 test = [
   "pytest",
   "pytest-cov",
+  "hypothesis>=6.0",
   "requests",
   "faker",
   "matplotlib",
@@ -127,6 +128,7 @@ viz = ["matplotlib", "ipython"]
 test = [
   "pytest",
   "pytest-cov",
+  "hypothesis>=6.0",
   "requests",
   "faker",
   "matplotlib",
@@ -144,6 +146,7 @@ dev = [
   # including test
   "pytest",
   "pytest-cov",
+  "hypothesis>=6.0",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
 ]
