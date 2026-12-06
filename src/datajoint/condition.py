@@ -435,6 +435,9 @@ def make_condition(
 
         if not is_json_path:
             k = adapter.quote_identifier(k)
+        if is_json_path and adapter.backend == "duckdb" and not key_match["type"] and isinstance(v, (dict, list)):
+            # DuckDB writes extracted JSON without spaces: compare as JSON, not as text
+            return adapter.json_path_equals(key_match["attr"], key_match["path"], json.dumps(v, ensure_ascii=False))
         if is_json_path and isinstance(v, dict):
             # Keep non-ASCII characters as they are: the server renders the stored
             # JSON with the characters themselves, not as \u escapes.
@@ -655,6 +658,11 @@ _QUOTED_IDENTIFIER = {
     "postgresql": re.compile(r'"((?:[^"]|"")*)"'),
 }
 _IDENTIFIER_QUOTE = {"mysql": "`", "postgresql": '"'}
+
+# DuckDB reads quotes, backslashes, E'' literals and dollar quoting as PostgreSQL does
+_QUOTED_TEXT["duckdb"] = _QUOTED_TEXT["postgresql"]
+_QUOTED_IDENTIFIER["duckdb"] = _QUOTED_IDENTIFIER["postgresql"]
+_IDENTIFIER_QUOTE["duckdb"] = _IDENTIFIER_QUOTE["postgresql"]
 
 
 def strip_literals(sql_expression: str, backend: str = "mysql") -> str:

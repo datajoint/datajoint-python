@@ -1506,21 +1506,24 @@ class Aggregation(QueryExpression):
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
         from_ = self.from_clause(fields)
-        fields = self.heading.as_sql(fields or self.heading.names, adapter=adapter)
+        names = fields or self.heading.names
+        fields = self.heading.as_sql(names, adapter=adapter)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
+        grouping = list(self._grouping_attributes)
+        if grouping and adapter.backend == "duckdb":
+            # MySQL and PostgreSQL accept the other attributes of the grouped table, which
+            # depend on its primary key; DuckDB needs every selected column in GROUP BY.
+            grouping += [name for name in names if name not in grouping and self.heading[name].attribute_expression is None]
         # Without grouping attributes (``dj.U().aggr(...)``), the whole input is one group.
-        group_by = (
-            " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes))
-            if self._grouping_attributes
-            else ""
-        )
+        group_by = " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in grouping)) if grouping else ""
         conditions = ")AND(".join(str(s) for s in self.restriction)
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
-        if adapter.backend == "postgresql" and self.restriction:
+        # DuckDB takes the same form.
+        if adapter.backend in ("postgresql", "duckdb") and self.restriction:
             # Generate inner query without HAVING
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",

@@ -423,6 +423,12 @@ class AutoPopulate:
         """
         if self.connection.in_transaction:
             raise DataJointError("Populate cannot be called during a transaction.")
+        if (processes is None or processes > 1) and not self.connection.adapter.connects_to_server:
+            # spec decision 10, not final: worker processes cannot reach a database that lives in this process
+            raise DataJointError(
+                "populate(processes=...) with more than one process is not available with the in-memory "
+                "backend: worker processes cannot reach a database that lives in this process."
+            )
 
         if reserve_jobs:
             return self._populate_distributed(
@@ -558,7 +564,7 @@ class AutoPopulate:
                 self.jobs.refresh(*restrictions, priority=priority, delay=-1)
 
             # Fetch pending jobs ordered by priority (use CURRENT_TIMESTAMP(3) for datetime(3) precision)
-            pending_query = self.jobs.pending & "scheduled_time <= CURRENT_TIMESTAMP(3)"
+            pending_query = self.jobs.pending & f"scheduled_time <= {self.connection.adapter.current_timestamp_expr(3)}"
             if restrictions:
                 # Restrict to jobs whose keys match the caller's restrictions.
                 # semantic_check=False is required because the jobs table PK has

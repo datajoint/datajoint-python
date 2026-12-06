@@ -400,7 +400,8 @@ class Job(Table):
         if new_key_list:
             # Use server time for scheduling (CURRENT_TIMESTAMP(3) matches datetime(3) precision)
             interval_expr = self.adapter.interval_expr(delay, "second")
-            scheduled_time = self.connection.query(f"SELECT CURRENT_TIMESTAMP(3) + {interval_expr}").fetchone()[0]
+            now = self.adapter.current_timestamp_expr(3)
+            scheduled_time = self.connection.query(f"SELECT {now} + {interval_expr}").fetchone()[0]
 
             for key in new_key_list:
                 job_entry = {
@@ -447,13 +448,13 @@ class Job(Table):
         stale_jobs = vanished & "status != 'ignore'"
         if stale_timeout > 0:
             stale_interval = self.adapter.interval_expr(stale_timeout, "second")
-            stale_jobs = stale_jobs & f"created_time < CURRENT_TIMESTAMP - {stale_interval}"
+            stale_jobs = stale_jobs & f"created_time < {self.adapter.current_timestamp_expr()} - {stale_interval}"
         result["removed"] += stale_jobs.delete_quick(get_count=True)
 
         # 4. Handle orphaned reserved jobs - use server CURRENT_TIMESTAMP for consistent timing
         if orphan_timeout is not None and orphan_timeout > 0:
             orphan_interval = self.adapter.interval_expr(orphan_timeout, "second")
-            orphaned_jobs = self.reserved & f"reserved_time < CURRENT_TIMESTAMP - {orphan_interval}"
+            orphaned_jobs = self.reserved & f"reserved_time < {self.adapter.current_timestamp_expr()} - {orphan_interval}"
 
             for key in orphaned_jobs.keys():
                 (self & key).delete_quick()
@@ -507,11 +508,12 @@ class Job(Table):
         where = make_condition(self, pk, set())
         qi = self.adapter.quote_identifier
         assignments = ", ".join(f"{qi(k)}=%s" for k in ("status", "host", "pid", "connection_id", "user", "version"))
+        now = self.adapter.current_timestamp_expr(3)
         query = (
             f"UPDATE {self.full_table_name} "
-            f"SET {assignments}, {qi('reserved_time')}=CURRENT_TIMESTAMP(3) "
+            f"SET {assignments}, {qi('reserved_time')}={now} "
             f"WHERE {where} AND {qi('status')}='pending' "
-            f"AND {qi('scheduled_time')} <= CURRENT_TIMESTAMP(3)"
+            f"AND {qi('scheduled_time')} <= {now}"
         )
         args = [
             "reserved",
@@ -544,7 +546,7 @@ class Job(Table):
         """
         if self.connection._config.jobs.keep_completed:
             # Server time at the column's datetime(3) precision, as reserve() writes reserved_time
-            server_now = self.connection.query("SELECT CURRENT_TIMESTAMP(3)").fetchone()[0]
+            server_now = self.connection.query(f"SELECT {self.adapter.current_timestamp_expr(3)}").fetchone()[0]
             pk = self._get_pk(key)
             update_row = {
                 **pk,
@@ -574,7 +576,7 @@ class Job(Table):
             error_message = error_message[: ERROR_MESSAGE_LENGTH - len(TRUNCATION_APPENDIX)] + TRUNCATION_APPENDIX
 
         # Server time at the column's datetime(3) precision, as reserve() writes reserved_time
-        server_now = self.connection.query("SELECT CURRENT_TIMESTAMP(3)").fetchone()[0]
+        server_now = self.connection.query(f"SELECT {self.adapter.current_timestamp_expr(3)}").fetchone()[0]
 
         pk = self._get_pk(key)
         update_row = {
