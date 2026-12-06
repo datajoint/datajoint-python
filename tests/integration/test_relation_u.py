@@ -28,6 +28,15 @@ def test_restriction_by_universal_set_is_refused(lang):
         lang & dj.U("language")
 
 
+def test_restriction_by_empty_universal_set_message(lang):
+    """With no attributes named, the message asks for attributes instead of referring to them."""
+    with raises(dj.DataJointError, match="Cannot restrict a query by dj.U\\(\\)") as excinfo:
+        lang & dj.U()
+    message = str(excinfo.value)
+    assert "these attributes" not in message
+    assert "Name the attributes" in message
+
+
 def test_join_with_u_removed(experiment):
     """Test that table * dj.U(...) raises an error (removed in 2.0)."""
     with raises(dj.DataJointError):
