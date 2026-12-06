@@ -340,7 +340,7 @@ def test_an_empty_key_list_deletes_nothing(subjects, statements):
 
 
 def test_no_value_is_written_into_the_sql(schema_by_backend, statements):
-    """The keys of a key list are parameters: a string key never appears in the statement text."""
+    """The keys of a key list are parameters: a string key never appears in the SQL that DataJoint writes."""
     schema = schema_by_backend
 
     @schema

@@ -47,7 +47,10 @@ class KeyLists:
     Each list holds the distinct keys that one restriction selected before
     anything was deleted. A restriction refers to a list through a ``Keys``
     term, which compiles to a marker; each statement replaces its markers with
-    the keys, sent as query parameters, never written into the SQL text. A
+    placeholders and sends the keys as query parameters. DataJoint writes no
+    key into the SQL: the database driver escapes each value into the statement
+    it sends to the server. The keys of every list stay in client memory until
+    the delete ends. A
     statement whose restriction is a key list, alone or in an AND with other
     conditions, runs once for each batch of ``KEY_BATCH_SIZE`` keys, and the
     rows or counts of the batches are added up. Each key is in one batch only,
