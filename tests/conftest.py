@@ -815,8 +815,10 @@ def schema_simp(connection_test, prefix):
     schema(schema_simple.IJ)
     schema(schema_simple.JI)
     schema(schema_simple.A)
+    schema(schema_simple.IdB)
     schema(schema_simple.B)
     schema(schema_simple.L)
+    schema(schema_simple.IdD)
     schema(schema_simple.D)
     schema(schema_simple.E)
     schema(schema_simple.F)
@@ -884,6 +886,7 @@ def schema_uuid(connection_test, prefix):
     schema(schema_uuid_module.Basic)
     schema(schema_uuid_module.BasicComputed)
     schema(schema_uuid_module.Topic)
+    schema(schema_uuid_module.Word)
     schema(schema_uuid_module.Item)
     yield schema
     schema.drop()

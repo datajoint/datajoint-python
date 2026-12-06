@@ -289,51 +289,36 @@ class AutoPopulate:
                 f"-> Parent above the --- line."
             )
 
-    def _declare_check(
-        self,
-        primary_key: list[str],
-        fk_attribute_map: dict[str, tuple[str, str]],
-        foreign_keys: list[dict] | None = None,
-    ) -> None:
+    def _check_new_primary_key_attributes(self, primary_key: list[str], fk_attribute_map: dict[str, tuple[str, str]]) -> None:
         """
-        Validate FK-only primary key constraint for auto-populated tables.
+        Refuse an auto-populated table whose primary key has attributes of its own.
 
-        Auto-populated tables (Computed/Imported) must derive all primary key
-        attributes from foreign key references. This ensures proper job granularity
-        for distributed populate operations.
-
-        Parameters
-        ----------
-        primary_key : list
-            List of primary key attribute names.
-        fk_attribute_map : dict
-            Mapping of child_attr -> (parent_table, parent_attr).
-        foreign_keys : list, optional
-            One entry per foreign key (see :func:`~datajoint.declare.prepare_declare`).
-            Not used here.
+        Called by ``Table.declare`` before a new table is created, so a table
+        that already exists in the database loads and works as before. An
+        Ingest or Compute table takes its whole primary key from its foreign
+        keys: ``make()`` is called once for each of its rows' keys, and a
+        ``make()`` that produces several rows per key puts them in a part
+        table. Allowed when ``dj.config.jobs.allow_new_pk_fields_in_computed_tables``
+        is True.
 
         Raises
         ------
         DataJointError
-            If native (non-FK) PK attributes are found, unless bypassed via
-            ``dj.config.jobs.allow_new_pk_fields_in_computed_tables = True``.
+            If an attribute of the primary key does not come from a foreign key.
         """
-        # Check if validation is bypassed
         if self.connection._config.jobs.allow_new_pk_fields_in_computed_tables:
             return
-
-        # Check for native (non-FK) primary key attributes
-        native_pk_attrs = [attr for attr in primary_key if attr not in fk_attribute_map]
-
-        if native_pk_attrs:
+        own = [attr for attr in primary_key if attr not in fk_attribute_map]
+        if own:
+            names = ", ".join(own)
             raise DataJointError(
-                f"Auto-populated table `{self.full_table_name}` has non-FK primary key "
-                f"attribute(s): {', '.join(native_pk_attrs)}. "
-                f"Computed and Imported tables must derive all primary key attributes "
-                f"from foreign key references. The make() method is called once per entity "
-                f"(row) in the table. If you need to compute multiple entities per job, "
-                f"define a Part table to store them. "
-                f"To bypass this restriction, set: dj.config.jobs.allow_new_pk_fields_in_computed_tables = True"
+                f"Auto-populated table {self.full_table_name} has primary-key attributes that do not come from "
+                f"a foreign key: {names}. An Ingest or Compute table (dj.Imported or dj.Computed) takes its "
+                f"whole primary key from the tables it references: make() is called once for each key of the "
+                f"referenced tables. To store several rows for each key, put them in a part table, with {names} "
+                f"in the part's primary key. Or reference a table that holds {names}, or declare this table as "
+                f"dj.Entry (dj.Manual). Setting dj.config.jobs.allow_new_pk_fields_in_computed_tables = True "
+                f"allows such a table."
             )
 
     @property

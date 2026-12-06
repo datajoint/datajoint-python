@@ -189,6 +189,69 @@ def test_auto_populated_table_without_foreign_key_in_primary_key_is_refused(sche
     assert not {name for name in _all_tables(schema) if "lonely" in name}
 
 
+def test_auto_populated_table_with_own_primary_key_attributes_is_refused(schema_by_backend):
+    """A new Ingest or Compute table takes its whole primary key from its foreign keys."""
+    schema = schema_by_backend
+
+    @schema
+    class Source(dj.Lookup):
+        definition = """
+        source_id : int32
+        """
+        contents = [(1,)]
+
+    for tier in (dj.Compute, dj.Ingest):
+        with pytest.raises(DataJointError, match="do not come from a foreign key: trial, epoch\\.") as excinfo:
+
+            @schema
+            class Split(tier):
+                definition = """
+                -> Source
+                trial : int32
+                epoch : int32
+                ---
+                value : int32
+                """
+
+                def make(self, key):
+                    pass
+
+        assert "part table" in str(excinfo.value)
+
+    assert not {name for name in _all_tables(schema) if "split" in name}
+
+
+def test_existing_auto_populated_table_with_own_primary_key_attributes_still_works(schema_by_backend):
+    """A table declared earlier with its own primary-key attributes loads and populates as before."""
+    schema = schema_by_backend
+
+    @schema
+    class Source(dj.Lookup):
+        definition = """
+        source_id : int32
+        """
+        contents = [(1,), (2,)]
+
+    definition = """
+    -> Source
+    trial : int32
+    ---
+    value : int32
+    """
+
+    def make(self, key):
+        self.insert(dict(key, trial=t, value=t) for t in range(3))
+
+    with dj.config.override(jobs__allow_new_pk_fields_in_computed_tables=True):
+        schema(type("Split", (dj.Compute,), {"definition": definition, "make": make}))
+    assert "__split" in _all_tables(schema)
+
+    # the table exists, so declaring its class again only activates it
+    Split = schema(type("Split", (dj.Compute,), {"definition": definition, "make": make}))
+    Split.populate()
+    assert len(Split()) == 6
+
+
 def test_table_whose_jobs_table_fails_is_not_declared(schema_by_backend):
     """A table is declared together with its jobs table: if the jobs table fails, so does the table."""
     schema = schema_by_backend

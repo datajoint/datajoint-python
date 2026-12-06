@@ -179,7 +179,7 @@ class Table(QueryExpression):
             foreign_keys=foreign_keys,
         )
 
-        # Declaration hook for validation (AutoPopulate and Part override it).
+        # Declaration hook for validation (Part overrides it).
         # An override written for the two-argument hook of DataJoint 2.3 still
         # works: it is called without the foreign keys, and the hooks of this
         # library read them from the table while it is being declared.
@@ -196,7 +196,9 @@ class Table(QueryExpression):
         from .autopopulate import AutoPopulate
 
         if isinstance(self, AutoPopulate):
+            # only a new table is checked: a table already in the database is never declared again
             self._check_primary_foreign_key(primary_key, fk_attribute_map)
+            self._check_new_primary_key_attributes(primary_key, fk_attribute_map)
 
         # A jobs table is declared only for an existing table, so one found under the
         # name of a table not yet declared was left by an earlier table of that name
@@ -260,8 +262,8 @@ class Table(QueryExpression):
         Hook for declaration-time validation. Subclasses can override.
 
         Called before the table is created in the database. Override this method
-        to add validation logic (e.g., AutoPopulate validates FK-only primary keys,
-        and Part checks its foreign keys against its master).
+        to add validation logic (e.g., Part checks its foreign keys against its
+        master).
 
         Parameters
         ----------

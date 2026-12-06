@@ -4,7 +4,7 @@ import pytest as _pytest
 
 import datajoint as dj
 
-from tests.schema_simple import LOCALS_SIMPLE, A, B, D, E, G, L, Profile, Website
+from tests.schema_simple import LOCALS_SIMPLE, A, B, D, E, G, L, IdB, IdD, Profile, Website
 
 
 def test_master_part_entity_cluster(schema_simp):
@@ -33,7 +33,7 @@ def test_dependencies(schema_simp):
     deps.load()
     assert all(cls.full_table_name in deps for cls in (A, B, B.C, D, E, E.F, L))
     assert set(A().children()) == set([B.full_table_name, D.full_table_name])
-    assert set(D().parents(primary=True)) == set([A.full_table_name])
+    assert set(D().parents(primary=True)) == set([A.full_table_name, IdD.full_table_name])
     assert set(D().parents(primary=False)) == set([L.full_table_name])
     assert set(deps.descendants(L.full_table_name)).issubset(cls.full_table_name for cls in (L, D, E, E.F, E.G, E.H, E.M, G))
 
@@ -59,7 +59,7 @@ def test_diagram_algebra(schema_simp):
     diag5 = dj.Diagram(schema_simp, context=LOCALS_SIMPLE) - B
     assert set(diag0.tables) == _names(B, B.C)  # a table comes with its whole group
     assert set(diag1.tables) == _names(B, B.C, E, E.F, E.G, E.H, E.M, G)
-    assert set(diag2.tables) == _names(A, B, B.C, D, E, E.F, E.G, E.H, E.M, L)
+    assert set(diag2.tables) == _names(A, IdB, B, B.C, IdD, D, E, E.F, E.G, E.H, E.M, L)
     assert set(diag3.tables) == _names(B, B.C, E, E.F, E.G, E.H, E.M)
     assert set(diag4.tables) == _names(E, E.F, E.G, E.H, E.M)
     # - acts on rows only: B stays a node, holding no rows
