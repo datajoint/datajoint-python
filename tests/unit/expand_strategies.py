@@ -5,9 +5,10 @@ They draw valid schemas in the reference model's format (``expand_model.py``),
 consistent databases over small integer domains, and seeds. A drawn schema
 follows the declaration rules: each part belongs to its master through a chain
 of required foreign keys, every foreign key inside a group gives the part the
-same route to its master, and the graph of groups is acyclic (a part
-references only its master, an earlier sibling, or tables declared before its
-master). The same schema can be declared in a database (``declare``), so that
+same route to its master unless the part also references its master directly,
+and the graph of groups is acyclic (a part references only its master, an
+earlier sibling, or tables declared before its master). A drawn database
+names one master row through both routes of such a part. The same schema can be declared in a database (``declare``), so that
 the engine and the model can be compared on it.
 """
 
@@ -144,6 +145,8 @@ def schemas(draw, max_tables: int = 5) -> Drawn:
             if chain == "sibling":
                 sib = draw(st.sampled_from(siblings))
                 add_fk(pname, sib, "primary", {}, ppk, psec, plines_pk, plines_sec, pfks)
+                if draw(st.booleans()):  # and its master directly, which is then its anchor
+                    add_fk(pname, master, "primary", {}, ppk, psec, plines_pk, plines_sec, pfks, master=name)
             else:
                 add_fk(pname, master, chain, {}, ppk, psec, plines_pk, plines_sec, pfks, master=name)
             for _ in range(draw(st.integers(0, 1)) if candidates else 0):
@@ -178,6 +181,10 @@ def databases(draw, schema: Schema, max_rows: int = 4) -> DB:
                 unassigned = [c for c in fk.attr_map if c not in row]
                 can_be_null = any(c in schema.nullable[table.name] for c in unassigned)
                 parents = [p for p in db[fk.parent].values() if all(p[fk.attr_map[c]] == v for c, v in assigned.items())]
+                if fk.parent == schema.group.get(table.name) != table.name:
+                    # a direct reference to the master: the master row of the sibling rows already named
+                    named = _sibling_masters(schema, db, table.name, row)
+                    parents = [p for p in parents if all(tuple(p[a] for a in schema.table(fk.parent).pk) == m for m in named)]
                 if can_be_null and (not parents or draw(st.integers(0, 3)) == 0):
                     for c in unassigned:
                         row[c] = None if c in schema.nullable[table.name] else draw(st.integers(0, DOMAIN - 1))
@@ -197,10 +204,42 @@ def databases(draw, schema: Schema, max_rows: int = 4) -> DB:
                 (v := fk_value(schema, fk, row)) is not None and v not in db[fk.parent] for fk in schema.fks_of(table.name)
             ):
                 continue
+            if not _one_master(schema, db, table.name, row):
+                continue
             key = tuple(row[a] for a in table.pk)
             if key not in db[table.name]:
                 db[table.name][key] = row
     return db
+
+
+def _master_key(schema: Schema, db: DB, table: str, row) -> tuple:
+    """The key of the master row that ``row``, a member of a group, reaches through its anchors."""
+    anchor, held = schema.anchor[table]
+    key = tuple(row[held[a]] for a in schema.table(anchor).pk)
+    if anchor == schema.group[table]:
+        return key
+    return _master_key(schema, db, anchor, db[anchor][key])
+
+
+def _sibling_masters(schema: Schema, db: DB, table: str, row) -> set:
+    """The master rows that ``row`` names through its references to other parts of its master."""
+    group = schema.group.get(table)
+    masters = set()
+    for fk in schema.fks_of(table):
+        if fk.parent == group or schema.group.get(fk.parent) != group or any(c not in row for c in fk.attr_map):
+            continue
+        value = fk_value(schema, fk, row)
+        if value is not None and value in db[fk.parent]:
+            masters.add(_master_key(schema, db, fk.parent, db[fk.parent][value]))
+    return masters
+
+
+def _one_master(schema: Schema, db: DB, table: str, row) -> bool:
+    """False if a part row names another master row through a sibling part than through its anchor."""
+    group = schema.group.get(table)
+    if group is None or group == table:
+        return True
+    return _sibling_masters(schema, db, table, row) <= {_master_key(schema, db, table, row)}
 
 
 @st.composite

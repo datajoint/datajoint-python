@@ -336,23 +336,68 @@ def test_part_anchored_on_a_sibling_part():
     assert graph.master(("session__score", (20, 1))) == ("session", (2,))
 
 
-def test_two_routes_to_the_master_are_stray():
-    """A part that references both its master and a sibling anchored on secondary attributes has two routes."""
-    schema = g9_schema()
-    ts = TraversalSchema(
-        [TableInfo(t.name, t.pk, schema.nullable[t.name], t.master) for t in schema.tables]
-        + [TableInfo("session__mark", ("mark", "segment_id", "session_id"), master="session")],
-        [ForeignKey(fk.child, fk.parent, tuple(fk.attr_map.items())) for fk in schema.fks]
-        + [
-            ForeignKey("session__mark", "session", (("session_id", "session_id"),)),
-            ForeignKey("session__mark", "session__segment", (("segment_id", "segment_id"),)),
+def g9_both_schema() -> Schema:
+    """As ``g9_schema``, with Session.Score referencing both Session.Segment and its master directly."""
+    return Schema(
+        [
+            TableSpec("session", ("session_id",)),
+            TableSpec("session__segment", ("segment_id",), ("session_id",), master="session"),
+            TableSpec("session__score", ("segment_id", "session_id", "score_id"), ("score",), master="session"),
+            TableSpec("rater", ("rater_id",)),
+            TableSpec("rating", ("segment_id", "session_id", "score_id", "rater_id")),
+        ],
+        [
+            FK("session__segment", "session", {"session_id": "session_id"}),
+            FK("session__score", "session__segment", {"segment_id": "segment_id"}),
+            FK("session__score", "session", {"session_id": "session_id"}),
+            FK("rating", "session__score", {"segment_id": "segment_id", "session_id": "session_id", "score_id": "score_id"}),
+            FK("rating", "rater", {"rater_id": "rater_id"}),
         ],
     )
-    assert ts.anchor["session__mark"][0] == "session"
-    (stray,) = ts.stray
-    assert stray.parent == "session__segment"
-    with pytest.raises(DataJointError, match="cannot keep entity instances whole"):
-        plan(ts, {"session": True}, "down")
+
+
+def test_part_referencing_its_master_and_a_sibling():
+    """A part that references its master directly is anchored on the master; its reference to a sibling is free."""
+    schema = g9_both_schema()
+    ts = traversal_schema(schema)
+    assert schema.anchor["session__score"] == ("session", {"session_id": "session_id"})
+    assert ts.anchor["session__score"] == ("session", (("session_id", "session_id"),))
+    assert ts.carry["session__score"] == {"session_id": "session_id"}
+    assert not ts.stray
+    assert all(ts.is_free(fk) for fk in ts.fks_of("session__score"))
+    db = make_db(
+        schema,
+        {
+            "session": [(1,), (2,)],
+            "session__segment": [(10, 1), (11, 1), (20, 2)],
+            "session__score": [(10, 1, 0, 0), (11, 1, 0, 0), (20, 2, 0, 0)],
+            "rater": [(1,), (2,)],
+            "rating": [(10, 1, 0, 1), (11, 1, 0, 2), (20, 2, 0, 1)],
+        },
+    )
+    evaluate = Evaluator(schema, db)
+    graph = RowGraph(schema, db)
+    assert graph.master(("session__score", (20, 2, 0))) == ("session", (2,))
+    # the lift goes straight to the master; the re-expansion brings the whole instance
+    seed = Cond("session__score", (repr(Condition("dict", "segment_id", 20)),), frozenset({"segment_id"}), True)
+    rows = rows_by_table(evaluate.rows(plan(ts, {"session__score": seed}, "down")))
+    assert rows["session"] == {(2,)} and rows["session__segment"] == {(20,)}
+    assert rows["session__score"] == {(20, 2, 0)} and rows["rating"] == {(20, 2, 0, 1)}
+    seed = Cond("session", (repr(Condition("dict", "session_id", 1)),), frozenset({"session_id"}), True)
+    rows = rows_by_table(evaluate.rows(plan(ts, {"session": seed}, "down")))
+    assert rows["session__segment"] == {(10,), (11,)} and rows["session__score"] == {(10, 1, 0), (11, 1, 0)}
+    # each mode and direction selects the rows the specification defines
+    for table in ("session", "session__segment", "session__score", "rater"):
+        for value in (1, 2, 10, 20):
+            attr = schema.table(table).pk[0]
+            condition = Condition("dict", attr, value)
+            for direction in ("down", "up"):
+                for mode in ("cascade", "enforce", "ignore"):
+                    seeds = {t: False for t in schema.by_name_group(table)}
+                    seeds[table] = seed_term(schema.table(table), condition)
+                    restrictions = plan(ts, seeds, direction, mode, None, origins=[table])
+                    expected = graph.expand(seed_rows(schema, db, table, condition), direction, mode, None)
+                    assert evaluate.rows(restrictions) == set(expected), (table, value, direction, mode)
 
 
 def test_enforce_and_ignore_follow_foreign_keys_only():

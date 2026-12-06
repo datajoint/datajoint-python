@@ -169,11 +169,12 @@ class TraversalSchema:
         of the group whose primary key it holds, and the pairs of each of its
         attributes with the anchor's primary-key attribute it holds, in the
         order of the anchor's primary key. The master is its own anchor. A part
-        whose foreign key leads to a member that holds the master's key in its
-        primary key has the master as its anchor; a part whose foreign key
-        leads to a part that holds its anchor's key among its secondary
-        attributes has that part as its anchor, and reaches the master through
-        that part's row.
+        that references its master directly, under the master's attribute
+        names, has the master as its anchor. Otherwise, a part whose foreign
+        key leads to a member that holds the master's key in its primary key
+        has the master as its anchor; a part whose foreign key leads to a part
+        that holds its anchor's key among its secondary attributes has that
+        part as its anchor, and reaches the master through that part's row.
     carry : dict[str, dict[str, str]]
         For each member of a group whose anchor is the master, the attribute
         that carries each attribute of the master's primary key. The master
@@ -183,7 +184,10 @@ class TraversalSchema:
         another route than the child's anchor, such as a second, renamed
         reference of a part to its master. They link rows of two entity
         instances of the group. Parts declared before DataJoint 2.4 may have
-        them; later declarations are refused.
+        them; later declarations are refused. A reference to another part,
+        under that part's attribute names, from a part that also references
+        its master directly is not stray: the part is declared to stay inside
+        one entity instance, and its master is the one it names directly.
     """
 
     def __init__(self, tables: Iterable[TableInfo], foreign_keys: Iterable[ForeignKey]) -> None:
@@ -203,6 +207,7 @@ class TraversalSchema:
         self.group_of: dict[str, str] = {}
         self.anchor: dict[str, tuple[str, tuple]] = {}
         self.carry: dict[str, dict[str, str]] = {}
+        self._direct: set[str] = set()  # parts that reference their master directly, unrenamed
         for master, members in self.parts.items():
             self._find_chains(master, members)
         self.stray = tuple(fk for fk in self.foreign_keys if self._is_stray(fk))
@@ -254,13 +259,16 @@ class TraversalSchema:
         except nx.NetworkXUnfeasible:  # pragma: no cover - foreign keys form no cycle
             order = list(parts)
         for part in order:
-            # a reference that keeps the attribute names is the chain when there is one
-            for fk in sorted(self._fks_of[part], key=lambda fk: fk.renamed):
+            # a direct reference to the master that keeps the attribute names is the chain when
+            # there is one; otherwise a reference that keeps the attribute names
+            for fk in sorted(self._fks_of[part], key=lambda fk: (fk.renamed, fk.parent != master)):
                 if fk.parent not in anchors or self.is_nullable(fk):
                     continue
                 found = anchor_through(fk.parent, fk.attr_map, anchors, self.primary_key)
                 if found is not None:
                     anchors[part] = found
+                    if fk.parent == master and not fk.renamed:
+                        self._direct.add(part)
                     break
         if len(anchors) > 1:
             self.anchor.update(anchors)
@@ -291,6 +299,8 @@ class TraversalSchema:
         group = self.group_of.get(fk.child)
         if group is None or self.group_of.get(fk.parent) != group:
             return False
+        if fk.child in self._direct and fk.parent != group and not fk.renamed:
+            return False  # a part that names its master directly may also reference a sibling part
         return anchor_through(fk.parent, fk.attr_map, self.anchor, self.primary_key) != self.anchor[fk.child]
 
     def is_free(self, fk: ForeignKey) -> bool:

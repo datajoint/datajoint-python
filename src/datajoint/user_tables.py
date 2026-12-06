@@ -238,7 +238,12 @@ class Part(UserTable, metaclass=PartMeta):
            foreign key connects rows of one entity instance: a part row cannot
            reference another row of the master table, or a part row of another
            instance. A part may reference any other part of its master, whatever
-           chain that part follows to the master.
+           chain that part follows to the master. A part that references its
+           master directly (``-> master``) has the master as its anchor, and may
+           also reference other parts of its master under their own attribute
+           names, whatever route those give: such a part row is meant to
+           reference part rows of its own master row, which design review
+           confirms.
         3. The graph of master-part groups stays acyclic: a foreign key of the part
            to a table outside its group may not reach a table that depends on the
            master, with each master and its parts taken as one node.
@@ -304,11 +309,20 @@ class Part(UserTable, metaclass=PartMeta):
                 )
             route = anchor_through(parent, fk["attr_map"].items(), anchors, primary_key_of)
             routes.append((fk, route))
+
+        def renamed(fk):
+            return any(c != p for c, p in fk["attr_map"].items())
+
+        # A required, unrenamed foreign key to the master makes the master the part's anchor
+        direct = any(fk["parent"] == master and not fk["nullable"] and not renamed(fk) for fk in in_group)
         if routes:
-            # The route the other foreign keys must agree with: a required one, to the master if there is one
-            ranked = sorted(routes, key=lambda r: (r[0]["nullable"], r[0]["parent"] != master))
+            # The route the other foreign keys must agree with: a required one, to the master if
+            # there is one, unrenamed if there is one
+            ranked = sorted(routes, key=lambda r: (r[0]["nullable"], r[0]["parent"] != master, renamed(r[0])))
             expected = ranked[0][1]
             for fk, route in routes:
+                if direct and fk["parent"] != master and not renamed(fk):
+                    continue  # a part that names its master directly may also reference its siblings
                 if route != expected:
                     target = (
                         f"its master {master}"
@@ -320,8 +334,9 @@ class Part(UserTable, metaclass=PartMeta):
                         f"through {_describe_route(route, master)}: every foreign key of a part to its master or to the "
                         f"master's other parts must reach the master by the same route, here "
                         f"{_describe_route(expected, master)}. A part row may reference only rows of its own entity "
-                        f"instance. To relate a row of the master to another row of the master table, declare the "
-                        f"reference in a table downstream of the master."
+                        f"instance. A part that references its master directly (-> master) may also reference the "
+                        f"master's other parts under their own attribute names. To relate a row of the master to "
+                        f"another row of the master table, declare the reference in a table downstream of the master."
                     )
 
         # Rule 1: a chain of required foreign keys leads to the master.

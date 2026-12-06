@@ -26,10 +26,13 @@ Model
 - A part belongs to its master through a chain of required (not nullable)
   foreign keys, to the master or to another part of the same master, in the
   primary key or not. Each member of a group has an anchor, the member whose
-  primary key it holds: the master for a part whose chain holds the master's key
-  in the primary key of every part along it, or the referenced part when that
-  part holds its anchor's key among its secondary attributes. A part row's master
-  row is its anchor row's master row. The master and its parts form a group, and
+  primary key it holds: the master for a part that references the master
+  directly under its attribute names, or for a part whose chain holds the
+  master's key in the primary key of every part along it, or the referenced part
+  when that part holds its anchor's key among its secondary attributes. A part
+  row's master row is its anchor row's master row. A part that references its
+  master directly may also reference another part; a valid database names the
+  same master row through both. The master and its parts form a group, and
   an entity instance is a master row with the part rows that reach it.
 - A database is ``{table: {pk_tuple: row_dict}}``, where ``pk_tuple`` lists the
   primary-key values in the order of ``TableSpec.pk``.
@@ -163,6 +166,14 @@ class Schema:
     def _find_chains(self, master: TableSpec, parts: list) -> None:
         anchors = {master.name: (master.name, {a: a for a in master.pk})}
         for part in parts:  # declaration order: a referenced sibling comes first
+            direct = [
+                fk
+                for fk in self.fks_of(part.name)
+                if fk.parent == master.name and not self.is_nullable(fk) and all(c == p for c, p in fk.attr_map.items())
+            ]
+            if direct:  # a direct reference to the master, under its attribute names
+                anchors[part.name] = (master.name, {a: a for a in master.pk})
+                continue
             for fk in self.fks_of(part.name):
                 if fk.parent not in anchors or self.is_nullable(fk):
                     continue

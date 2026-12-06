@@ -3,9 +3,10 @@ Rules checked when a part table is declared.
 
 A part belongs to its master through a chain of required foreign keys; every
 foreign key inside a master-part group gives the part the same route to its master
-(its anchor and anchor attributes), so it stays inside one entity instance; and the
-graph of master-part groups stays acyclic. A declaration that breaks a rule is refused before the part is
-created.
+(its anchor and anchor attributes), so it stays inside one entity instance, except
+that a part referencing its master directly may also reference other parts of its
+master under their own attribute names; and the graph of master-part groups stays
+acyclic. A declaration that breaks a rule is refused before the part is created.
 """
 
 import time
@@ -215,10 +216,10 @@ def test_renamed_reference_to_sibling_is_refused(schema_by_backend):
     assert "run__transition" not in _tables(schema)
 
 
-def test_reference_to_sibling_with_secondary_master_key_beside_master_is_refused(schema_by_backend):
-    """Two routes to the master, through the segment's row and directly, could name different sessions."""
+def test_renamed_reference_to_sibling_beside_master_is_refused(schema_by_backend):
+    """A direct reference to the master allows references to other parts under their own names only."""
     schema = schema_by_backend
-    with pytest.raises(DataJointError, match="same route") as excinfo:
+    with pytest.raises(DataJointError, match="another part of its master") as excinfo:
 
         @schema
         class Session(dj.Entry):
@@ -233,16 +234,216 @@ def test_reference_to_sibling_with_secondary_master_key_beside_master_is_refused
                 -> master
                 """
 
-            class Mark(dj.Part):
+            class Pair(dj.Part):
                 definition = """
                 -> master
                 -> Session.Segment
-                mark : int32
+                ---
+                -> Session.Segment.proj(next_segment="segment_id")
                 """
 
-    assert "session__segment" in str(excinfo.value)
-    assert "session__segment" in _tables(schema)
-    assert "session__mark" not in _tables(schema)
+    message = str(excinfo.value)
+    assert "next_segment" in message and "here session_id" in message
+    assert "references its master directly (-> master)" in message
+    assert "session__pair" not in _tables(schema)
+
+
+def _both_routes_schema(schema):
+    """Session.Score references both Session.Segment and its master directly."""
+
+    @schema
+    class Rater(dj.Lookup):
+        definition = """
+        rater_id : int32
+        """
+        contents = [(1,), (2,)]
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Score(dj.Part):
+            definition = """
+            -> master.Segment
+            -> master
+            -> Rater
+            ---
+            score : float64
+            """
+
+    Session.insert([(1,), (2,), (3,)])
+    Session.Segment.insert([(10, 1), (11, 1), (20, 2), (30, 3)])
+    Session.Score.insert(
+        [
+            dict(segment_id=10, session_id=1, rater_id=1, score=0.5),
+            dict(segment_id=11, session_id=1, rater_id=2, score=0.6),
+            dict(segment_id=20, session_id=2, rater_id=1, score=0.7),
+            dict(segment_id=30, session_id=3, rater_id=1, score=0.8),
+        ]
+    )
+    return Rater, Session
+
+
+def _counts(diagram, tables):
+    counts = diagram.counts()
+    return {t.__name__: counts.get(t.full_table_name, 0) for t in tables}
+
+
+def _deleted(seed, tables, part_integrity="cascade"):
+    """Delete ``seed``; check that the preview counts equal the rows removed from every table."""
+    expected = _counts(seed.cascade(part_integrity=part_integrity), tables)
+    before = {t.__name__: len(t()) for t in tables}
+    seed.delete(prompt=False, part_integrity=part_integrity)
+    removed = {t.__name__: before[t.__name__] - len(t()) for t in tables}
+    assert removed == expected
+    return removed
+
+
+def test_part_referencing_master_and_sibling_is_accepted(schema_by_backend):
+    """A part may reference a sibling with its own primary key and its master directly; the master is its anchor."""
+    Rater, Session = _both_routes_schema(schema_by_backend)
+    tables = [Rater, Session, Session.Segment, Session.Score]
+    assert "session__score" in _tables(schema_by_backend)
+
+    # "cascade": a score reached through its rater brings its whole entity instance
+    assert _counts((Rater & {"rater_id": 2}).cascade(), tables) == {
+        "Rater": 1,
+        "Session": 1,
+        "Segment": 2,
+        "Score": 2,
+    }
+    # a segment, as a seed, brings its session's instance
+    assert _counts((Session.Segment & {"segment_id": 20}).cascade(), tables) == {
+        "Rater": 0,
+        "Session": 1,
+        "Segment": 1,
+        "Score": 1,
+    }
+    # up from a score: the whole instance of its session and the rater
+    d = (Session.Score & {"segment_id": 10}).trace()
+    assert _rows(d, Session) == [(1,)]
+    assert _rows(d, Session.Segment) == [(10,), (11,)]
+    assert _rows(d, Rater) == [(1,), (2,)]
+
+    # "enforce" refuses a delete that would keep session 1 without one of its scores
+    with pytest.raises(DataJointError, match=r"1 master row\(s\) would be kept"):
+        (Rater & {"rater_id": 2}).cascade(part_integrity="enforce")
+    assert _counts((Session & {"session_id": 2}).cascade(part_integrity="enforce"), tables) == {
+        "Rater": 0,
+        "Session": 1,
+        "Segment": 1,
+        "Score": 1,
+    }
+
+    # "ignore" follows foreign keys alone: the score goes, its session and segment stay
+    assert _counts((Rater & {"rater_id": 2}).cascade(part_integrity="ignore"), tables) == {
+        "Rater": 1,
+        "Session": 0,
+        "Segment": 0,
+        "Score": 1,
+    }
+
+    # deletes remove what the previews count
+    assert _deleted(Session & {"session_id": 2}, tables, "enforce") == {
+        "Rater": 0,
+        "Session": 1,
+        "Segment": 1,
+        "Score": 1,
+    }
+    assert _deleted(Session.Segment & {"segment_id": 30}, tables) == {
+        "Rater": 0,
+        "Session": 1,
+        "Segment": 1,
+        "Score": 1,
+    }
+    assert _deleted(Rater & {"rater_id": 2}, tables, "ignore") == {"Rater": 1, "Session": 0, "Segment": 0, "Score": 1}
+    assert _deleted(Rater & {"rater_id": 1}, tables) == {"Rater": 1, "Session": 1, "Segment": 2, "Score": 1}
+    assert len(Session()) == 0 and len(Session.Segment()) == 0 and len(Session.Score()) == 0
+
+
+def test_part_referencing_master_and_sibling_in_either_order_is_accepted(schema_by_backend):
+    """The direct reference to the master may come first or second in the definition."""
+    schema = schema_by_backend
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Mark(dj.Part):
+            definition = """
+            -> master
+            -> Session.Segment
+            mark : int32
+            """
+
+    assert "session__mark" in _tables(schema)
+
+
+def test_older_part_with_second_renamed_reference_to_master(schema_by_backend, monkeypatch):
+    """
+    A part declared before DataJoint 2.4 may reference its master a second time under renamed attributes.
+
+    Such a part is refused when declared now, so the test declares it without the part
+    checks. "cascade" refuses the group; "enforce" and "ignore" follow foreign keys alone
+    and do not refuse it: "enforce" deletes whole entity instances and refuses only a
+    delete that would split one.
+    """
+    schema = schema_by_backend
+    monkeypatch.setattr(dj.Part, "_declare_check", lambda self, primary_key, fk_attribute_map, foreign_keys=None: None)
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Link(dj.Part):
+            definition = """
+            -> master
+            link_id : int32
+            ---
+            -> Session.proj(other_session="session_id")
+            """
+
+    monkeypatch.undo()
+    Session.insert([(1,), (2,), (3,)])
+    Session.Link.insert([(1, 1, 1), (2, 1, 1), (3, 1, 3)])  # session 2 links to session 1
+    tables = [Session, Session.Link]
+
+    with pytest.raises(DataJointError, match="cannot keep entity instances whole"):
+        (Session & {"session_id": 3}).cascade()
+    # "enforce" builds its expansion, and deletes an entity instance that no other links to
+    assert _counts((Session & {"session_id": 3}).cascade(part_integrity="enforce"), tables) == {
+        "Session": 1,
+        "Link": 1,
+    }
+    assert _deleted(Session & {"session_id": 3}, tables, "enforce") == {"Session": 1, "Link": 1}
+    # deleting session 1 would remove the link of session 2 without session 2
+    with pytest.raises(DataJointError, match=r"1 master row\(s\) would be kept"):
+        (Session & {"session_id": 1}).delete(prompt=False, part_integrity="enforce")
+    assert _counts((Session & {"session_id": 1}).cascade(part_integrity="ignore"), tables) == {
+        "Session": 1,
+        "Link": 2,
+    }
+    assert len(Session()) == 2 and len(Session.Link()) == 2
 
 
 def _segment_schema(schema):
