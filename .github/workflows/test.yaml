@@ -67,7 +67,7 @@ jobs:
   # while the prune_subqueries switch exists.
   test-no-pruning:
     runs-on: ubuntu-latest
-    name: test (test-py314, mysql=datajoint/mysql:8.0, prune_subqueries=False)
+    name: test (test-py314, mysql=mysql:8.4, prune_subqueries=False)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -82,7 +82,7 @@ jobs:
 
       - name: Run tests
         env:
-          DJ_TEST_MYSQL_IMAGE: datajoint/mysql:8.0
+          DJ_TEST_MYSQL_IMAGE: mysql:8.4
           DJ_PRUNE_SUBQUERIES: "0"
         run: pixi run -e test-py314 test
 
