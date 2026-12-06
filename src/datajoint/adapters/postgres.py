@@ -1172,7 +1172,7 @@ class PostgreSQLAdapter(DatabaseAdapter):
         regclass_expr = f"({schema_str} || '.' || {table_str})::regclass"
         return (
             f"SELECT c.column_name, c.data_type, c.udt_name, c.is_nullable, c.column_default, "
-            f"c.character_maximum_length, c.numeric_precision, c.numeric_scale, "
+            f"c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.datetime_precision, "
             f"col_description({regclass_expr}, c.ordinal_position) as column_comment "
             f"FROM information_schema.columns c "
             f"WHERE c.table_schema = {schema_str} "
@@ -1419,6 +1419,14 @@ class PostgreSQLAdapter(DatabaseAdapter):
                 data_type = f"decimal({num_precision},{num_scale})"
             else:
                 data_type = f"decimal({num_precision})"
+        elif data_type in ("time without time zone", "timestamp without time zone"):
+            # time(p), timestamp(p): PostgreSQL reports the precision separately and
+            # spells out the zone. Report the type as it is declared, so a heading's
+            # type can be declared again, as in a jobs table's primary key.
+            data_type = data_type.split()[0]
+            precision = row.get("datetime_precision")
+            if precision is not None and precision != 6:  # 6 is the default precision
+                data_type = f"{data_type}({precision})"
 
         # PostgreSQL reports a literal default cast to the column type, e.g.
         # 'abc'::character varying. Report the value alone, as MySQL does, so

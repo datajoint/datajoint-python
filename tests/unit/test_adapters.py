@@ -569,6 +569,28 @@ class TestPostgreSQLAdapter:
         assert "LEFT JOIN pg_attribute" in sql
         assert "k.ord <= i.indnkeyatts" in sql
 
+    @pytest.mark.parametrize(
+        "data_type, precision, expected",
+        [
+            ("time without time zone", 6, "time"),
+            ("time without time zone", 3, "time(3)"),
+            ("time without time zone", 0, "time(0)"),
+            ("timestamp without time zone", 6, "timestamp"),
+            ("timestamp without time zone", 3, "timestamp(3)"),
+        ],
+    )
+    def test_parse_column_info_time_types(self, adapter, data_type, precision, expected):
+        """time and timestamp columns report the type as declared, so it can be declared again."""
+        row = {
+            "column_name": "t",
+            "data_type": data_type,
+            "udt_name": "",
+            "is_nullable": "NO",
+            "column_default": None,
+            "datetime_precision": precision,
+        }
+        assert adapter.parse_column_info(row)["type"] == expected
+
     def test_drop_enum_type_sql(self, adapter):
         """Test PostgreSQL enum type dropping."""
         sql = adapter.drop_enum_type_sql("myschema", "mytable", "status")
