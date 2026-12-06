@@ -545,6 +545,15 @@ class QueryExpression:
         shown2 = set(other.heading.names) | set(other.original_heading.names)
         need_subquery1 = need_subquery1 or bool(self._hidden_columns & shown2)
         need_subquery2 = need_subquery2 or bool(other._hidden_columns & shown1)
+        # A column that both operands hide is not joined on, so a restriction that
+        # reads it (`T & "_job_version = 'v1'"`, or a diagram node selected by a
+        # hidden attribute) would name an ambiguous column in the outer WHERE. That
+        # operand is wrapped in a subquery. A restriction names a column it reads,
+        # so a mention of the name in its text is enough to decide.
+        both_hide = self._hidden_columns & other._hidden_columns
+        if both_hide:
+            need_subquery1 = need_subquery1 or _restriction_mentions(self, both_hide)
+            need_subquery2 = need_subquery2 or _restriction_mentions(other, both_hide)
         if need_subquery1:
             self = self.make_subquery()
         if need_subquery2:
@@ -1863,6 +1872,12 @@ class U:
         return result.proj(**named_attributes)
 
     aggregate = aggr  # alias for aggr
+
+
+def _restriction_mentions(expression, names) -> bool:
+    """Whether the text of ``expression``'s restriction mentions any of ``names``."""
+    where = expression.where_clause()
+    return bool(where) and bool(_words(where) & set(names))
 
 
 def _words(sql):

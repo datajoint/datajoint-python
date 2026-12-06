@@ -361,6 +361,23 @@ def test_join_with_unhidden_name_hidden_on_the_other_side(populated):
     ]
 
 
+def test_restriction_on_a_hidden_column_both_operands_hide(populated):
+    """A restriction reading `_job_version` on a table joined with another table that hides it too."""
+    Analysis, Summary, Subject = populated["Analysis"], populated["Summary"], populated["Subject"]
+    plain = Analysis & "_job_version = 'v1'"  # a string condition is applied as written
+    for query in (Summary * plain, plain * Summary, plain.proj() * Summary):
+        assert sorted(query.to_arrays("rec_id")) == [1, 2]
+    for cond in ({"_job_version": "v1"}, "_job_version = 'v1'"):
+        diagram = dj.Diagram.trace(Analysis.unhide("_job_version") & cond)
+        for query in (Summary * diagram[Analysis], diagram[Analysis] * Summary, diagram[Analysis].proj() * Summary):
+            assert sorted(query.to_arrays("rec_id")) == [1, 2]
+    # a JSON path on `_prov`, joined with another Entry table, which hides `_prov` too
+    Subject.insert([{"subject_id": 1, "species": "mouse"}, {"subject_id": 2, "species": "rat"}])
+    populated["SubjectCopy"].insert1({"subject_id": 1, "species": "mouse"})
+    diagram = dj.Diagram.trace(Subject.unhide("_prov") & {"_prov.source.system": "PyRat"})
+    assert len(populated["SubjectCopy"].join(diagram[Subject], semantic_check=False)) == 1
+
+
 def test_universal_set_keeps_hidden_columns(populated):
     """`dj.U(...) & Table` still has the table's hidden columns: a join wraps it."""
     Analysis, Summary = populated["Analysis"], populated["Summary"]
