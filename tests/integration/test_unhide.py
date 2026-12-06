@@ -284,6 +284,23 @@ def test_string_condition_on_unhidden_attribute(populated):
     Analysis = populated["Analysis"]
     assert len(Analysis.unhide() & "_job_duration >= 0") == 4
     assert sorted((Analysis.unhide("_job_version") & "_job_version = 'v2'").to_arrays("rec_id")) == [3, 4]
+    # a misspelled name is caught as for any other attribute
+    with pytest.raises(DataJointError, match="`_job_duraton` is not found"):
+        Analysis.unhide("_job_duration") & "_job_duraton > 1"
+    # a hidden column of a table that does not unhide it is passed to the database as written
+    assert len(Analysis & "_job_duration >= 0") == 4
+
+
+def test_empty_frame_with_hidden_column_is_refused(populated):
+    """The columns of a DataFrame or structured array are checked even with no rows."""
+    Analysis = populated["Analysis"]
+    frame = Analysis.unhide("_job_version").to_pandas().iloc[0:0]
+    with pytest.raises(DataJointError, match="hidden attribute `_job_version`"):
+        Analysis & frame
+    records = np.array([], dtype=[("rec_id", "<i8"), ("_job_version", "U8")])
+    with pytest.raises(DataJointError, match="hidden attribute `_job_version`"):
+        Analysis & records
+    assert len(Analysis.unhide("_job_version") & frame) == 0
 
 
 def test_top_orders_by_unhidden_attribute(populated):
@@ -342,6 +359,47 @@ def test_join_with_unhidden_name_hidden_on_the_other_side(populated):
         ("v2", "v1"),
         ("v2", "v1"),
     ]
+
+
+def test_universal_set_keeps_hidden_columns(populated):
+    """`dj.U(...) & Table` still has the table's hidden columns: a join wraps it."""
+    Analysis, Summary = populated["Analysis"], populated["Summary"]
+    left = dj.U("rec_id") & Analysis
+    assert left._hidden_columns == Analysis()._hidden_columns
+    expected = {1: "v2", 2: "v2", 3: "v1", 4: "v1"}  # Summary's own versions
+    rows = (left * Summary.unhide("_job_version")).to_dicts()
+    assert {r["rec_id"]: r["_job_version"] for r in rows} == expected
+    rows = (Summary.unhide("_job_version") * left).to_dicts()
+    assert {r["rec_id"]: r["_job_version"] for r in rows} == expected
+    # the attributes that stay hidden are kept when others are unhidden
+    left = dj.U("rec_id", "_job_version") & Analysis.unhide("_job_version")
+    joined = left * Summary.unhide("_job_start_time")
+    assert len(joined.to_dicts()) == 4
+    assert {r["rec_id"]: r["_job_version"] for r in joined.to_dicts()} == {1: "v1", 2: "v1", 3: "v2", 4: "v2"}
+
+
+def test_rename_after_join(populated):
+    """A rename on a join is quoted for the backend."""
+    Analysis, Summary = populated["Analysis"], populated["Summary"]
+    rows = (Summary.unhide("_job_version") * Analysis).proj(v="_job_version").to_dicts()
+    assert {r["rec_id"]: r["v"] for r in rows} == {1: "v2", 2: "v2", 3: "v1", 4: "v1"}
+    rows = (Summary * Analysis).proj(t2="total").to_dicts()
+    assert sorted(r["t2"] for r in rows) == [11.0, 21.0, 31.0, 41.0]
+
+
+def test_union_with_unhidden_attribute(populated):
+    """A union treats an unhidden attribute as an ordinary one, on either side."""
+    Analysis, Summary = populated["Analysis"], populated["Summary"]
+    left = (Analysis.unhide("_job_version") & "rec_id < 3").proj("_job_version")
+    right = (Summary & "rec_id > 2").proj("total")
+    expected = {1: "v1", 2: "v1", 3: None, 4: None}
+    assert {r["rec_id"]: r["_job_version"] for r in (left + right).to_dicts()} == expected
+    assert {r["rec_id"]: r["_job_version"] for r in (right + left).to_dicts()} == expected
+    # each side shows a different unhidden attribute
+    other = (Summary.unhide("_job_duration") & "rec_id > 2").proj("_job_duration")
+    rows = (left + other).to_dicts()
+    assert {r["rec_id"]: r["_job_version"] for r in rows} == expected
+    assert sorted(r["rec_id"] for r in rows if r["_job_duration"] is not None) == [3, 4]
 
 
 def test_proj_keeps_and_renames_unhidden_attributes(populated):

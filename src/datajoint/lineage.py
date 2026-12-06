@@ -364,8 +364,8 @@ def rebuild_schema_lineage(connection, database):
         table_fk_cols = {col for (t, col) in fk_map if t == table}
 
         # Process all attributes that need lineage (PK and FK). This includes
-        # `_singleton`, the key of a table that declares none, as declaration does:
-        # it is a primary key that foreign keys reference, and `unhide()` shows it.
+        # `_singleton`, the primary key of a table that declares none: declaration
+        # records its lineage, and `unhide()` shows it.
         for col in table_pk | table_fk_cols:
             resolve_lineage(table, col)
 

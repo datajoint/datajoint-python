@@ -629,6 +629,10 @@ def make_condition(
     if isinstance(condition, pandas.DataFrame):
         condition = condition.to_records()  # convert to numpy.recarray and move on
 
+    # a structured array's fields are checked once, so an empty one is refused too
+    if isinstance(condition, numpy.ndarray) and condition.dtype.names:
+        _refuse_hidden_keys(query_expression, condition.dtype.names)
+
     # if iterable (but not a string, a QueryExpression, or an AndList), treat as an OrList
     try:
         items = list(condition)
@@ -762,7 +766,8 @@ def extract_column_names(sql_expression: str, backend: str = "mysql") -> set[str
 
     1. Quoted identifiers: names in backticks (``\`column\```) on MySQL and in double
        quotes (``"column"``) on PostgreSQL
-    2. Bare identifiers not followed by ``(`` (excludes functions)
+    2. Bare identifiers, with or without a leading underscore, not followed by ``(``
+       (excludes functions)
     3. Excludes SQL reserved words (IS, IN, AND, OR, etc.)
 
     Conditions are read with DataJoint's default session settings (MySQL without
@@ -776,8 +781,9 @@ def extract_column_names(sql_expression: str, backend: str = "mysql") -> set[str
     # remove space before parentheses
     s = re.sub(r"\s*\(", "(", s)
     # remove tokens followed by ( since they must be functions
-    s = re.sub(r"(\b[a-z][a-z_0-9]*)\(", "(", s)
-    remaining_tokens = set(re.findall(r"\b[a-z][a-z_0-9]*\b", s))
+    s = re.sub(r"(\b_?[a-z][a-z_0-9]*)\(", "(", s)
+    # a leading underscore is allowed: an unhidden attribute keeps it (``_job_version``)
+    remaining_tokens = set(re.findall(r"\b_?[a-z][a-z_0-9]*\b", s))
     # update result removing reserved words
     result.update(
         remaining_tokens

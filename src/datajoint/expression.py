@@ -646,8 +646,9 @@ class QueryExpression:
 
         Each attribute name can only be used once. A new name cannot start with an
         underscore: such names are reserved for hidden attributes, which only
-        ``Table.unhide()`` makes visible. Keeping an unhidden attribute, or renaming it
-        to a name without a leading underscore, is allowed.
+        ``Table.unhide()`` makes visible. Keeping an unhidden attribute by naming it
+        in ``*attributes``, or renaming it to a name without a leading underscore, is
+        allowed.
 
         Parameters
         ----------
@@ -672,6 +673,13 @@ class QueryExpression:
                 "reserved for hidden attributes, which DataJoint maintains. Choose a name without "
                 "a leading underscore."
             )
+        return self._proj(*attributes, **named_attributes)
+
+    def _proj(self, *attributes, **named_attributes):
+        """
+        ``proj()`` without the check on new names. A union uses it to fill the left
+        operand's secondary attributes, an unhidden one included, with NULL.
+        """
         adapter = self.connection.adapter if hasattr(self, "connection") and self.connection else None
         named_attributes = {k: translate_attribute(v, adapter)[1] for k, v in named_attributes.items()}
         # new attributes in parentheses are included again with the new name without removing original
@@ -781,6 +789,7 @@ class QueryExpression:
             attributes,
             rename_map=dict(**rename_map, **replicate_map),
             compute_map=compute_map,
+            adapter=self.connection.adapter,
         )
         return result
 
@@ -1674,7 +1683,7 @@ class Union(QueryExpression):
         # with secondary attributes: left join of arg1 with arg2, plus the rows of arg2
         # whose keys are not in arg1 (complement of restriction).
         sql1 = arg1.join(arg2, left=True).make_sql(fields)
-        sql2 = (arg2 - arg1).proj(..., **{k: "NULL" for k in arg1.heading.secondary_attributes}).make_sql(fields)
+        sql2 = (arg2 - arg1)._proj(..., **{k: "NULL" for k in arg1.heading.secondary_attributes}).make_sql(fields)
         # The two branches have disjoint primary keys (arg2 - arg1 excludes arg1's keys), so
         # when the primary key is selected no row can repeat and UNION ALL skips the comparison
         # of whole rows (blobs included). An operand built from a table without a primary key
