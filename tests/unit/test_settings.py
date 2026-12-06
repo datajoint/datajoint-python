@@ -332,9 +332,9 @@ ENV_PRECEDENCE_CASES = {
     "database.use_tls": ("DJ_USE_TLS", "false", True),
     "database.database_prefix": ("DJ_DATABASE_PREFIX", "env_", "file_"),
     "database.create_tables": ("DJ_CREATE_TABLES", "false", True),
-    "database.memory_limit": ("DJ_MEMORY_LIMIT", "2GB", "1GB"),
-    "database.threads": ("DJ_THREADS", "4", 2),
-    "database.temp_directory": ("DJ_TEMP_DIRECTORY", "/env/spill", "/file/spill"),
+    "database.duckdb.memory_limit": ("DJ_DUCKDB_MEMORY_LIMIT", "2GB", "1GB"),
+    "database.duckdb.threads": ("DJ_DUCKDB_THREADS", "4", 2),
+    "database.duckdb.temp_directory": ("DJ_DUCKDB_TEMP_DIRECTORY", "/env/spill", "/file/spill"),
     "display.diagram_direction": ("DJ_DIAGRAM_DIRECTION", "TB", "LR"),
     "display.diagram_theme": ("DJ_DIAGRAM_THEME", "dark", "light"),
     "display.diagram_fontname": ("DJ_DIAGRAM_FONTNAME", "Courier", "Times"),
@@ -363,8 +363,10 @@ def _precedence_params():
     for key, (env_var, env_value, file_value) in ENV_PRECEDENCE_CASES.items():
         yield pytest.param(key, env_var, env_value, {key: file_value}, id=f"{key}-flat")
         if "." in key:
-            group, attr = key.split(".")
-            yield pytest.param(key, env_var, env_value, {group: {attr: file_value}}, id=f"{key}-nested")
+            nested = file_value
+            for part in reversed(key.split(".")):
+                nested = {part: nested}
+            yield pytest.param(key, env_var, env_value, nested, id=f"{key}-nested")
 
 
 class TestEnvPrecedence:
@@ -1332,59 +1334,102 @@ class TestBackendConfiguration:
 
 
 class TestInMemoryResourceSettings:
-    """memory_limit, threads and temp_directory of the in-memory backend."""
+    """database.duckdb.memory_limit, threads and temp_directory of the in-memory backend."""
 
     @pytest.fixture(autouse=True)
     def _isolate_dj_env(self, monkeypatch):
-        for var in ("DJ_MEMORY_LIMIT", "DJ_THREADS", "DJ_TEMP_DIRECTORY"):
+        for var in ("DJ_DUCKDB_MEMORY_LIMIT", "DJ_DUCKDB_THREADS", "DJ_DUCKDB_TEMP_DIRECTORY"):
             monkeypatch.delenv(var, raising=False)
 
     def test_defaults_keep_duckdb_defaults(self):
         from datajoint.settings import DatabaseSettings
 
-        settings = DatabaseSettings()
+        settings = DatabaseSettings().duckdb
         assert (settings.memory_limit, settings.threads, settings.temp_directory) == (None, None, None)
 
-    @pytest.mark.parametrize("value", ["4GB", "512MiB", "1.5gb", "50%", " 2 GB ", "100B"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "4GB",
+            "512MiB",
+            "1.5gb",
+            "50%",
+            "100%",
+            " 2 GB ",
+            "100B",
+            "4G",
+            "4g",
+            "4 gigabytes",
+            "1 terabyte",
+            "1e9B",
+            "1E3MB",
+            ".5GB",
+            "4 GiB",
+            "2tib",
+            "800 bytes",
+        ],
+    )
     def test_memory_limit_accepted(self, value):
-        from datajoint.settings import DatabaseSettings
+        from datajoint.settings import DuckDBSettings
 
-        assert DatabaseSettings(DJ_MEMORY_LIMIT=value).memory_limit == value.strip()
+        assert DuckDBSettings(memory_limit=value).memory_limit == value.strip()
 
-    @pytest.mark.parametrize("value", ["4", "lots", "-1GB", "0GB", "150%", "4 GBs"])
+    @pytest.mark.parametrize(
+        "value", ["4", "1e9", "lots", "-1GB", "+4GB", "0GB", "150%", "4 GBs", "4PB", "4gi", "4 gigs", "4 kibibytes"]
+    )
     def test_memory_limit_refused(self, value):
-        from datajoint.settings import DatabaseSettings
+        from datajoint.settings import DuckDBSettings
 
         with pytest.raises(ValidationError, match="memory_limit"):
-            DatabaseSettings(DJ_MEMORY_LIMIT=value)
+            DuckDBSettings(memory_limit=value)
 
     @pytest.mark.parametrize("value", [0, -2, "many"])
     def test_threads_refused(self, value):
-        from datajoint.settings import DatabaseSettings
+        from datajoint.settings import DuckDBSettings
 
         with pytest.raises(ValidationError):
-            DatabaseSettings(DJ_THREADS=value)
+            DuckDBSettings(threads=value)
 
     def test_temp_directory_refuses_empty(self):
-        from datajoint.settings import DatabaseSettings
+        from datajoint.settings import DuckDBSettings
 
         with pytest.raises(ValidationError):
-            DatabaseSettings(DJ_TEMP_DIRECTORY="")
+            DuckDBSettings(temp_directory="")
 
     def test_read_from_environment(self, monkeypatch):
-        from datajoint.settings import DatabaseSettings
+        monkeypatch.setenv("DJ_DUCKDB_MEMORY_LIMIT", "2GB")
+        monkeypatch.setenv("DJ_DUCKDB_THREADS", "4")
+        monkeypatch.setenv("DJ_DUCKDB_TEMP_DIRECTORY", "/scratch/spill")
+        cfg = settings.Config()
+        assert (
+            cfg["database.duckdb.memory_limit"],
+            cfg["database.duckdb.threads"],
+            cfg["database.duckdb.temp_directory"],
+        ) == ("2GB", 4, "/scratch/spill")
 
-        monkeypatch.setenv("DJ_MEMORY_LIMIT", "2GB")
-        monkeypatch.setenv("DJ_THREADS", "4")
-        monkeypatch.setenv("DJ_TEMP_DIRECTORY", "/scratch/spill")
-        settings = DatabaseSettings()
-        assert (settings.memory_limit, settings.threads, settings.temp_directory) == ("2GB", 4, "/scratch/spill")
+    def test_generic_variable_names_are_not_read(self, monkeypatch):
+        """Variables of other tools with the same short names do not reach these settings."""
+        monkeypatch.setenv("DJ_THREADS", "abc")
+        monkeypatch.setenv("DJ_TEMP_DIRECTORY", "")
+        monkeypatch.setenv("DJ_MEMORY_LIMIT", "lots")
+        cfg = settings.Config()
+        assert cfg["database.duckdb.threads"] is None
+
+    def test_config_file_sets_them(self, tmp_path):
+        config_file = tmp_path / CONFIG_FILENAME
+        config_file.write_text(json.dumps({"database": {"duckdb": {"threads": 2}}, "database.duckdb.memory_limit": "1GB"}))
+        cfg = settings.Config()
+        cfg.load(config_file)
+        assert (cfg["database.duckdb.threads"], cfg["database.duckdb.memory_limit"]) == (2, "1GB")
 
     def test_assignment_is_validated(self):
         with pytest.raises(ValidationError):
-            dj.config.database.threads = 0
-        with dj.config.override(database__memory_limit="1GB"):
-            assert dj.config["database.memory_limit"] == "1GB"
+            dj.config.database.duckdb.threads = 0
+        with pytest.raises(ValidationError):
+            dj.config["database.duckdb.memory_limit"] = "lots"
+        with dj.config.override(database__duckdb__memory_limit="1GB"):
+            assert dj.config["database.duckdb.memory_limit"] == "1GB"
+        assert dj.config["database.duckdb.memory_limit"] is None
 
 
 class TestLogLevel:

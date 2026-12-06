@@ -124,3 +124,18 @@ def test_json_path(adapter):
 def test_reserved_schema_names(adapter, name):
     with pytest.raises(DataJointError, match="reserved"):
         adapter.validate_schema_name(name)
+
+
+def test_out_of_memory_is_translated(adapter):
+    import duckdb
+
+    error = adapter.translate_error(duckdb.OutOfMemoryException("Out of Memory Error: failed to allocate"))
+    assert isinstance(error, DataJointError)
+    assert "database.duckdb.memory_limit" in str(error)
+
+
+def test_replace_sql(adapter):
+    command, clause = adapter.replace_sql(["k"], ["a", "b"])
+    assert command == "INSERT"
+    assert clause == ' ON CONFLICT ("k") DO UPDATE SET "a" = EXCLUDED."a", "b" = EXCLUDED."b"'
+    assert adapter.replace_sql(["k", "j"], []) == ("INSERT", ' ON CONFLICT ("k", "j") DO NOTHING')

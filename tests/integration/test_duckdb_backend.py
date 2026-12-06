@@ -130,7 +130,9 @@ def _setting(connection, name):
 
 def test_resource_settings_apply_when_the_connection_opens(tmp_path):
     spill = str(tmp_path / "spill")
-    with dj.config.override(database__memory_limit="512MiB", database__threads=2, database__temp_directory=spill):
+    with dj.config.override(
+        database__duckdb__memory_limit="512MiB", database__duckdb__threads=2, database__duckdb__temp_directory=spill
+    ):
         connection = dj.Connection(backend="duckdb")
     try:
         assert _setting(connection, "memory_limit") == "512.0 MiB"
@@ -154,8 +156,35 @@ def test_resource_settings_default_to_duckdb_defaults():
         connection.close()
 
 
+def test_refused_resource_setting_raises_when_the_connection_opens():
+    # Well formed, but more than DuckDB can count
+    with dj.config.override(database__duckdb__memory_limit="1e30TB"):
+        with pytest.raises(DataJointError, match="database.duckdb.memory_limit"):
+            dj.Connection(backend="duckdb")
+
+
+def test_running_out_of_memory_names_the_setting(safemode_off):
+    with dj.config.override(database__duckdb__memory_limit="1MB"):
+        connection = dj.Connection(backend="duckdb")
+    try:
+        with pytest.raises(DataJointError, match="database.duckdb.memory_limit"):
+            schema = dj.Schema("tight", connection=connection)
+
+            @schema
+            class Wide(dj.Manual):
+                definition = """
+                k : int32
+                ---
+                v : varchar(64)
+                """
+
+            Wide.insert([dict(k=i, v="x" * 60) for i in range(20000)])
+    finally:
+        connection.close()
+
+
 def test_instance_takes_resource_settings():
-    instance = dj.Instance(backend="duckdb", database__threads=3)
+    instance = dj.Instance(backend="duckdb", database__duckdb__threads=3)
     try:
         assert _setting(instance.connection, "threads") == 3
     finally:
@@ -501,6 +530,27 @@ def test_replace_refuses_a_referenced_row(lab):
     # A row of the child table is replaced: only rows referring to it matter
     Session.insert1(dict(subject_id=1, session=1, partner=None), replace=True)
     assert Session.fetch1("partner") is None
+
+
+def test_replace_on_a_table_with_a_unique_index(conn, safemode_off):
+    schema = dj.Schema("probes", connection=conn)
+
+    @schema
+    class Probe(dj.Manual):
+        definition = """
+        probe_id : int32
+        ---
+        label : varchar(8)
+        unique index(label)
+        """
+
+    Probe.insert([dict(probe_id=1, label="a"), dict(probe_id=2, label="b")])
+    Probe.insert1(dict(probe_id=1, label="c"), replace=True)
+    assert (Probe & "probe_id = 1").fetch1("label") == "c"
+    # A new row that matches another row on the unique index is refused; that row is kept
+    with pytest.raises(DuplicateError):
+        Probe.insert1(dict(probe_id=1, label="b"), replace=True)
+    assert sorted(Probe.to_arrays("label").tolist()) == ["b", "c"]
 
 
 def test_percent_signs_in_declared_text_are_kept(conn, safemode_off):

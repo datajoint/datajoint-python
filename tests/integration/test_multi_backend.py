@@ -227,3 +227,45 @@ def test_alter_adds_enum_attribute(connection_by_backend, backend, prefix):
     assert "note" in Subject().heading.names
 
     schema.drop()
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace(connection_by_backend, backend, prefix):
+    """insert(replace=True) replaces rows with the same primary key on every backend."""
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_replace", connection=connection_by_backend)
+
+    @schema
+    class Probe(dj.Manual):
+        definition = """
+        probe_id : int32
+        ---
+        label : varchar(16)
+        gain = 7 : int32
+        unique index(label)
+        """
+
+    @schema
+    class Tag(dj.Lookup):
+        definition = """
+        tag : varchar(8)
+        """
+
+    try:
+        Probe.insert([dict(probe_id=1, label="a", gain=1), dict(probe_id=2, label="b", gain=2)])
+        Probe.insert1(dict(probe_id=1, label="c", gain=3), replace=True)
+        assert (Probe & "probe_id = 1").fetch1("label", "gain") == ("c", 3)
+        # An attribute the insert leaves out takes its default
+        Probe.insert1(dict(probe_id=1, label="d"), replace=True)
+        assert (Probe & "probe_id = 1").fetch1("label", "gain") == ("d", 7)
+        # A new primary key is inserted
+        Probe.insert1(dict(probe_id=3, label="e"), replace=True)
+        assert len(Probe()) == 3
+        # Rows from a query
+        Probe.insert(Probe.proj(label="concat(label, 'x')", gain="gain + 1"), replace=True)
+        assert sorted(Probe.to_arrays("label").tolist()) == ["bx", "dx", "ex"]
+        # A table with only primary key attributes
+        Tag.insert1(dict(tag="x"))
+        Tag.insert1(dict(tag="x"), replace=True)
+        assert len(Tag()) == 1
+    finally:
+        schema.drop(prompt=False)

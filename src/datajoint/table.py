@@ -852,9 +852,13 @@ class Table(QueryExpression):
             (b) a pathlib.Path object specifying a path relative to the current
             directory with a CSV file, the contents of which will be inserted.
         replace : bool, optional
-            If True, replaces the existing tuple. On MySQL and the in-memory
-            backend, replacing a row that other rows refer to raises
-            IntegrityError.
+            If True, a row whose primary key is already in the table replaces
+            the existing row, and an attribute the insert leaves out takes its
+            default. On MySQL and the in-memory backend, replacing a row that
+            other rows refer to raises IntegrityError; PostgreSQL updates such a
+            row in place. A new row that matches a different row on a unique
+            secondary index raises DuplicateError on PostgreSQL and the
+            in-memory backend; MySQL deletes that other row.
         skip_duplicates : bool, optional
             If True, silently skip rows with duplicate primary key values.
             On **PostgreSQL**, secondary unique constraint violations still
@@ -930,13 +934,7 @@ class Table(QueryExpression):
                 fields.append(provenance.PROV_ATTRIBUTE)
             quoted_fields = ",".join(self.adapter.quote_identifier(f) for f in fields)
 
-            # Duplicate handling (backend-agnostic)
-            if skip_duplicates:
-                duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self.primary_key)
-            else:
-                duplicate = ""
-
-            command = "REPLACE" if replace else "INSERT"
+            command, duplicate = self._insert_command(replace, skip_duplicates)
             select_sql = rows.make_sql(fields)
             if self.adapter.records_foreign_keys:
                 foreign_key_catalog.check_insert_query(self, fields, select_sql)
@@ -990,13 +988,7 @@ class Table(QueryExpression):
                 else:
                     fields_clause = "()"
 
-                # Build duplicate clause (backend-agnostic)
-                if skip_duplicates:
-                    duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self.primary_key)
-                else:
-                    duplicate = ""
-
-                command = "REPLACE" if replace else "INSERT"
+                command, duplicate = self._insert_command(replace, skip_duplicates)
                 placeholders = ",".join("(" + ",".join(row["placeholders"]) + ")" for row in rows)
                 query = f"{command} INTO {self.from_clause()}{fields_clause} VALUES {placeholders}{duplicate}"
                 self.connection.query(
@@ -1007,6 +999,21 @@ class Table(QueryExpression):
                 raise err.suggest("To ignore extra fields in insert, set ignore_extra_fields=True")
             except DuplicateError as err:
                 raise err.suggest("To ignore duplicate entries in insert, set skip_duplicates=True")
+
+    def _insert_command(self, replace, skip_duplicates):
+        """
+        Command and trailing clause of an insert.
+
+        A replacing insert sets every column outside the primary key, so a
+        column the insert leaves out takes its default, as on MySQL.
+        """
+        if replace:
+            self.heading.attributes  # force lazy load; hidden attributes are filtered out of it
+            columns = [name for name in self.heading._attributes if name not in self.primary_key]
+            return self.adapter.replace_sql(self.primary_key, columns)
+        if skip_duplicates:
+            return "INSERT", self.adapter.skip_duplicates_clause(self.full_table_name, self.primary_key)
+        return "INSERT", ""
 
     def _has_prov_attribute(self):
         """Whether this table carries the hidden extrinsic-provenance attribute."""

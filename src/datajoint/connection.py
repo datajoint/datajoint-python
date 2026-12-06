@@ -383,7 +383,7 @@ class Connection:
         if not self.adapter.connects_to_server:
             # Resource settings of an in-memory database, applied once when it opens
             for name in ("memory_limit", "threads", "temp_directory"):
-                kwargs[name] = self._config[f"database.{name}"]
+                kwargs[name] = self._config[f"database.duckdb.{name}"]
         return kwargs
 
     def connect(self) -> None:

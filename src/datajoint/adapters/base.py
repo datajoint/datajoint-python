@@ -898,6 +898,35 @@ class DatabaseAdapter(ABC):
         """
         ...
 
+    def replace_sql(self, primary_key: list[str], columns: list[str]) -> tuple[str, str]:
+        """
+        Command and trailing clause of an insert that replaces existing rows.
+
+        ``Table.insert(replace=True)`` writes ``{command} INTO ... {clause}``. A
+        row whose primary key is already in the table is replaced: each of
+        ``columns`` takes the new row's value, or its default when the insert
+        leaves it out, as MySQL's ``REPLACE`` does. This default writes
+        ``INSERT ... ON CONFLICT (pk) DO UPDATE``; MySQL writes ``REPLACE``.
+
+        Parameters
+        ----------
+        primary_key : list[str]
+            Primary key column names (unquoted).
+        columns : list[str]
+            The table's other column names (unquoted).
+
+        Returns
+        -------
+        tuple[str, str]
+            The command (``INSERT`` or ``REPLACE``) and the clause appended to
+            the statement, with a leading space or empty.
+        """
+        conflict = ", ".join(self.quote_identifier(name) for name in primary_key)
+        if not columns:
+            return "INSERT", f" ON CONFLICT ({conflict}) DO NOTHING"
+        updates = ", ".join(f"{self.quote_identifier(name)} = EXCLUDED.{self.quote_identifier(name)}" for name in columns)
+        return "INSERT", f" ON CONFLICT ({conflict}) DO UPDATE SET {updates}"
+
     @property
     def supports_inline_indexes(self) -> bool:
         """

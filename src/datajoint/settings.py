@@ -69,8 +69,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .errors import DataJointError
 
-# An amount of memory in the units DuckDB reads, or a share of the machine's memory
-_MEMORY_LIMIT = re.compile(r"(\d+(?:\.\d+)?)\s*(?:(?:[KMGT]i?)?B|%)", re.IGNORECASE)
+# An amount of memory in the units DuckDB reads (decimal: B, KB, MB, GB, TB, also
+# written K, M, G, T or kilobytes, megabytes, ...; binary: KiB, MiB, GiB, TiB), or
+# a share of the machine's memory
+_MEMORY_LIMIT = re.compile(
+    r"((?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*" r"(%|b|bytes?|[kmgt]b?|[kmgt]ib|(?:kilo|mega|giga|tera)bytes?)",
+    re.IGNORECASE,
+)
 
 CONFIG_FILENAME = "datajoint.json"
 SECRETS_DIRNAME = ".secrets"
@@ -362,6 +367,58 @@ def read_secret_file(secrets_dir: Path | None, name: str) -> str | None:
     return value.strip() if value is not None else None
 
 
+class DuckDBSettings(BaseSettings):
+    """
+    Resource settings of the in-memory backend (``database.duckdb.*``).
+
+    Each is read when an in-memory connection opens and cannot change afterwards.
+    None (the default) keeps DuckDB's own default. The servers ignore them.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="DJ_DUCKDB_",
+        case_sensitive=False,
+        extra="forbid",
+        validate_assignment=True,
+    )
+
+    memory_limit: str | None = Field(
+        default=None,
+        description=(
+            "The most memory a database may use, such as '4GB', '512MiB', or '50%' of the machine's "
+            "memory. None (default) keeps DuckDB's default of 80%."
+        ),
+    )
+    threads: int | None = Field(
+        default=None,
+        ge=1,
+        description="The number of worker threads of a database. None (default) keeps DuckDB's default, one per CPU core.",
+    )
+    temp_directory: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "The directory where data larger than memory spills. None (default) keeps DuckDB's "
+            "default, '.tmp' in the current working directory."
+        ),
+    )
+
+    @field_validator("memory_limit")
+    @classmethod
+    def _check_memory_limit(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            match = _MEMORY_LIMIT.fullmatch(value)
+            if not match or float(match[1]) <= 0:
+                raise ValueError(
+                    f"database.duckdb.memory_limit must be a positive amount with a unit, such as '4GB', "
+                    f"'512MiB', or '50%'; got {value!r}"
+                )
+            if match[2] == "%" and float(match[1]) > 100:
+                raise ValueError(f"database.duckdb.memory_limit cannot exceed 100%; got {value!r}")
+        return value
+
+
 class DatabaseSettings(BaseSettings):
     """Database connection settings."""
 
@@ -403,48 +460,10 @@ class DatabaseSettings(BaseSettings):
         "Set to False for production mode to prevent automatic table creation.",
     )
 
-    memory_limit: str | None = Field(
-        default=None,
-        validation_alias="DJ_MEMORY_LIMIT",
-        description=(
-            "In-memory backend only: the most memory a database may use, such as '4GB', '512MiB', or "
-            "'50%' of the machine's memory. None (default) keeps DuckDB's default of 80%. Read when "
-            "the connection opens."
-        ),
+    duckdb: DuckDBSettings = Field(
+        default_factory=DuckDBSettings,
+        description="Settings of the in-memory backend (database.backend = 'duckdb').",
     )
-    threads: int | None = Field(
-        default=None,
-        ge=1,
-        validation_alias="DJ_THREADS",
-        description=(
-            "In-memory backend only: the number of worker threads of a database. None (default) keeps "
-            "DuckDB's default, one per CPU core. Read when the connection opens."
-        ),
-    )
-    temp_directory: str | None = Field(
-        default=None,
-        min_length=1,
-        validation_alias="DJ_TEMP_DIRECTORY",
-        description=(
-            "In-memory backend only: the directory where data larger than memory spills. None "
-            "(default) keeps DuckDB's default, '.tmp' in the current working directory. Read when "
-            "the connection opens."
-        ),
-    )
-
-    @field_validator("memory_limit")
-    @classmethod
-    def _check_memory_limit(cls, value: str | None) -> str | None:
-        if value is not None:
-            value = value.strip()
-            if not _MEMORY_LIMIT.fullmatch(value) or float(_MEMORY_LIMIT.fullmatch(value)[1]) <= 0:
-                raise ValueError(
-                    f"database.memory_limit must be a positive amount with a unit, such as '4GB', "
-                    f"'512MiB', or '50%'; got {value!r}"
-                )
-            if value.endswith("%") and float(value[:-1]) > 100:
-                raise ValueError(f"database.memory_limit cannot exceed 100%; got {value!r}")
-        return value
 
     @model_validator(mode="after")
     def set_default_port_from_backend(self) -> "DatabaseSettings":
@@ -1048,38 +1067,40 @@ class Config(BaseSettings):
                     self.stores[store_key] = store_value
                 continue
 
-            # Handle nested dicts by recursively updating
-            if isinstance(value, dict) and hasattr(self, key):
-                group_obj = getattr(self, key)
-                for nested_key, nested_value in value.items():
-                    if hasattr(group_obj, nested_key):
-                        if _is_set_by_env(f"{key}.{nested_key}"):
-                            continue
-                        setattr(group_obj, nested_key, nested_value)
-                continue
-
-            # Handle flat dot-notation keys
             parts = key.split(".")
-            if len(parts) == 1:
-                if hasattr(self, key) and not key.startswith("_"):
-                    if _is_set_by_env(key):
-                        continue
-                    setattr(self, key, value)
-            elif len(parts) == 2:
-                group, attr = parts
-                if hasattr(self, group):
-                    group_obj = getattr(self, group)
-                    if hasattr(group_obj, attr):
-                        if _is_set_by_env(key):
-                            continue
-                        setattr(group_obj, attr, value)
-            elif len(parts) == 3:
-                # Handle stores.<name>.<attr> pattern
-                group, store_name, attr = parts
-                if group == "stores":
+            if parts[0] == "stores" and len(parts) > 1:
+                if len(parts) == 3:
+                    # Handle stores.<name>.<attr> pattern
+                    _, store_name, attr = parts
                     if store_name not in self.stores:
                         self.stores[store_name] = {}
                     self.stores[store_name][attr] = value
+                continue
+            self._apply_file_setting(parts, value)
+
+    def _apply_file_setting(self, parts: list[str], value: Any) -> None:
+        """
+        Apply one config file value at the dot-notation path ``parts``.
+
+        A dict given for a group of settings (``database``, ``database.duckdb``)
+        is applied setting by setting. A setting whose environment variable is
+        set keeps the environment's value. Unknown keys are ignored.
+        """
+        obj: Any = self
+        for part in parts[:-1]:
+            obj = getattr(obj, part, None)
+            if not isinstance(obj, BaseSettings):
+                return
+        attr = parts[-1]
+        if attr.startswith("_") or not hasattr(obj, attr):
+            return
+        if isinstance(value, dict) and isinstance(getattr(obj, attr), BaseSettings):
+            for nested_key, nested_value in value.items():
+                self._apply_file_setting([*parts, nested_key], nested_value)
+            return
+        if _is_set_by_env(".".join(parts)):
+            return
+        setattr(obj, attr, value)
 
     def _load_secrets(self, secrets_dir: Path) -> None:
         """Load secrets from a secrets directory."""
@@ -1182,29 +1203,22 @@ class Config(BaseSettings):
         try:
             # Save originals and apply overrides
             for key_parts, value in converted.items():
-                if len(key_parts) == 1:
-                    key = key_parts[0]
-                    if hasattr(self, key):
-                        backup[key_parts] = copy.deepcopy(getattr(self, key))
-                        setattr(self, key, value)
-                elif len(key_parts) == 2:
-                    group, attr = key_parts
-                    if hasattr(self, group):
-                        group_obj = getattr(self, group)
-                        if hasattr(group_obj, attr):
-                            backup[key_parts] = copy.deepcopy(getattr(group_obj, attr))
-                            setattr(group_obj, attr, value)
+                obj: Any = self
+                for part in key_parts[:-1]:
+                    obj = getattr(obj, part, None)
+                if obj is not None and hasattr(obj, key_parts[-1]):
+                    backup[key_parts] = copy.deepcopy(getattr(obj, key_parts[-1]))
+                    setattr(obj, key_parts[-1], value)
 
             yield self
 
         finally:
             # Restore original values
             for key_parts, original in backup.items():
-                if len(key_parts) == 1:
-                    setattr(self, key_parts[0], original)
-                elif len(key_parts) == 2:
-                    group, attr = key_parts
-                    setattr(getattr(self, group), attr, original)
+                obj = self
+                for part in key_parts[:-1]:
+                    obj = getattr(obj, part)
+                setattr(obj, key_parts[-1], original)
 
     @staticmethod
     def save_template(
@@ -1418,16 +1432,19 @@ def _env_var_mapping() -> dict[str, str]:
         prefix = model.model_config.get("env_prefix") or ""
         return f"{prefix}{name}".upper() if prefix else None
 
+    def add(model: type[BaseSettings], path: str) -> None:
+        for name, field in model.model_fields.items():
+            key = f"{path}{name}"
+            if key == "stores":
+                continue
+            group = field.annotation
+            if isinstance(group, type) and issubclass(group, BaseSettings):
+                add(group, f"{key}.")
+            elif var := env_var(model, name):
+                mapping[key] = var
+
     mapping: dict[str, str] = {}
-    for name, field in Config.model_fields.items():
-        if name == "stores":
-            continue
-        group = field.annotation
-        if isinstance(group, type) and issubclass(group, BaseSettings):
-            names = {f"{name}.{attr}": env_var(group, attr) for attr in group.model_fields}
-        else:
-            names = {name: env_var(Config, name)}
-        mapping.update({key: var for key, var in names.items() if var})
+    add(Config, "")
     return mapping
 
 

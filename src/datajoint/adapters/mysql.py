@@ -833,6 +833,10 @@ class MySQLAdapter(DatabaseAdapter):
         quoted_pk = self.quote_identifier(primary_key[0])
         return f" ON DUPLICATE KEY UPDATE {quoted_pk}={full_table_name}.{quoted_pk}"
 
+    def replace_sql(self, primary_key: list[str], columns: list[str]) -> tuple[str, str]:
+        """MySQL's ``REPLACE``, which deletes the existing row and inserts the new one."""
+        return "REPLACE", ""
+
     # =========================================================================
     # Introspection
     # =========================================================================

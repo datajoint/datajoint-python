@@ -152,6 +152,10 @@ class TestMySQLAdapter:
         assert "INSERT INTO" in sql
         assert "ON DUPLICATE KEY UPDATE" in sql
 
+    def test_replace_sql(self, adapter):
+        """insert(replace=True) writes MySQL's REPLACE."""
+        assert adapter.replace_sql(["id"], ["name"]) == ("REPLACE", "")
+
     def test_update_sql(self, adapter):
         """Test UPDATE statement."""
         sql = adapter.update_sql("users", ["name"], ["id"])
@@ -311,6 +315,12 @@ class TestPostgreSQLAdapter:
         # Skip if psycopg2 not installed
         pytest.importorskip("psycopg2")
         return PostgreSQLAdapter()
+
+    def test_replace_sql(self, adapter):
+        """insert(replace=True) writes an upsert on the primary key."""
+        command, clause = adapter.replace_sql(["id"], ["name"])
+        assert command == "INSERT"
+        assert clause == ' ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name"'
 
     def test_default_port(self, adapter):
         """Test PostgreSQL default port is 5432."""

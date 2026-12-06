@@ -240,9 +240,6 @@ class DuckDBCursor:
         duckdb = _import_duckdb()
         con = self._connection.connection
         sql = _convert_placeholders(query, len(args or ()))
-        # MySQL's REPLACE, which Table.insert(replace=True) writes; DuckDB parses only
-        # its own spelling, so the statement is rewritten before it is parsed
-        sql = re.sub(r"^\s*REPLACE\s+INTO\b", "INSERT OR REPLACE INTO", sql, count=1, flags=re.I)
         statements = con.extract_statements(sql)
         # SQL text holding more than one statement is refused, so a restriction
         # string cannot carry a second statement.
@@ -381,11 +378,11 @@ class DuckDBAdapter(DatabaseAdapter):
         ----------
         memory_limit : str, optional
             Most memory the database may use, such as ``"4GB"`` or ``"50%"``
-            (``database.memory_limit``). None keeps DuckDB's default.
+            (``database.duckdb.memory_limit``). None keeps DuckDB's default.
         threads : int, optional
-            Number of worker threads (``database.threads``). None keeps DuckDB's default.
+            Number of worker threads (``database.duckdb.threads``). None keeps DuckDB's default.
         temp_directory : str, optional
-            Directory where data larger than memory spills (``database.temp_directory``).
+            Directory where data larger than memory spills (``database.duckdb.temp_directory``).
             None keeps DuckDB's default.
 
         Returns
@@ -399,12 +396,20 @@ class DuckDBAdapter(DatabaseAdapter):
             # config dict passed to connect() is not kept, and lock_configuration
             # must come last. The resource settings are applied first: they cannot
             # change once the settings are locked.
-            if memory_limit is not None:
-                con.execute(f"SET memory_limit = {self.quote_string(str(memory_limit))}")
-            if threads is not None:
-                con.execute(f"SET threads = {int(threads)}")
-            if temp_directory is not None:
-                con.execute(f"SET temp_directory = {self.quote_string(str(temp_directory))}")
+            for name, value in (
+                ("memory_limit", memory_limit),
+                ("threads", threads),
+                ("temp_directory", temp_directory),
+            ):
+                if value is None:
+                    continue
+                literal = str(int(value)) if name == "threads" else self.quote_string(str(value))
+                try:
+                    con.execute(f"SET {name} = {literal}")
+                except self._duckdb.Error as error:
+                    raise errors.DataJointError(
+                        f"The in-memory database refused database.duckdb.{name} = {value!r}: {error}"
+                    ) from None
             for setting in (
                 "SET enable_external_access = false",
                 "SET autoinstall_known_extensions = false",
@@ -1165,6 +1170,11 @@ class DuckDBAdapter(DatabaseAdapter):
             return errors.QuerySyntaxError(message, query)
         if isinstance(error, duckdb.DependencyException):
             return errors.DataJointError(message)
+        if isinstance(error, duckdb.OutOfMemoryException):
+            return errors.DataJointError(
+                "The in-memory database ran out of memory; database.duckdb.memory_limit sets how much "
+                "it may use. " + message
+            )
         if isinstance(error, duckdb.ConnectionException):
             return errors.DataJointError("The in-memory database was closed; its contents are gone. " + message)
         return error
