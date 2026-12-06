@@ -165,6 +165,8 @@ def test_alter_explicit_context(pipeline):
 
 def test_alter_projected_foreign_key(pipeline):
     """A projected foreign key round-trips through describe() and alter()."""
+    if pipeline.Link.connection.adapter.backend == "duckdb":
+        pytest.skip("DuckDB cannot alter a column of a table with a secondary index, here the foreign-key index")
     assert '-> Item.proj(other_item="item")' in pipeline.Link.describe(context=vars(pipeline))
     pipeline.Link.definition = """
     -> Item
@@ -188,11 +190,15 @@ def test_alter_reads_catalog_text_as_data(pipeline):
     context = dict(vars(pipeline), record=record)
     table = pipeline.Item()
     comment = "note\n-> record()"
-    if table.connection.adapter.backend == "postgresql":
-        sql = f"COMMENT ON TABLE {table.full_table_name} IS %s"
+    if table.connection.adapter.backend == "duckdb":
+        # DuckDB takes no parameter in COMMENT ON
+        table.connection.query(table.connection.adapter.table_comment_ddl(table.full_table_name, comment))
     else:
-        sql = f"ALTER TABLE {table.full_table_name} COMMENT = %s"
-    table.connection.query(sql, args=(comment,))
+        if table.connection.adapter.backend == "postgresql":
+            sql = f"COMMENT ON TABLE {table.full_table_name} IS %s"
+        else:
+            sql = f"ALTER TABLE {table.full_table_name} COMMENT = %s"
+        table.connection.query(sql, args=(comment,))
     table.__class__._heading = dj.heading.Heading(table_info=table.heading.table_info)
     described = table.describe(context=context)
     assert described.splitlines()[0] == "# note -> record()"

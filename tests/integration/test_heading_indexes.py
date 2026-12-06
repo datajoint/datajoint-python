@@ -76,7 +76,7 @@ def schema_indexes(connection_by_backend, db_creds_by_backend):
     test_id = str(int(time.time() * 1000))[-8:]
     schema_name = f"djtest_indexes_{backend}_{test_id}"
     adapter = connection_by_backend.adapter
-    connection_by_backend.query(f"DROP DATABASE IF EXISTS {adapter.quote_identifier(schema_name)}")
+    connection_by_backend.query(adapter.drop_schema_sql(schema_name))
     schema = dj.Schema(schema_name, context=dict(Parent=Parent, Other=Other), connection=connection_by_backend)
     schema(Parent)
     schema(Other)

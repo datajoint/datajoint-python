@@ -86,12 +86,19 @@ def pytest_collection_modifyitems(config, items):
         if fixturenames & s3_fixtures:
             item.add_marker(pytest.mark.requires_s3)
 
-        # Auto-mark backend-parameterized tests
+        # Auto-mark backend-parameterized tests with the backend of their parameter,
+        # so that `-m duckdb` selects the tests that need no database server
         if fixturenames & backend_fixtures:
-            # Test will run for both backends - add all backend markers
-            item.add_marker(pytest.mark.mysql)
-            item.add_marker(pytest.mark.postgresql)
+            callspec = getattr(item, "callspec", None)
+            backend = callspec.params.get("backend") if callspec is not None else None
+            for name in ("mysql", "postgresql", "duckdb"):
+                if backend in (None, name):
+                    item.add_marker(getattr(pytest.mark, name))
             item.add_marker(pytest.mark.backend_agnostic)
+            server_only = item.get_closest_marker("requires_server")
+            if backend == "duckdb" and server_only is not None:
+                reason = server_only.kwargs.get("reason") or (server_only.args[0] if server_only.args else "")
+                item.add_marker(pytest.mark.skip(reason=f"Needs a database server: {reason}"))
 
 
 # =============================================================================
@@ -294,16 +301,23 @@ def s3_creds(s3_container) -> Dict:
 # =============================================================================
 
 
-@pytest.fixture(scope="session", params=["mysql", "postgresql"])
+@pytest.fixture(scope="session", params=["mysql", "postgresql", "duckdb"])
 def backend(request):
-    """Parameterize tests to run against both backends."""
+    """Parameterize tests to run against every backend: two servers and the in-memory database."""
     return request.param
 
 
 @pytest.fixture(scope="session")
-def db_creds_by_backend(backend, mysql_container, postgres_container):
-    """Get root database credentials for the specified backend."""
+def db_creds_by_backend(backend, request):
+    """Get root database credentials for the specified backend.
+
+    The containers are requested only for their backend, so the in-memory
+    tests start none.
+    """
+    if backend == "duckdb":
+        return {"backend": "duckdb"}
     if backend == "mysql":
+        mysql_container = request.getfixturevalue("mysql_container")
         if mysql_container is not None:
             host = mysql_container.get_container_host_ip()
             port = mysql_container.get_exposed_port(3306)
@@ -325,6 +339,7 @@ def db_creds_by_backend(backend, mysql_container, postgres_container):
             }
 
     elif backend == "postgresql":
+        postgres_container = request.getfixturevalue("postgres_container")
         if postgres_container is not None:
             host = postgres_container.get_container_host_ip()
             port = postgres_container.get_exposed_port(5432)
@@ -360,6 +375,15 @@ def connection_by_backend(db_creds_by_backend):
 
     # Configure backend
     dj.config["database.backend"] = db_creds_by_backend["backend"]
+
+    if db_creds_by_backend["backend"] == "duckdb":
+        # A new, empty in-memory database for each test; no credentials
+        dj.config["safemode"] = False
+        connection = dj.Connection(backend="duckdb")
+        yield connection
+        connection.close()
+        dj.config["database.backend"] = original_backend
+        return
 
     # Parse host:port
     host_port = db_creds_by_backend["host"]

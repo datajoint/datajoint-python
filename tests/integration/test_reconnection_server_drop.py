@@ -9,6 +9,8 @@ import pytest
 import datajoint as dj
 from datajoint.errors import LostConnectionError
 
+pytestmark = pytest.mark.requires_server(reason="the tests drop the session from the server")
+
 
 def _drop_from_server(conn, db_creds_by_backend):
     """End ``conn``'s session from a second connection, as a server restart or timeout would."""

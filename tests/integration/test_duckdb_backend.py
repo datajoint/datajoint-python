@@ -1,0 +1,418 @@
+"""
+The in-memory backend (database.backend = "duckdb", #1795): what it does that the
+servers do not need to, and what it refuses.
+
+No container is needed: each test opens its own database in memory.
+"""
+
+import datetime
+import subprocess
+import sys
+import uuid
+
+import pytest
+
+import datajoint as dj
+from datajoint.errors import DataJointError, DuplicateError, IntegrityError
+
+duckdb = pytest.importorskip("duckdb")
+
+pytestmark = pytest.mark.duckdb
+
+
+@pytest.fixture
+def conn():
+    connection = dj.Connection(backend="duckdb")
+    yield connection
+    connection.close()
+
+
+@pytest.fixture
+def safemode_off():
+    with dj.config.override(safemode=False):
+        yield
+
+
+@pytest.fixture
+def lab(conn, safemode_off):
+    """Two schemas: a child table in `acquisition` refers to a parent in `lab`."""
+    lab = dj.Schema("lab", connection=conn)
+    acquisition = dj.Schema("acquisition", connection=conn)
+
+    @lab
+    class Subject(dj.Entry):
+        definition = """
+        subject_id : int32
+        ---
+        species : varchar(8)
+        """
+
+    @acquisition
+    class Session(dj.Entry):
+        definition = """
+        -> Subject
+        session : int16
+        ---
+        -> [nullable] Subject.proj(partner="subject_id")
+        """
+
+    return Subject, Session, lab, acquisition
+
+
+# ---------------------------------------------------------------------------
+# Connection
+# ---------------------------------------------------------------------------
+
+
+def test_connection_needs_no_credentials(conn):
+    assert conn.is_connected
+    assert conn.query("SELECT 1").fetchone() == (1,)
+    assert conn.connection_id == 0
+    assert "in-memory" in repr(conn)
+
+
+@pytest.mark.parametrize("argument", ["host", "user", "password", "port", "use_tls"])
+def test_server_arguments_are_refused(argument):
+    value = {"port": 5432, "use_tls": True}.get(argument, "x")
+    with pytest.raises(DataJointError, match=argument):
+        dj.Connection(backend="duckdb", **{argument: value})
+
+
+def test_server_settings_in_config_are_ignored():
+    with dj.config.override(database__host="nowhere.invalid", database__user="nobody", database__password="x"):
+        connection = dj.Connection(backend="duckdb")
+        assert connection.query("SELECT 2").fetchone() == (2,)
+        connection.close()
+
+
+def test_instance_opens_its_own_database():
+    first, second = dj.Instance(backend="duckdb"), dj.Instance(backend="duckdb")
+    first.Schema("only_here")
+    assert "only_here" in dj.list_schemas(first.connection)
+    assert "only_here" not in dj.list_schemas(second.connection)
+    assert first.connection != second.connection
+
+
+def test_conn_reads_the_setting():
+    import datajoint.instance as instance_module
+
+    saved = instance_module._singleton_connection
+    instance_module._singleton_connection = None
+    try:
+        with dj.config.override(database__backend="duckdb"):
+            connection = dj.conn()
+            assert not connection.adapter.connects_to_server
+            with pytest.raises(DataJointError, match="user"):
+                dj.conn(user="root")
+            connection.query("CREATE SCHEMA kept")
+            assert "kept" in dj.list_schemas(connection)
+            fresh = dj.conn(reset=True)
+            assert "kept" not in dj.list_schemas(fresh)
+            with pytest.raises(DataJointError, match="closed"):
+                connection.query("SELECT 1")
+            fresh.close()
+    finally:
+        instance_module._singleton_connection = saved
+
+
+def test_closed_database_is_not_reopened(conn):
+    conn.close()
+    assert not conn.is_connected
+    with pytest.raises(DataJointError, match="closed"):
+        conn.query("SELECT 1")
+    with pytest.raises(DataJointError, match="cannot be reopened"):
+        conn.connect()
+
+
+def test_import_does_not_import_duckdb():
+    code = "import sys, datajoint; print('duckdb' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.strip() == "False"
+
+
+def test_missing_package_names_the_extra(monkeypatch):
+    from datajoint.adapters import duckdb as adapter_module
+
+    monkeypatch.setitem(sys.modules, "duckdb", None)  # import duckdb now raises ImportError
+    with pytest.raises(DataJointError, match=r"datajoint\[duckdb\]"):
+        adapter_module.DuckDBAdapter()
+
+
+# ---------------------------------------------------------------------------
+# SQL confined to the database
+# ---------------------------------------------------------------------------
+
+
+def test_more_than_one_statement_is_refused(conn):
+    conn.query("CREATE TABLE main.t (a INTEGER)")
+    with pytest.raises(DataJointError, match="more than one statement"):
+        conn.query("SELECT 1; DROP TABLE main.t")
+    assert conn.query("SELECT count(*) FROM main.t").fetchone() == (0,)
+
+
+def test_file_access_and_settings_are_locked(conn, tmp_path):
+    path = tmp_path / "data.csv"
+    path.write_text("a\n1\n")
+    with pytest.raises(Exception, match="(?i)permission|disabled"):
+        conn.query(f"SELECT * FROM read_csv('{path}')")
+    with pytest.raises(Exception, match="(?i)locked"):
+        conn.query("SET enable_external_access = true")
+
+
+# ---------------------------------------------------------------------------
+# Names
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["main", "MAIN", "temp", "memory", "system", "information_schema", "pg_catalog"])
+def test_reserved_schema_names_are_refused(conn, name):
+    with pytest.raises(DataJointError, match="reserved"):
+        dj.Schema(name, connection=conn)
+
+
+def test_schema_names_differing_by_case_are_refused(conn):
+    dj.Schema("Lab", connection=conn)
+    with pytest.raises(DataJointError, match="case"):
+        dj.Schema("lab", connection=conn)
+
+
+# ---------------------------------------------------------------------------
+# Foreign keys recorded and checked by DataJoint
+# ---------------------------------------------------------------------------
+
+
+def test_cross_schema_foreign_key_is_recorded(lab):
+    Subject, Session, *_ = lab
+    rows = Session.connection.query(Session.connection.adapter.get_foreign_keys_sql("acquisition", "session")).fetchall()
+    assert {(r[1], r[2], r[3]) for r in rows} == {
+        ("subject_id", "subject", "subject_id"),
+        ("partner", "subject", "subject_id"),
+    }
+    assert set(Session.parents()) == {Subject.full_table_name}
+    assert Session.full_table_name in Subject.children()
+
+
+def test_insert_refers_to_missing_parent(lab):
+    Subject, Session, *_ = lab
+    Subject.insert1(dict(subject_id=1, species="mouse"))
+    Session.insert1(dict(subject_id=1, session=1))  # NULL partner is not checked
+    with pytest.raises(IntegrityError, match="foreign key"):
+        Session.insert1(dict(subject_id=2, session=1))
+    with pytest.raises(IntegrityError):
+        Session.insert1(dict(subject_id=1, session=2, partner=9))
+    with pytest.raises(IntegrityError):
+        Session.update1(dict(subject_id=1, session=1, partner=9))
+    Subject.insert1(dict(subject_id=9, species="rat"))
+    Session.update1(dict(subject_id=1, session=1, partner=9))
+    assert Session.fetch1("partner") == 9
+
+
+def test_insert_from_query_is_checked(lab):
+    Subject, Session, lab_schema, _ = lab
+
+    @lab_schema
+    class Planned(dj.Lookup):
+        definition = """
+        subject_id : int32
+        session : int16
+        """
+        contents = [(1, 1), (2, 1)]
+
+    Subject.insert1(dict(subject_id=1, species="mouse"))
+    with pytest.raises(IntegrityError):
+        Session.insert(Planned())
+    assert len(Session()) == 0
+    Session.insert(Planned & {"subject_id": 1})
+    assert len(Session()) == 1
+
+
+def test_failed_check_leaves_the_transaction_usable(lab):
+    Subject, Session, *_ = lab
+    conn = Subject.connection
+    with conn.transaction:
+        Subject.insert1(dict(subject_id=1, species="mouse"))
+        with pytest.raises(IntegrityError):
+            Session.insert1(dict(subject_id=2, session=1))
+        Session.insert1(dict(subject_id=1, session=1))
+    assert len(Session()) == 1
+
+
+def test_duplicate_aborts_the_transaction(lab):
+    Subject, *_ = lab
+    conn = Subject.connection
+    with pytest.raises(DuplicateError):
+        with conn.transaction:
+            Subject.insert1(dict(subject_id=1, species="mouse"))
+            Subject.insert1(dict(subject_id=1, species="mouse"))
+    assert len(Subject()) == 0
+
+
+def test_delete_quick_and_cascading_delete(lab):
+    Subject, Session, *_ = lab
+    Subject.insert([dict(subject_id=1, species="mouse"), dict(subject_id=2, species="rat")])
+    Session.insert([dict(subject_id=1, session=1, partner=None), dict(subject_id=2, session=1, partner=1)])
+    with pytest.raises(IntegrityError, match="delete"):
+        (Subject & {"subject_id": 1}).delete_quick()
+    (Subject & {"subject_id": 1}).delete(prompt=False)  # cascades across schemas
+    assert Subject.to_arrays("subject_id").tolist() == [2]
+    assert len(Session()) == 0
+
+
+def test_drop_quick_and_schema_drop_are_refused_while_referenced(lab):
+    Subject, Session, lab_schema, acquisition = lab
+    with pytest.raises(IntegrityError, match="drop"):
+        Subject.drop_quick()
+    with pytest.raises(IntegrityError, match="drop"):
+        lab_schema.drop(prompt=False)
+    acquisition.drop(prompt=False)
+    lab_schema.drop(prompt=False)
+    assert Subject.connection.query('SELECT count(*) FROM "main"."~foreign_keys"').fetchone() == (0,)
+
+
+def test_drop_cascades_across_schemas(lab):
+    Subject, Session, *_ = lab
+    Subject.drop(prompt=False)
+    assert not Session().is_declared and not Subject().is_declared
+
+
+def test_unloaded_schema_blocks_delete(lab):
+    Subject, Session, *_ = lab
+    Subject.insert1(dict(subject_id=1, species="mouse"))
+    Session.insert1(dict(subject_id=1, session=1))
+    # A connection that has activated only `lab` still sees the records of `acquisition`
+    other = dj.FreeTable(Subject.connection, Subject.full_table_name)
+    other.connection.schemas.pop("acquisition")
+    other.delete(prompt=False)
+    assert len(Session()) == 0
+
+
+# ---------------------------------------------------------------------------
+# Types
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def typed(conn, safemode_off):
+    schema = dj.Schema("types", connection=conn)
+
+    @schema
+    class Typed(dj.Lookup):
+        definition = """
+        id : int32
+        ---
+        code : char(3)
+        name : varchar(5)
+        amount : decimal(38, 2)
+        precise = null : datetime(3)
+        exact = null : datetime
+        uid = null : uuid
+        flag = 0 : bool
+        level = "low" : enum("low", "high")
+        created = CURRENT_TIMESTAMP : datetime(3)
+        doc = null : json
+        payload = null : <blob>
+        """
+
+    return Typed
+
+
+def test_core_types_round_trip(typed):
+    value = uuid.uuid4()
+    typed.insert1(
+        dict(id=1, code="ab", name="five5", amount="12.34", uid=value, flag=True, doc={"a": [1, 2]}, payload={"x": 1})
+    )
+    row = typed.fetch1()
+    assert row["code"] == "ab"  # not padded
+    assert row["uid"] == value
+    assert row["flag"] in (True, 1)
+    assert row["level"] == "low"
+    assert row["doc"] == {"a": [1, 2]}
+    assert row["payload"] == {"x": 1}
+    assert isinstance(row["created"], datetime.datetime) and row["created"].tzinfo is None
+    assert row["created"].microsecond % 1000 == 0
+    assert (typed & {"uid": value}).fetch1("id") == 1
+
+
+def test_declared_lengths_are_checked(typed):
+    with pytest.raises(DataJointError, match="longer"):
+        typed.insert1(dict(id=1, code="abcd", name="x", amount=1))
+    with pytest.raises(DataJointError, match="longer"):
+        typed.insert1(dict(id=1, code="a", name="sixsix", amount=1))
+
+
+def test_datetime_is_rounded_to_its_precision(typed):
+    moment = datetime.datetime(2026, 1, 2, 3, 4, 5, 123_600)
+    typed.insert1(dict(id=1, code="a", name="b", amount=1, precise=moment, exact=moment))
+    row = typed.fetch1()
+    assert row["precise"] == datetime.datetime(2026, 1, 2, 3, 4, 5, 124_000)
+    assert row["exact"] == moment
+
+
+def test_types_beyond_duckdb_are_refused(conn):
+    schema = dj.Schema("refused", connection=conn)
+    with pytest.raises(DataJointError, match="38"):
+
+        @schema
+        class Wide(dj.Lookup):
+            definition = """
+            id : int32
+            ---
+            amount : decimal(39, 2)
+            """
+
+    with pytest.raises(DataJointError, match="6 fractional"):
+
+        @schema
+        class Fine(dj.Lookup):
+            definition = """
+            id : int32
+            ---
+            moment : datetime(7)
+            """
+
+
+def test_auto_increment_uses_a_sequence(conn, safemode_off):
+    schema = dj.Schema("counter", connection=conn)
+
+    @schema
+    class Counter(dj.Manual):
+        definition = """
+        id : int auto_increment
+        ---
+        label : varchar(8)
+        """
+
+    Counter.insert([dict(label="a"), dict(label="b")])
+    assert Counter.to_arrays("id", order_by="id").tolist() == [1, 2]
+    assert Counter.heading.attributes["id"].autoincrement
+
+
+# ---------------------------------------------------------------------------
+# One process
+# ---------------------------------------------------------------------------
+
+
+def test_populate_with_several_processes_is_refused(conn, safemode_off):
+    schema = dj.Schema("compute", connection=conn)
+
+    @schema
+    class Source(dj.Lookup):
+        definition = """
+        n : int32
+        """
+        contents = [(1,), (2,)]
+
+    @schema
+    class Square(dj.Computed):
+        definition = """
+        -> Source
+        ---
+        sq : int32
+        """
+
+        def make(self, key):
+            self.insert1(dict(key, sq=key["n"] ** 2))
+
+    with pytest.raises(DataJointError, match="process"):
+        Square.populate(processes=2)
+    Square.populate(reserve_jobs=True)
+    assert sorted(Square.to_arrays("sq").tolist()) == [1, 4]

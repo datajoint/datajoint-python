@@ -29,6 +29,11 @@ def _plant_column_comment(table, column, sql_type, comment):
     """Set a column comment through SQL and reload the table's heading."""
     conn = table.connection
     adapter = conn.adapter
+    if adapter.backend == "duckdb":
+        # DuckDB takes no parameter in COMMENT ON
+        conn.query(adapter.column_comment_ddl(table.full_table_name, column, comment).replace("%", "%%"))
+        table.__class__._heading = dj.heading.Heading(table_info=table.heading.table_info)
+        return
     if adapter.backend == "postgresql":
         sql = f"COMMENT ON COLUMN {table.full_table_name}.{adapter.quote_identifier(column)} IS %s"
     else:

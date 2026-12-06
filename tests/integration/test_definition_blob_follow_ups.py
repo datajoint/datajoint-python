@@ -136,6 +136,11 @@ NAMES_NOT_READ_BACK = ["x=1", 'a"b', "a'b", "a\\b", 'a\\"b', "a-b", "a b", "1st_
 
 
 def _rename_column(connection, table, old_name, new_name):
+    if connection.adapter.backend == "duckdb":
+        pytest.skip(
+            "A column renamed with raw SQL keeps its old name in the foreign keys that DataJoint records, "
+            "and DuckDB cannot rename a column that an index or check depends on"
+        )
     quote = connection.adapter.quote_identifier
     q = quote("")[0]  # the backend's identifier quote, doubled inside a quoted name
     connection.query(

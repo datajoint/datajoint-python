@@ -1262,7 +1262,7 @@ class TestBackendConfiguration:
         from datajoint.settings import DatabaseSettings
 
         monkeypatch.setenv("DJ_BACKEND", "sqlite")
-        with pytest.raises(ValidationError, match="Input should be 'mysql' or 'postgresql'"):
+        with pytest.raises(ValidationError, match="Input should be 'mysql', 'postgresql' or 'duckdb'"):
             DatabaseSettings()
 
     def test_config_file_backend(self, tmp_path, monkeypatch):
