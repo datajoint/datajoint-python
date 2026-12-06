@@ -8,8 +8,8 @@ steps:
    ``Diagram.delete()`` uses the diagram itself.
 2. Every restriction that a DELETE could not evaluate correctly once other
    tables have been deleted from is replaced by the keys it selects, held in a
-   temporary table of keys on the server. The ``part_integrity="enforce"``
-   check of each expansion runs again, before anything is deleted.
+   temporary table of keys. The ``part_integrity="enforce"`` check of each
+   expansion runs again, before anything is deleted.
 3. The tables are deleted from in reverse topological order, leaves first.
 4. With ``verify``, the number of rows deleted from each table is compared with
    the expected counts.
@@ -137,6 +137,16 @@ def _check_counts(deleted: dict, expected: dict) -> None:
         )
 
 
+def _blocked_delete_outcome(transaction: bool) -> str:
+    """What became of the earlier statements of a delete that a foreign key blocked."""
+    if transaction:
+        return "Nothing was deleted. "
+    return (
+        "The tables deleted from before it were not rolled back: the delete ran without its own "
+        "transaction, so the caller's transaction, if any, decides. "
+    )
+
+
 def run_delete(connection, build, transaction: bool, prompt: bool | None, expected: dict | None) -> dict:
     """
     Delete the rows of a diagram in one transaction.
@@ -196,10 +206,11 @@ def run_delete(connection, build, transaction: bool, prompt: bool | None, expect
             match = connection.adapter.parse_foreign_key_error(error.args[0]) if error.args else None
             child = f" from {match['child']}" if match else ""
             raise DataJointError(
-                f"Delete blocked by a foreign key{child}. Nothing was deleted. The likely causes are a row "
-                "that another session inserted during the delete, or a table that references these rows "
-                "in a schema that is not loaded or that this connection cannot see. Activate every "
-                "dependent schema before deleting."
+                f"Delete blocked by a foreign key{child}. "
+                + _blocked_delete_outcome(transaction)
+                + "The likely causes are a row that another session inserted during the delete, or a table "
+                "that references these rows in a schema that is not loaded or that this connection cannot "
+                "see. Activate every dependent schema before deleting."
             ) from None
         except Exception:
             if transaction:

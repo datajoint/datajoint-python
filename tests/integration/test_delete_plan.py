@@ -336,6 +336,27 @@ def test_missing_temporary_table_privilege(k_schema):
     assert _rows([Subject, Session, Trial, Flag]) == before
 
 
+def test_blocked_delete_says_whether_it_was_rolled_back(k_schema):
+    """A foreign key that blocks a DELETE rolls back the delete's own transaction; without one, earlier DELETEs stand."""
+    Subject, Session, Trial, Flag = k_schema
+    steps = dj.Diagram._delete_steps
+
+    def without_session(self, keys):  # Session's DELETE is skipped, so its rows block Subject's
+        return [(name, where) for name, where in steps(self, keys) if name != Session.full_table_name]
+
+    before = _rows([Subject, Session, Trial, Flag])
+    with mock.patch.object(dj.Diagram, "_delete_steps", without_session):
+        with pytest.raises(DataJointError, match="Delete blocked by a foreign key") as blocked:
+            (Subject & {"subject_id": 1}).delete(prompt=False)
+        assert "Nothing was deleted." in str(blocked.value)
+        assert _rows([Subject, Session, Trial, Flag]) == before
+        with pytest.raises(DataJointError, match="were not rolled back") as blocked:
+            (Subject & {"subject_id": 1}).delete(prompt=False, transaction=False)
+        assert "Nothing was deleted" not in str(blocked.value)
+    assert len(Trial & {"subject_id": 1}) == 0  # deleted before the blocked DELETE
+    assert len(Session & {"subject_id": 1}) == 2 and len(Subject & {"subject_id": 1}) == 1
+
+
 # --- verify and prompt ------------------------------------------------------------
 
 
