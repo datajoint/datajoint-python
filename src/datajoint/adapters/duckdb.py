@@ -346,6 +346,15 @@ class DuckDBAdapter(DatabaseAdapter):
         """Same limit as PostgreSQL, so that names stay portable."""
         return 63
 
+    @property
+    def supports_savepoints(self) -> bool:
+        """DuckDB has no savepoints; a refused statement aborts the open transaction instead."""
+        return False
+
+    def replace_source_table(self, schema_name: str) -> str:
+        """A table in DuckDB's ``temp`` catalog, private to the connection."""
+        return f"temp.main.{self.quote_identifier('_dj_replace_source')}"
+
     supports_inline_indexes = False
     supports_column_position = False
     supports_transactional_ddl = True

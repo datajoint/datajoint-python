@@ -898,34 +898,39 @@ class DatabaseAdapter(ABC):
         """
         ...
 
-    def replace_sql(self, primary_key: list[str], columns: list[str]) -> tuple[str, str]:
+    @property
+    def supports_savepoints(self) -> bool:
         """
-        Command and trailing clause of an insert that replaces existing rows.
+        Whether the backend has ``SAVEPOINT``, used to undo a refused replacing insert inside a transaction.
 
-        ``Table.insert(replace=True)`` writes ``{command} INTO ... {clause}``. A
-        row whose primary key is already in the table is replaced: each of
-        ``columns`` takes the new row's value, or its default when the insert
-        leaves it out, as MySQL's ``REPLACE`` does. This default writes
-        ``INSERT ... ON CONFLICT (pk) DO UPDATE``; MySQL writes ``REPLACE``.
+        Without savepoints, a refused statement must abort the open transaction,
+        as DuckDB's does, so that nothing of it can be committed.
+        """
+        return True
+
+    def replace_source_table(self, schema_name: str) -> str:
+        """
+        Quoted name of the session-private table holding the rows of ``insert(query, replace=True)``.
+
+        A replacing insert deletes the rows it replaces before inserting, so rows
+        taken from a query are first copied here: the query may read the very
+        rows that are deleted. This default names a table in PostgreSQL's
+        session schema ``pg_temp``.
 
         Parameters
         ----------
-        primary_key : list[str]
-            Primary key column names (unquoted).
-        columns : list[str]
-            The table's other column names (unquoted).
-
-        Returns
-        -------
-        tuple[str, str]
-            The command (``INSERT`` or ``REPLACE``) and the clause appended to
-            the statement, with a leading space or empty.
+        schema_name : str
+            Schema of the table inserted into.
         """
-        conflict = ", ".join(self.quote_identifier(name) for name in primary_key)
-        if not columns:
-            return "INSERT", f" ON CONFLICT ({conflict}) DO NOTHING"
-        updates = ", ".join(f"{self.quote_identifier(name)} = EXCLUDED.{self.quote_identifier(name)}" for name in columns)
-        return "INSERT", f" ON CONFLICT ({conflict}) DO UPDATE SET {updates}"
+        return f"pg_temp.{self.quote_identifier('_dj_replace_source')}"
+
+    def create_temporary_table_sql(self, name: str, select_sql: str) -> str:
+        """SQL creating the session-private table ``name`` from the rows of ``select_sql``."""
+        return f"CREATE TEMPORARY TABLE {name} AS {select_sql}"
+
+    def drop_temporary_table_sql(self, name: str) -> str:
+        """SQL dropping the session-private table ``name`` if it exists."""
+        return f"DROP TABLE IF EXISTS {name}"
 
     @property
     def supports_inline_indexes(self) -> bool:

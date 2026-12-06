@@ -134,8 +134,10 @@ def test_out_of_memory_is_translated(adapter):
     assert "database.duckdb.memory_limit" in str(error)
 
 
-def test_replace_sql(adapter):
-    command, clause = adapter.replace_sql(["k"], ["a", "b"])
-    assert command == "INSERT"
-    assert clause == ' ON CONFLICT ("k") DO UPDATE SET "a" = EXCLUDED."a", "b" = EXCLUDED."b"'
-    assert adapter.replace_sql(["k", "j"], []) == ("INSERT", ' ON CONFLICT ("k", "j") DO NOTHING')
+def test_replace_source_table(adapter):
+    """A replacing insert from a query copies the rows to a connection-private table, without savepoints."""
+    name = adapter.replace_source_table("lab")
+    assert name == 'temp.main."_dj_replace_source"'
+    assert adapter.create_temporary_table_sql(name, "SELECT 1") == f"CREATE TEMPORARY TABLE {name} AS SELECT 1"
+    assert adapter.drop_temporary_table_sql(name) == f"DROP TABLE IF EXISTS {name}"
+    assert not adapter.supports_savepoints

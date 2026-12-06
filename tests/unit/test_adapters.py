@@ -152,9 +152,12 @@ class TestMySQLAdapter:
         assert "INSERT INTO" in sql
         assert "ON DUPLICATE KEY UPDATE" in sql
 
-    def test_replace_sql(self, adapter):
-        """insert(replace=True) writes MySQL's REPLACE."""
-        assert adapter.replace_sql(["id"], ["name"]) == ("REPLACE", "")
+    def test_replace_source_table(self, adapter):
+        """A replacing insert from a query copies the rows to a temporary table in the target schema."""
+        name = adapter.replace_source_table("lab")
+        assert name == "`lab`.`_dj_replace_source`"
+        assert adapter.drop_temporary_table_sql(name) == f"DROP TEMPORARY TABLE IF EXISTS {name}"
+        assert adapter.supports_savepoints
 
     def test_update_sql(self, adapter):
         """Test UPDATE statement."""
@@ -316,11 +319,13 @@ class TestPostgreSQLAdapter:
         pytest.importorskip("psycopg2")
         return PostgreSQLAdapter()
 
-    def test_replace_sql(self, adapter):
-        """insert(replace=True) writes an upsert on the primary key."""
-        command, clause = adapter.replace_sql(["id"], ["name"])
-        assert command == "INSERT"
-        assert clause == ' ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name"'
+    def test_replace_source_table(self, adapter):
+        """A replacing insert from a query copies the rows to a table in the session schema."""
+        name = adapter.replace_source_table("lab")
+        assert name == 'pg_temp."_dj_replace_source"'
+        assert adapter.create_temporary_table_sql(name, "SELECT 1") == f"CREATE TEMPORARY TABLE {name} AS SELECT 1"
+        assert adapter.drop_temporary_table_sql(name) == f"DROP TABLE IF EXISTS {name}"
+        assert adapter.supports_savepoints
 
     def test_default_port(self, adapter):
         """Test PostgreSQL default port is 5432."""

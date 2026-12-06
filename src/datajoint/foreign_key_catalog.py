@@ -16,7 +16,7 @@ write they guard, so a refused write leaves an open transaction usable:
   refers to a parent row that does not exist. A row whose foreign-key
   attributes include a NULL is not checked, as on the servers.
 - ``insert(replace=True)`` raises ``IntegrityError`` when rows elsewhere refer
-  to a row it would replace, as MySQL's ``REPLACE`` does.
+  to a row it would replace, as the servers' foreign keys refuse its delete.
 - ``delete_quick`` raises ``IntegrityError`` when rows elsewhere refer to the
   rows it would remove. ``delete`` removes the referring rows first, so its
   cascade passes the check.
@@ -280,8 +280,9 @@ def check_replace_rows(table, rows: list[dict[str, Any]]) -> None:
     """
     Raise if rows elsewhere refer to a row that ``insert(replace=True)`` would replace.
 
-    MySQL's ``REPLACE`` removes the old row before writing the new one, so it fails
-    when the old row is referenced; the in-memory backend refuses the same writes.
+    A replacing insert deletes the old row before writing the new one, which the
+    servers' foreign keys refuse when the old row is referenced; the in-memory
+    backend refuses the same writes.
 
     Parameters
     ----------

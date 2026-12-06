@@ -833,9 +833,13 @@ class MySQLAdapter(DatabaseAdapter):
         quoted_pk = self.quote_identifier(primary_key[0])
         return f" ON DUPLICATE KEY UPDATE {quoted_pk}={full_table_name}.{quoted_pk}"
 
-    def replace_sql(self, primary_key: list[str], columns: list[str]) -> tuple[str, str]:
-        """MySQL's ``REPLACE``, which deletes the existing row and inserts the new one."""
-        return "REPLACE", ""
+    def replace_source_table(self, schema_name: str) -> str:
+        """A temporary table in the schema inserted into, since a connection need not select a database."""
+        return f"{self.quote_identifier(schema_name)}.{self.quote_identifier('_dj_replace_source')}"
+
+    def drop_temporary_table_sql(self, name: str) -> str:
+        """``DROP TEMPORARY TABLE``, which never drops a permanent table nor commits the open transaction."""
+        return f"DROP TEMPORARY TABLE IF EXISTS {name}"
 
     # =========================================================================
     # Introspection
