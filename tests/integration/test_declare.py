@@ -532,9 +532,30 @@ def test_reference_to_a_table_without_a_primary_key_is_refused(connection_by_bac
 
         for definition in ("-> Settings\nrun : int32", "run : int32\n---\n-> [nullable] Settings"):
             run = type("Run", (dj.Entry,), {"definition": definition})
-            with pytest.raises(dj.DataJointError, match="Settings declares no primary key"):
+            with pytest.raises(dj.DataJointError, match="declares no primary key") as error:
                 schema(run, context={"Settings": Settings})
+            message = str(error.value)
+            assert "#settings" in message
+            assert "  " not in message
         assert "run" not in schema.list_tables()
+
+        # A part of a master without a declared primary key names the master's table, not "master".
+        class Single(dj.Lookup):
+            definition = """
+            ---
+            value : int32
+            """
+
+            class Item(dj.Part):
+                definition = """
+                -> master
+                item : int32
+                """
+
+        with pytest.raises(dj.DataJointError, match="declares no primary key") as error:
+            schema(Single, context={})
+        assert "#single" in str(error.value)
+        assert "#single__item" not in schema.list_tables()
     finally:
         schema.drop(prompt=False)
 

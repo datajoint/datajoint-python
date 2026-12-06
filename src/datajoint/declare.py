@@ -569,8 +569,8 @@ def compile_foreign_key(
     # (`_singleton`) is hidden: there is nothing for a reference to inherit.
     if not ref.primary_key:
         raise DataJointError(
-            f'Cannot declare the reference "{line.strip()}": {result.ref_table} declares no primary key, '
-            "so there are no attributes to inherit."
+            f'Cannot declare the reference "{line.strip()}": the referenced table {ref.support[0]} '
+            "declares no primary key, so there are no attributes to inherit."
         )
 
     # declare new foreign key attributes
