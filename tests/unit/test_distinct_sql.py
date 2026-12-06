@@ -42,7 +42,7 @@ def make_table(connection, name, primary_key, secondary, lineage):
 @pytest.fixture(params=BACKENDS)
 def tables(request):
     adapters = importlib.import_module("datajoint.adapters")
-    connection = SimpleNamespace(adapter=adapters.get_adapter(request.param))
+    connection = SimpleNamespace(adapter=adapters.get_adapter(request.param), _config={"prune_subqueries": True})
     lineage = {"parent_id": "s.parent.parent_id", "child_id": "s.child.child_id", "tag": "s.tag.tag"}
     parent = make_table(connection, "parent", ["parent_id"], ["label"], lineage)
     child = make_table(connection, "child", ["parent_id", "child_id"], ["kind"], lineage)

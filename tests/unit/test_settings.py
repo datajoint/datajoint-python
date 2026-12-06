@@ -347,6 +347,7 @@ ENV_PRECEDENCE_CASES = {
     "provenance.source": ("DJ_PROVENANCE_SOURCE", '{"system": "env"}', {"system": "file"}),
     "loglevel": ("DJ_LOG_LEVEL", "DEBUG", "ERROR"),
     "safemode": ("DJ_SAFEMODE", "false", True),
+    "prune_subqueries": ("DJ_PRUNE_SUBQUERIES", "false", True),
     "ignore_config_file": ("DJ_IGNORE_CONFIG_FILE", "true", False),
     "query_cache": ("DJ_QUERY_CACHE", "/env/cache", "/file/cache"),
     "download_path": ("DJ_DOWNLOAD_PATH", "/env/downloads", "/file/downloads"),
