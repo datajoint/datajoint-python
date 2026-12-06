@@ -371,10 +371,13 @@ class DatabaseSettings(BaseSettings):
     host: str = Field(default="localhost", validation_alias="DJ_HOST")
     user: str | None = Field(default=None, validation_alias="DJ_USER")
     password: SecretStr | None = Field(default=None, validation_alias="DJ_PASS")
-    backend: Literal["mysql", "postgresql"] = Field(
+    backend: Literal["mysql", "postgresql", "duckdb"] = Field(
         default="mysql",
         validation_alias="DJ_BACKEND",
-        description="Database backend: 'mysql' or 'postgresql'",
+        description=(
+            "Database backend: 'mysql', 'postgresql', or 'duckdb' (an in-memory database inside the "
+            "process, which uses no host, port, user, password, use_tls, name, or reconnect setting)"
+        ),
     )
     port: int | None = Field(default=None, validation_alias="DJ_PORT")
     name: str | None = Field(
@@ -399,7 +402,7 @@ class DatabaseSettings(BaseSettings):
     @model_validator(mode="after")
     def set_default_port_from_backend(self) -> "DatabaseSettings":
         """Set default port based on backend if not explicitly provided."""
-        if self.port is None:
+        if self.port is None and self.backend != "duckdb":  # an in-memory database has no port
             self.port = 5432 if self.backend == "postgresql" else 3306
         return self
 

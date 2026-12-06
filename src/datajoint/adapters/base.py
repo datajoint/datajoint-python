@@ -269,9 +269,58 @@ class DatabaseAdapter(ABC):
         Returns
         -------
         str
-            Backend name: 'mysql' or 'postgresql'.
+            Backend name: 'mysql', 'postgresql', or 'duckdb'.
         """
         ...
+
+    @property
+    def connects_to_server(self) -> bool:
+        """
+        Whether the backend is a database server reached with credentials.
+
+        True for MySQL and PostgreSQL. False for the in-memory backend, whose
+        database lives in the process: it takes no host, user, or password, and
+        a closed connection cannot be reopened.
+
+        Returns
+        -------
+        bool
+            True for server backends.
+        """
+        return True
+
+    @property
+    def records_foreign_keys(self) -> bool:
+        """
+        Whether DataJoint records and checks foreign keys itself.
+
+        False for MySQL and PostgreSQL, which declare and enforce them. True for
+        the in-memory backend, whose engine cannot serve foreign keys across
+        schemas or cascading deletes: DataJoint keeps the foreign keys in a
+        hidden table and checks them on insert, update, delete, and drop (see
+        ``datajoint.foreign_key_catalog``).
+
+        Returns
+        -------
+        bool
+            False for server backends.
+        """
+        return False
+
+    def validate_schema_name(self, schema_name: str) -> None:
+        """
+        Raise if the backend cannot hold a schema of this name.
+
+        Parameters
+        ----------
+        schema_name : str
+            Name of the schema to activate.
+
+        Raises
+        ------
+        DataJointError
+            If the name is reserved by the backend. The servers reserve none.
+        """
 
     @abstractmethod
     def get_cursor(self, connection: Any, as_dict: bool = False) -> Any:
@@ -643,6 +692,22 @@ class DatabaseAdapter(ABC):
             If the backend cannot convert an attribute to its new type.
         """
         ...
+
+    def add_column_clause(self, column_sql: str) -> str:
+        """
+        The ALTER TABLE clause that adds a column.
+
+        Parameters
+        ----------
+        column_sql : str
+            The compiled column declaration (``format_column_definition``).
+
+        Returns
+        -------
+        str
+            ``ADD COLUMN`` followed by the declaration.
+        """
+        return f"ADD COLUMN {column_sql}"
 
     @abstractmethod
     def add_comment_sql(

@@ -118,6 +118,21 @@ def conn(
     return conn.connection
 
 
+def _refuse_server_arguments(**arguments) -> None:
+    """
+    Raise if a server argument is passed for the in-memory backend.
+
+    spec decision 2, not final: server settings from the configuration are
+    ignored, but an argument passed explicitly has no effect and is a mistake.
+    """
+    given = [name for name, value in arguments.items() if value is not None]
+    if given:
+        raise errors.DataJointError(
+            f"The in-memory backend (database.backend = 'duckdb') takes no {', '.join(given)}: "
+            "its database lives in this process and needs no server or credentials."
+        )
+
+
 def _warn_if_mariadb(version_str: str) -> None:
     """Emit a UserWarning if `version_str` looks like MariaDB. No-op for MySQL."""
     if "MariaDB" in version_str:
@@ -189,14 +204,19 @@ class Connection:
     Catalogues schemas, tables, and their dependencies (foreign keys).
     Most parameters should be set in the configuration file.
 
+    With the in-memory backend (``backend="duckdb"``), the connection opens a new,
+    empty database in memory and takes no ``host``, ``user``, ``password``,
+    ``port``, or ``use_tls``; passing one raises. Closing the connection discards
+    the database, and it cannot be reopened.
+
     Parameters
     ----------
-    host : str
-        Hostname, may include port as ``hostname:port``.
-    user : str
-        Database username.
-    password : str
-        Database password.
+    host : str, optional
+        Hostname, may include port as ``hostname:port``. Required for a server backend.
+    user : str, optional
+        Database username. Required for a server backend.
+    password : str, optional
+        Database password. Required for a server backend.
     port : int, optional
         Port number. Overridden if specified in host.
     use_tls : bool or dict, optional
@@ -220,9 +240,9 @@ class Connection:
 
     def __init__(
         self,
-        host: str,
-        user: str,
-        password: str,
+        host: str | None = None,
+        user: str | None = None,
+        password: str | None = None,
         port: int | None = None,
         use_tls: bool | dict | None = None,
         *,
@@ -232,6 +252,33 @@ class Connection:
     ) -> None:
         # Config reference — use override if provided, else global config
         self._config = config_override if config_override is not None else config
+
+        # Select adapter: explicit backend > config backend
+        if backend is None:
+            backend = self._config["database.backend"]
+        self.adapter = get_adapter(backend)
+        self._conn = None
+        self._query_cache = None
+        self._is_closed = True  # Mark as closed until connect() succeeds
+        self._in_transaction = False
+
+        if not self.adapter.connects_to_server:
+            # spec decisions 2 and 3, not final: an in-memory database takes no server
+            # arguments, and ignores the server settings in the configuration.
+            _refuse_server_arguments(host=host, user=user, password=password, port=port, use_tls=use_tls)
+            # The object identifies the database, so two in-memory connections never compare equal
+            self.conn_info = dict(host=None, port=None, user=None, passwd=None, database_name=None, in_memory=id(self))
+            self._set_use_tls(False)
+            self.connect()
+            logger.info(f"DataJoint {__version__} opened an in-memory database ({self.adapter.backend})")
+            self.connection_id = self.adapter.get_connection_id(self._conn)
+            self.schemas = dict()
+            self.dependencies = Dependencies(self)
+            return
+
+        missing = [name for name, value in (("host", host), ("user", user), ("password", password)) if value is None]
+        if missing:
+            raise errors.DataJointError(f"Connecting to a {self.adapter.backend} server requires {', '.join(missing)}.")
 
         if ":" in host:
             # the port in the hostname overrides the port argument
@@ -245,14 +292,6 @@ class Connection:
         if use_tls is None:
             use_tls = self._config["database.use_tls"]
         self._set_use_tls(use_tls)
-        self._conn = None
-        self._query_cache = None
-        self._is_closed = True  # Mark as closed until connect() succeeds
-
-        # Select adapter: explicit backend > config backend
-        if backend is None:
-            backend = self._config["database.backend"]
-        self.adapter = get_adapter(backend)
 
         if database_name and self.adapter.backend == "mysql":
             warnings.warn(
@@ -288,6 +327,8 @@ class Connection:
 
     def __repr__(self):
         connected = "connected" if self.is_connected else "disconnected"
+        if not self.adapter.connects_to_server:
+            return f"DataJoint in-memory database ({'open' if connected == 'connected' else 'closed'})"
         user = self.conn_info["user"]
         host = self.conn_info["host"]
         port = self.conn_info["port"]
@@ -342,6 +383,9 @@ class Connection:
 
     def connect(self) -> None:
         """Establish or re-establish connection to the database server."""
+        if not self.adapter.connects_to_server and self._conn is not None:
+            # spec decision 4, not final: reconnecting would open a new, empty database
+            raise errors.DataJointError("An in-memory database cannot be reopened; its contents are gone once closed.")
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", ".*deprecated.*")
             # With use_tls=None, the adapter uses TLS if the server supports it and
@@ -528,6 +572,9 @@ class Connection:
         logger.debug("Executing SQL:" + query[:query_log_max_length])
         try:
             if self._is_closed:
+                if not self.adapter.connects_to_server:
+                    # spec decision 4, not final: no reconnection
+                    raise errors.DataJointError("The in-memory database was closed; its contents are gone.")
                 # Closed by close(), or found dead by is_connected. The PostgreSQL
                 # client refuses even to open a cursor on a closed connection.
                 raise errors.LostConnectionError("The connection is closed.")

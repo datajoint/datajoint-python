@@ -7,16 +7,18 @@ This module provides the adapter factory function and exports all adapters.
 from __future__ import annotations
 
 from .base import DatabaseAdapter
+from .duckdb import DuckDBAdapter
 from .mysql import MySQLAdapter
 from .postgres import PostgreSQLAdapter
 
-__all__ = ["DatabaseAdapter", "MySQLAdapter", "PostgreSQLAdapter", "get_adapter"]
+__all__ = ["DatabaseAdapter", "DuckDBAdapter", "MySQLAdapter", "PostgreSQLAdapter", "get_adapter"]
 
 # Adapter registry mapping backend names to adapter classes
 ADAPTERS: dict[str, type[DatabaseAdapter]] = {
     "mysql": MySQLAdapter,
     "postgresql": PostgreSQLAdapter,
     "postgres": PostgreSQLAdapter,  # Alias for postgresql
+    "duckdb": DuckDBAdapter,  # In-memory backend; imports duckdb when instantiated
 }
 
 
@@ -27,7 +29,7 @@ def get_adapter(backend: str) -> DatabaseAdapter:
     Parameters
     ----------
     backend : str
-        Backend name: 'mysql', 'postgresql', or 'postgres'.
+        Backend name: 'mysql', 'postgresql' (or 'postgres'), or 'duckdb'.
 
     Returns
     -------
@@ -38,6 +40,8 @@ def get_adapter(backend: str) -> DatabaseAdapter:
     ------
     ValueError
         If the backend is not supported.
+    DataJointError
+        If the backend is 'duckdb' and DuckDB is not installed.
 
     Examples
     --------
