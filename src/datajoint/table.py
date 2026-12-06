@@ -2,6 +2,7 @@ import collections
 import contextlib
 import copy
 import csv
+import datetime
 import inspect
 import itertools
 import json
@@ -15,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas
 
-from . import provenance
+from . import foreign_key_catalog, provenance
 from .condition import make_condition
 from .declare import alter, declare, parse_foreign_key_reference
 from .dependencies import extract_master
@@ -153,6 +154,8 @@ class Table(QueryExpression):
         """
         if self.connection.in_transaction:
             raise DataJointError("Cannot declare new tables inside a transaction, e.g. from inside a populate/make call")
+        if self.connection.adapter.records_foreign_keys:
+            foreign_key_catalog.clear_cache(self.connection)
         # Validate class name #1150
         class_name = self.class_name
         if "_" in class_name:
@@ -175,6 +178,10 @@ class Table(QueryExpression):
         self._declare_check(primary_key, fk_attribute_map)
 
         sql = _substitute_database(sql, self.database)
+        recorded_foreign_keys = None
+        if self.connection.adapter.records_foreign_keys:
+            # The engine does not enforce these foreign keys; DataJoint records and checks them
+            sql, recorded_foreign_keys = self.connection.adapter.split_foreign_keys(sql)
         try:
             # Execute pre-DDL statements (e.g., CREATE TYPE for PostgreSQL enums)
             for ddl in pre_ddl:
@@ -187,6 +194,8 @@ class Table(QueryExpression):
             # Execute post-DDL statements (e.g., COMMENT ON for PostgreSQL)
             for ddl in post_ddl:
                 self.connection.query(_substitute_database(ddl, self.database))
+            if recorded_foreign_keys is not None:
+                foreign_key_catalog.record(self.connection, self.full_table_name, recorded_foreign_keys)
         except AccessError:
             # Only suppress if table already exists (idempotent declaration)
             # Otherwise raise - user needs to know about permission issues
@@ -388,6 +397,8 @@ class Table(QueryExpression):
                 else:
                     # reset heading
                     self.__class__._heading = Heading(table_info=self.heading.table_info)
+                    if adapter.records_foreign_keys:
+                        foreign_key_catalog.clear_cache(self.connection)  # column types may have changed
                     if prompt:
                         logger.info("Table altered")
 
@@ -613,10 +624,13 @@ class Table(QueryExpression):
         # UPDATE query
         row = [self.__make_placeholder(k, v) for k, v in row.items() if k not in self.primary_key]
         assignments = ",".join(f"{self.adapter.quote_identifier(r[0])}={r[1]}" for r in row)
+        where = make_condition(self, key, set())
+        if self.adapter.records_foreign_keys:
+            foreign_key_catalog.check_update(self, where, {r[0]: (r[1], r[2]) for r in row})
         query = "UPDATE {table} SET {assignments} WHERE {where}".format(
             table=self.full_table_name,
             assignments=assignments,
-            where=make_condition(self, key, set()),
+            where=where,
         )
         self.connection.query(query, args=list(r[2] for r in row if r[2] is not None))
 
@@ -918,7 +932,10 @@ class Table(QueryExpression):
                 duplicate = ""
 
             command = "REPLACE" if replace else "INSERT"
-            query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {rows.make_sql(fields)}{duplicate}"
+            select_sql = rows.make_sql(fields)
+            if self.adapter.records_foreign_keys:
+                foreign_key_catalog.check_insert_query(self, fields, select_sql)
+            query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {select_sql}{duplicate}"
             self.connection.query(query)
             return
 
@@ -954,6 +971,8 @@ class Table(QueryExpression):
         field_list = []
         rows = list(self.__make_row_to_insert(row, field_list, ignore_extra_fields) for row in rows)
         self._attach_provenance(rows, field_list)
+        if rows and self.adapter.records_foreign_keys:
+            foreign_key_catalog.check_insert_rows(self, rows)
         if rows:
             try:
                 # Handle empty field_list (all-defaults insert)
@@ -1114,6 +1133,8 @@ class Table(QueryExpression):
             target = copy.copy(self)
             target._top = None
             return (target & self.keys()).delete_quick(get_count=get_count)
+        if self.adapter.records_foreign_keys:
+            foreign_key_catalog.check_delete(self)
         query = "DELETE FROM " + self.full_table_name + self.where_clause()
         cursor = self.connection.query(query)
         # Use cursor.rowcount (DB-API 2.0 standard, works for both MySQL and PostgreSQL)
@@ -1287,6 +1308,9 @@ class Table(QueryExpression):
         Drops the table without cascading to dependent tables and without user prompt.
         """
         if self.is_declared:
+            if self.adapter.records_foreign_keys:
+                foreign_key_catalog.check_drop_table(self.connection, self.database, self.table_name)
+
             # Clean up lineage entries for this table
             from .lineage import delete_table_lineages
 
@@ -1306,6 +1330,8 @@ class Table(QueryExpression):
 
             query = "DROP TABLE %s" % self.full_table_name
             self.connection.query(query)
+            if adapter.records_foreign_keys:
+                foreign_key_catalog.forget_table(self.connection, self.database, self.table_name)
             logger.info("Dropped table %s" % self.full_table_name)
 
             # For PostgreSQL, clean up enum types after dropping the table. An enum
@@ -1628,6 +1654,9 @@ class Table(QueryExpression):
                     except (AttributeError, TypeError, ValueError):
                         raise DataJointError(f"badly formed UUID value {value} for attribute `{name}`")
                 value = value.bytes
+            # datetime(n) on a backend that would truncate extra digits: round to n, as the servers do
+            elif isinstance(value, datetime.datetime) and self.adapter.backend == "duckdb":
+                value = _round_datetime(value, attr.original_type)
             # JSON - serialize to string
             elif attr.json:
                 value = json.dumps(value)
@@ -1754,6 +1783,23 @@ class Table(QueryExpression):
         return row_to_insert
 
 
+def _round_datetime(value, declared_type):
+    """
+    Round a datetime to the fractional digits of a ``datetime(n)`` attribute.
+
+    MySQL and PostgreSQL round a value with more digits than the column keeps;
+    DuckDB's TIMESTAMP keeps six and would truncate. A bare ``datetime`` keeps
+    microseconds, as on PostgreSQL.
+    """
+    digits = re.fullmatch(r"datetime\s*\(\s*(\d)\s*\)", declared_type or "")
+    if digits is None or int(digits[1]) >= 6:
+        return value
+    unit = 10 ** (6 - int(digits[1]))
+    remainder = value.microsecond % unit
+    value = value - datetime.timedelta(microseconds=remainder)
+    return value + datetime.timedelta(microseconds=unit) if 2 * remainder >= unit else value
+
+
 def _cancel_interrupted_transaction(conn):
     """
     Roll back the transaction that ``delete()`` opened, after an interruption.
@@ -1777,7 +1823,18 @@ def _discard_transaction(conn):
 
     Without the reset, the next query would reconnect and then fail with
     "Connection was lost during a transaction".
+
+    An in-memory database is not closed, which would discard all of it: the
+    transaction is rolled back instead.
     """
+    if not conn.adapter.connects_to_server:
+        try:
+            conn.query(conn.adapter.rollback_sql())
+        except Exception as error:
+            logger.debug(f"Rolling back failed ({error!r}).")
+        finally:
+            conn._in_transaction = False
+        return
     try:
         conn.close()
     except Exception as error:

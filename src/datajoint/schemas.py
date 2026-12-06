@@ -14,6 +14,7 @@ import types
 import warnings
 from typing import TYPE_CHECKING, Any
 
+from . import foreign_key_catalog
 from .errors import AccessError, DataJointError
 from .instance import _get_singleton_connection
 
@@ -180,6 +181,7 @@ class _Schema:
                 DeprecationWarning,
                 stacklevel=2,
             )
+        self.connection.adapter.validate_schema_name(schema_name)
         self.database = schema_name
         if create_schema is not None:
             self.create_schema = create_schema
@@ -421,9 +423,14 @@ class _Schema:
             logger.info("Schema named `{database}` does not exist. Doing nothing.".format(database=self.database))
         elif not prompt or user_choice("Proceed to delete entire schema `%s`?" % self.database, default="no") == "yes":
             logger.debug("Dropping `{database}`.".format(database=self.database))
+            records_foreign_keys = self.connection.adapter.records_foreign_keys
+            if records_foreign_keys:
+                foreign_key_catalog.check_drop_schema(self.connection, self.database)
             try:
                 drop_sql = self.connection.adapter.drop_schema_sql(self.database)
                 self.connection.query(drop_sql)
+                if records_foreign_keys:
+                    foreign_key_catalog.forget_schema(self.connection, self.database)
                 logger.debug("Schema `{database}` was dropped successfully.".format(database=self.database))
             except AccessError:
                 raise AccessError(
