@@ -265,15 +265,11 @@ def assert_join_compatibility(
     With semantic_check=False:
         All namesake attributes are matched (natural join behavior).
     """
-    from .expression import QueryExpression, U
+    from .expression import QueryExpression
 
     for rel in (expr1, expr2):
-        if not isinstance(rel, (U, QueryExpression)):
+        if not isinstance(rel, QueryExpression):
             raise DataJointError("Object %r is not a QueryExpression and cannot be joined." % rel)
-
-    # dj.U is always compatible (it represents all possible lineages)
-    if isinstance(expr1, U) or isinstance(expr2, U):
-        return
 
     # Check that both expressions use the same connection
     if expr1.connection is not expr2.connection:
