@@ -322,7 +322,18 @@ def test_top_orders_by_unhidden_attribute(populated):
     assert top.to_arrays("rec_id").tolist() == [3, 4]
 
 
-@pytest.mark.parametrize("entry", ["_job_version", "_job_version DESC", "`_job_version` ASC", '"_job_version"'])
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "_job_version",
+        "_job_version DESC",
+        "`_job_version` ASC",
+        '"_job_version"',
+        "(_job_version)",
+        "_job_version=_job_version DESC",
+        "analysis._job_version",
+    ],
+)
 def test_order_by_on_a_hidden_attribute_raises(populated, entry):
     Analysis, Recording = populated["Analysis"], populated["Recording"]
     match = r'order_by names hidden attribute `_job_version`\. Order Analysis\.unhide\("_job_version"\)'
@@ -340,6 +351,18 @@ def test_order_by_on_a_hidden_attribute_raises(populated, entry):
         (Analysis * Recording).to_dicts(order_by=entry)
     # ordering the unhidden table is allowed
     assert Analysis.unhide("_job_version").to_arrays("rec_id", order_by="_job_version DESC, rec_id").tolist() == [3, 4, 1, 2]
+
+
+def test_order_by_on_a_hidden_attribute_through_a_projection_raises(populated):
+    Analysis = populated["Analysis"]
+    match = r"order_by names hidden attribute `_job_version`\. Unhide it on its table first"
+    with pytest.raises(DataJointError, match=match):
+        Analysis.proj("score").to_dicts(order_by="_job_version DESC, rec_id")
+    with pytest.raises(DataJointError, match=match):
+        (dj.U("rec_id") & Analysis).to_dicts(order_by="_job_version")
+    # a projection of the unhidden table may order by it
+    unhidden = Analysis.unhide("_job_version").proj("_job_version")
+    assert [r["rec_id"] for r in unhidden.to_dicts(order_by="_job_version DESC, rec_id")] == [3, 4, 1, 2]
 
 
 def test_json_path_on_unhidden_prov(populated):
@@ -598,6 +621,23 @@ def test_insert_refuses_unknown_attributes(populated):
     assert len(Subject()) == 0
     Subject.insert(rows, ignore_extra_fields=True)
     assert len(Subject()) == 2
+
+
+def test_insert_reads_the_heading_names_once(populated, monkeypatch):
+    Subject = populated["Subject"]
+    heading_class = type(Subject.heading)
+    calls = []
+    original = heading_class.names
+
+    def counting_names(self):
+        calls.append(1)
+        return original.fget(self)
+
+    monkeypatch.setattr(heading_class, "names", property(counting_names))
+    Subject.insert({"subject_id": i, "species": "mouse"} for i in range(1, 51))
+    assert len(Subject()) == 50
+    # the field checks share one name set instead of rebuilding it for every row
+    assert len(calls) < 5
 
 
 def test_job_metadata_cannot_be_inserted(populated):

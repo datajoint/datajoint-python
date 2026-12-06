@@ -1141,7 +1141,8 @@ class Table(QueryExpression):
         """
         # collects the field list from first row (passed by reference)
         field_list = []
-        rows = list(self.__make_row_to_insert(row, field_list, ignore_extra_fields) for row in rows)
+        heading_names = frozenset(self.heading.names)  # built once, not once per field of every row
+        rows = list(self.__make_row_to_insert(row, field_list, ignore_extra_fields, heading_names) for row in rows)
         self._attach_provenance(rows, field_list)
         if rows:
             try:
@@ -1844,7 +1845,7 @@ class Table(QueryExpression):
 
         return name, placeholder, value
 
-    def __make_row_to_insert(self, row, field_list, ignore_extra_fields):
+    def __make_row_to_insert(self, row, field_list, ignore_extra_fields, heading_names=None):
         """
         Helper function for insert and update.
 
@@ -1856,6 +1857,8 @@ class Table(QueryExpression):
             List to be populated with field names from the first row.
         ignore_extra_fields : bool
             If True, ignore fields not in the heading.
+        heading_names : frozenset, optional
+            The heading's attribute names, computed once by the caller for all rows.
 
         Returns
         -------
@@ -1872,17 +1875,18 @@ class Table(QueryExpression):
             fields : list
                 Field names of a tuple.
             """
+            names = heading_names if heading_names is not None else frozenset(self.heading.names)
             if not ignore_extra_fields:
                 hidden = next((f for f in fields if self._is_hidden_column(f)), None)
                 if hidden is not None:
                     raise self._hidden_attribute_error(hidden, "insert")
-                unknown = next((f for f in fields if f not in self.heading), None)
+                unknown = next((f for f in fields if f not in names), None)
                 if unknown is not None:
                     raise DataJointError(
                         f"`{unknown}` is not an attribute of {self.class_name}. To leave it out of "
                         "an insert, set ignore_extra_fields=True."
                     )
-            if field_list and set(field_list) != set(fields).intersection(self.heading.names):
+            if field_list and set(field_list) != names.intersection(fields):
                 raise DataJointError("Attempt to insert rows with different fields.")
 
         # Convert row to dict for object attribute processing

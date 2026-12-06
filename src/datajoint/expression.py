@@ -277,17 +277,19 @@ class QueryExpression:
 
         The column is in the database but not in the heading, so ordering by it
         would read an attribute that the expression does not show. The table's
-        ``unhide()`` makes it visible.
+        ``unhide()`` makes it visible. The name is found anywhere in an entry:
+        bare, quoted, qualified by the table name, or inside an SQL expression.
         """
         hidden = self._hidden_columns
         if not hidden or not order_by:
             return
         if isinstance(order_by, str):
             order_by = [order_by]
-        for term in (t for entry in order_by for t in entry.split(",")):
-            words = term.split()
-            name = words[0].strip('`"') if words else ""
-            if name in hidden and name not in self.heading.names:
+        visible = set(self.heading.names)
+        for name in sorted(hidden - visible):
+            # a hidden name anywhere in an entry, bare, quoted, qualified or inside an expression
+            pattern = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+            if any(isinstance(entry, str) and pattern.search(entry) for entry in order_by):
                 advice = (
                     f'Order {self.class_name}.unhide("{name}") instead.'
                     if hasattr(self, "class_name")
@@ -940,7 +942,7 @@ class QueryExpression:
             DeprecationWarning,
             stacklevel=2,
         )
-        self._refuse_hidden_order_by(order_by)  # checked before a projection drops the hidden columns
+        self._refuse_hidden_order_by(order_by)  # checked here so the message names this class
 
         # Handle format='frame' -> to_pandas()
         if format == "frame":
@@ -1334,7 +1336,7 @@ class QueryExpression:
         list[dict]
             List of dictionaries containing only primary key columns.
         """
-        self._refuse_hidden_order_by(order_by)  # checked before the projection drops the hidden columns
+        self._refuse_hidden_order_by(order_by)  # checked here so the message names this class
         return self.proj().to_dicts(order_by=order_by, limit=limit, offset=offset)
 
     def head(self, limit=25):
