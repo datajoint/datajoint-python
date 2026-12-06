@@ -178,7 +178,6 @@ def test_unhide_keeps_the_restriction(populated):
         (("score",), "visible attribute"),
         (("nope",), "no such attribute"),
         (("_nope",), "no such attribute"),
-        (("_job_version", "_job_version"), "named twice"),
     ],
 )
 def test_unhide_refuses_names_that_are_not_hidden(populated, names, match):
@@ -186,9 +185,22 @@ def test_unhide_refuses_names_that_are_not_hidden(populated, names, match):
         populated["Analysis"].unhide(*names)
 
 
-def test_unhide_refuses_an_unhidden_name(populated):
-    with pytest.raises(DataJointError, match="already unhidden"):
-        populated["Analysis"].unhide("_job_version").unhide("_job_version")
+def test_unhide_of_an_unhidden_or_repeated_name_changes_nothing(populated):
+    Analysis = populated["Analysis"]
+    once = Analysis.unhide("_job_version")
+    for again in (
+        once.unhide("_job_version"),
+        Analysis.unhide("_job_version", "_job_version"),
+        once.unhide("_job_version", "_job_version"),
+    ):
+        assert isinstance(again, Analysis)
+        assert again.heading.names == once.heading.names
+        assert again.to_dicts(order_by="rec_id") == once.to_dicts(order_by="rec_id")
+    # unhiding the rest after one is unhidden shows them all, the first one included
+    assert Analysis.unhide("_job_version").unhide().heading.names == Analysis.unhide().heading.names
+    assert once.unhide("_job_version", "_job_duration").heading.names == (
+        Analysis.unhide("_job_version", "_job_duration").heading.names
+    )
 
 
 def test_unhide_without_hidden_attributes_is_an_equal_copy(populated):
@@ -308,6 +320,26 @@ def test_top_orders_by_unhidden_attribute(populated):
     top = Analysis.unhide("_job_version") & dj.Top(2, order_by=["_job_version DESC", "rec_id"])
     assert isinstance(top, Analysis)
     assert top.to_arrays("rec_id").tolist() == [3, 4]
+
+
+@pytest.mark.parametrize("entry", ["_job_version", "_job_version DESC", "`_job_version` ASC", '"_job_version"'])
+def test_order_by_on_a_hidden_attribute_raises(populated, entry):
+    Analysis, Recording = populated["Analysis"], populated["Recording"]
+    match = r'order_by names hidden attribute `_job_version`\. Order Analysis\.unhide\("_job_version"\)'
+    with pytest.raises(DataJointError, match=match):
+        Analysis.to_dicts(order_by=entry)
+    with pytest.raises(DataJointError, match=match):
+        Analysis & dj.Top(2, order_by=["rec_id", entry])
+    with pytest.raises(DataJointError, match=match):
+        (Analysis & "rec_id > 1").to_arrays("rec_id", order_by=entry)
+    with pytest.raises(DataJointError, match=match):
+        Analysis.keys(order_by=f"rec_id, {entry}")
+    with pytest.raises(DataJointError, match=match), pytest.warns(DeprecationWarning):
+        Analysis.fetch("KEY", order_by=entry)
+    with pytest.raises(DataJointError, match="order_by names hidden attribute `_job_version`"):
+        (Analysis * Recording).to_dicts(order_by=entry)
+    # ordering the unhidden table is allowed
+    assert Analysis.unhide("_job_version").to_arrays("rec_id", order_by="_job_version DESC, rec_id").tolist() == [3, 4, 1, 2]
 
 
 def test_json_path_on_unhidden_prov(populated):
@@ -516,6 +548,20 @@ def test_unhidden_restriction_restricts_populate(unhide_schema):
     assert len(Summary.key_source & (Analysis.unhide("_job_version") & {"_job_version": "v2"})) == 2
 
 
+def test_upstream_hidden_names_in_populate_and_projection_are_ignored(unhide_schema):
+    # key_source and projections carry no hidden attribute of an upstream table:
+    # a mapping that names one is ignored, like any key they do not have
+    _, t = unhide_schema
+    Analysis, Summary = t["Analysis"], t["Summary"]
+    Analysis.populate()
+    _set_versions(Analysis(), {1: "v1", 2: "v2", 3: "v1", 4: "v2"})
+    assert len(Analysis.proj() & {"_job_version": "v1"}) == 4
+    assert len(Analysis.proj("score") & {"_job_version": "v1"}) == 4
+    assert len(Summary.key_source & {"_job_version": "v1"}) == 4
+    Summary.populate({"_job_version": "v1"})
+    assert sorted(Summary.to_arrays("rec_id")) == [1, 2, 3, 4]
+
+
 # --- insert and update ------------------------------------------------------------
 
 
@@ -536,6 +582,22 @@ def test_insert_refuses_hidden_attributes(populated):
     assert len(Subject()) == 2
     result = Subject.validate([{"subject_id": 3, "species": "rat", "_prov": {}}])
     assert not result.is_valid and "hidden attribute" in result.errors[0][2]
+
+
+def test_insert_refuses_unknown_attributes(populated):
+    Subject = populated["Subject"]
+    with pytest.raises(DataJointError, match="`age` is not an attribute of Subject"):
+        Subject.insert1({"subject_id": 1, "species": "mouse", "age": 3})
+    # every row is checked, not only the first
+    rows = [{"subject_id": 1, "species": "mouse"}, {"subject_id": 2, "species": "rat", "age": 3}]
+    with pytest.raises(DataJointError, match="`age` is not an attribute of Subject"):
+        Subject.insert(rows)
+    # an underscore name the table does not have is unknown too
+    with pytest.raises(DataJointError, match="`_nope` is not an attribute of Subject"):
+        Subject.insert1({"subject_id": 1, "species": "mouse", "_nope": 3})
+    assert len(Subject()) == 0
+    Subject.insert(rows, ignore_extra_fields=True)
+    assert len(Subject()) == 2
 
 
 def test_job_metadata_cannot_be_inserted(populated):

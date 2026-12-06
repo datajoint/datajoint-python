@@ -271,6 +271,30 @@ class QueryExpression:
         result._heading = self.heading.make_subquery_heading()
         return result
 
+    def _refuse_hidden_order_by(self, order_by):
+        """
+        Raise if an ``order_by`` entry names a hidden column of a table that is not unhidden.
+
+        The column is in the database but not in the heading, so ordering by it
+        would read an attribute that the expression does not show. The table's
+        ``unhide()`` makes it visible.
+        """
+        hidden = self._hidden_columns
+        if not hidden or not order_by:
+            return
+        if isinstance(order_by, str):
+            order_by = [order_by]
+        for term in (t for entry in order_by for t in entry.split(",")):
+            words = term.split()
+            name = words[0].strip('`"') if words else ""
+            if name in hidden and name not in self.heading.names:
+                advice = (
+                    f'Order {self.class_name}.unhide("{name}") instead.'
+                    if hasattr(self, "class_name")
+                    else f'Unhide it on its table first, as in Table.unhide("{name}").'
+                )
+                raise DataJointError(f"order_by names hidden attribute `{name}`. {advice}")
+
     def restrict(self, restriction, semantic_check=True):
         """
         Produces a new expression with the new restriction applied.
@@ -341,6 +365,7 @@ class QueryExpression:
         """
         attributes = _RestrictionAttributes()
         if isinstance(restriction, Top):
+            self._refuse_hidden_order_by(restriction.order_by)
             if self._top is None:
                 # No existing Top — apply new one directly
                 result = copy.copy(self)
@@ -915,6 +940,7 @@ class QueryExpression:
             DeprecationWarning,
             stacklevel=2,
         )
+        self._refuse_hidden_order_by(order_by)  # checked before a projection drops the hidden columns
 
         # Handle format='frame' -> to_pandas()
         if format == "frame":
@@ -1308,6 +1334,7 @@ class QueryExpression:
         list[dict]
             List of dictionaries containing only primary key columns.
         """
+        self._refuse_hidden_order_by(order_by)  # checked before the projection drops the hidden columns
         return self.proj().to_dicts(order_by=order_by, limit=limit, offset=offset)
 
     def head(self, limit=25):

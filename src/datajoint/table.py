@@ -470,8 +470,9 @@ class Table(QueryExpression):
         ------
         DataJointError
             If a name is not a hidden attribute of this table: a visible
-            attribute, an attribute the table does not have, one already
-            unhidden, or a name given twice.
+            attribute or an attribute the table does not have. Naming an
+            attribute that is already unhidden, or naming one twice, is allowed
+            and changes nothing.
 
         Examples
         --------
@@ -485,24 +486,16 @@ class Table(QueryExpression):
         if not names:
             names = hidden
         else:
-            seen = set()
             for name in names:
                 if not isinstance(name, str):
                     raise DataJointError(f"unhide() takes attribute names, not {name!r}.")
-                if name in seen:
-                    raise DataJointError(f"Attribute `{name}` is named twice in unhide().")
-                seen.add(name)
-                if name not in hidden:
-                    if name in heading.names and name.startswith("_"):
-                        reason = "it is already unhidden"
-                    elif name in heading.names:
-                        reason = "it is a visible attribute"
-                    else:
-                        reason = "the table has no such attribute"
-                    raise DataJointError(
-                        f"Cannot unhide `{name}` in {self.class_name}: {reason}. "
-                        f"Hidden attributes: {', '.join(hidden) if hidden else 'none'}."
-                    )
+                if name in hidden or self._is_hidden_column(name):
+                    continue  # hidden, or already unhidden: unhiding it again changes nothing
+                reason = "it is a visible attribute" if name in heading.names else "the table has no such attribute"
+                raise DataJointError(
+                    f"Cannot unhide `{name}` in {self.class_name}: {reason}. "
+                    f"Hidden attributes: {', '.join(hidden) if hidden else 'none'}."
+                )
         unhidden = copy.copy(heading)
         unhidden._attributes = {
             name: attr._replace(is_hidden=False) if name in names else attr for name, attr in heading._attributes.items()
@@ -1883,12 +1876,13 @@ class Table(QueryExpression):
                 hidden = next((f for f in fields if self._is_hidden_column(f)), None)
                 if hidden is not None:
                     raise self._hidden_attribute_error(hidden, "insert")
-            if not field_list:
-                if not ignore_extra_fields:
-                    for field in fields:
-                        if field not in self.heading:
-                            raise KeyError("`{0:s}` is not in the table heading".format(field))
-            elif set(field_list) != set(fields).intersection(self.heading.names):
+                unknown = next((f for f in fields if f not in self.heading), None)
+                if unknown is not None:
+                    raise DataJointError(
+                        f"`{unknown}` is not an attribute of {self.class_name}. To leave it out of "
+                        "an insert, set ignore_extra_fields=True."
+                    )
+            if field_list and set(field_list) != set(fields).intersection(self.heading.names):
                 raise DataJointError("Attempt to insert rows with different fields.")
 
         # Convert row to dict for object attribute processing
