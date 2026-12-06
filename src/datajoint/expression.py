@@ -1560,6 +1560,8 @@ class U:
     >>> dj.U('contrast', 'brightness') & stimulus
 
     This yields all unique combinations of contrast and brightness in ``stimulus``.
+    Each attribute must be in the heading of ``stimulus``; otherwise a
+    ``DataJointError`` names the attributes that are not.
 
     **Aggregation** - Summary calculations over an entire set:
 
@@ -1594,6 +1596,12 @@ class U:
             other = other()  # instantiate if a class
         if not isinstance(other, QueryExpression):
             raise DataJointError("Set U can only be restricted with a QueryExpression.")
+        missing = [attr for attr in self.primary_key if attr not in other.heading.names]
+        if missing:
+            raise DataJointError(
+                f"Cannot restrict dj.U({', '.join(map(repr, self.primary_key))}) by the expression: "
+                f"attributes {missing} are not in its heading."
+            )
         if other._top is not None:
             other = other.make_subquery()  # apply the limit before DISTINCT
         keyed = other._built_from_keyed_tables()
