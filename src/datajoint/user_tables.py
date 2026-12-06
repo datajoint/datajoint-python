@@ -321,8 +321,8 @@ class Part(UserTable, metaclass=PartMeta):
             ranked = sorted(routes, key=lambda r: (r[0]["nullable"], r[0]["parent"] != master, renamed(r[0])))
             expected = ranked[0][1]
             for fk, route in routes:
-                if direct and fk["parent"] != master and not renamed(fk):
-                    continue  # a part that names its master directly may also reference its siblings
+                if direct and fk["parent"] != master and not renamed(fk) and route is not None and route[0] != master:
+                    continue  # beside -> master, a part may reference a sibling whose route gives a part as anchor
                 if route != expected:
                     target = (
                         f"its master {master}"
@@ -334,8 +334,9 @@ class Part(UserTable, metaclass=PartMeta):
                         f"through {_describe_route(route, master)}: every foreign key of a part to its master or to the "
                         f"master's other parts must reach the master by the same route, here "
                         f"{_describe_route(expected, master)}. A part row may reference only rows of its own entity "
-                        f"instance. A part that references its master directly (-> master) may also reference the "
-                        f"master's other parts under their own attribute names. To relate a row of the master to "
+                        f"instance. A part that references its master directly (-> master) may also reference, "
+                        f"under their own attribute names, the master's other parts that reach the master through a part "
+                        f"that holds the master's key among its secondary attributes. To relate a row of the master to "
                         f"another row of the master table, declare the reference in a table downstream of the master."
                     )
 

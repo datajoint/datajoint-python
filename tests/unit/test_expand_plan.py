@@ -441,6 +441,35 @@ def test_part_naming_two_master_rows():
             )
 
 
+def test_sibling_with_master_anchor_beside_direct_reference_is_stray():
+    """
+    G8 beside -> master: a part references its master directly and a sibling that maps the master's key elsewhere.
+
+    The sibling's route gives the master as the anchor, under ``m_id``, so the
+    reference disagrees with the direct one: it is stray, as for a part declared
+    before DataJoint 2.4, and "cascade" refuses it.
+    """
+    schema = Schema(
+        [
+            TableSpec("session", ("session_id",)),
+            TableSpec("session__alias", ("m_id", "alias_id"), master="session"),
+            TableSpec("session__bad", ("session_id", "m_id", "alias_id"), master="session"),
+        ],
+        [
+            FK("session__alias", "session", {"m_id": "session_id"}),
+            FK("session__bad", "session", {"session_id": "session_id"}),
+            FK("session__bad", "session__alias", {"m_id": "m_id", "alias_id": "alias_id"}),
+        ],
+    )
+    ts = traversal_schema(schema)
+    (stray,) = ts.stray
+    assert (stray.child, stray.parent) == ("session__bad", "session__alias")
+    assert not ts.is_free(stray) and not schema.is_free(FK("session__bad", "session__alias", dict(stray.attr_map)))
+    seed = Cond("session", (repr(Condition("dict", "session_id", 2)),), frozenset({"session_id"}), True)
+    with pytest.raises(DataJointError, match="cascade"):
+        plan(ts, {"session": seed}, "down", "cascade")
+
+
 def test_enforce_and_ignore_follow_foreign_keys_only():
     ts = traversal_schema(g1_schema())
     seed = cond("session__trial", "trial_id=2", {"trial_id"})

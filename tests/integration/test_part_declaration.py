@@ -4,8 +4,8 @@ Rules checked when a part table is declared.
 A part belongs to its master through a chain of required foreign keys; every
 foreign key inside a master-part group gives the part the same route to its master
 (its anchor and anchor attributes), so it stays inside one entity instance, except
-that a part referencing its master directly may also reference other parts of its
-master under their own attribute names; and the graph of master-part groups stays
+that a part referencing its master directly may also reference, under their own
+attribute names, other parts whose route gives a part as the anchor; and the graph of master-part groups stays
 acyclic. A declaration that breaks a rule is refused before the part is created.
 """
 
@@ -246,6 +246,40 @@ def test_renamed_reference_to_sibling_beside_master_is_refused(schema_by_backend
     assert "next_segment" in message and "here session_id" in message
     assert "references its master directly (-> master)" in message
     assert "session__pair" not in _tables(schema)
+
+
+def test_sibling_with_master_anchor_beside_master_is_refused(schema_by_backend):
+    """
+    Beside -> master, a reference to a sibling that maps the master's key onto another attribute is refused.
+
+    Session.Alias carries the session's key as m_id; Bad would reach the
+    master through Alias under m_id and directly under session_id: two
+    chains that disagree.
+    """
+    schema = schema_by_backend
+    with pytest.raises(DataJointError, match="another part of its master") as excinfo:
+
+        @schema
+        class Session(dj.Entry):
+            definition = """
+            session_id : int32
+            """
+
+            class Alias(dj.Part):
+                definition = """
+                -> master.proj(m_id="session_id")
+                alias_id : int32
+                """
+
+            class Bad(dj.Part):
+                definition = """
+                -> master
+                -> master.Alias
+                """
+
+    assert "m_id" in str(excinfo.value)
+    assert "session__alias" in _tables(schema)
+    assert "session__bad" not in _tables(schema)
 
 
 def _both_routes_schema(schema):

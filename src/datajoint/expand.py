@@ -188,11 +188,12 @@ class TraversalSchema:
         another route than the child's anchor, such as a second, renamed
         reference of a part to its master. They link rows of two entity
         instances of the group. Parts declared before DataJoint 2.4 may have
-        them; later declarations are refused. A reference to another part,
-        under that part's attribute names, from a part that also references
-        its master directly is not stray: the part's master is the one it
-        names directly, and that reference is off its route, a step like a
-        foreign key to a table outside the group.
+        them; later declarations are refused. A reference to another part
+        whose route gives a part as the anchor, not the master, under that
+        part's attribute names, from a part that also references its master
+        directly is not stray: the part's master is the one it names directly,
+        and that reference is off its route, a step like a foreign key to a
+        table outside the group.
     """
 
     def __init__(self, tables: Iterable[TableInfo], foreign_keys: Iterable[ForeignKey]) -> None:
@@ -312,10 +313,14 @@ class TraversalSchema:
         """
         True for a foreign key off the route that a part may declare beside a direct reference to its master.
 
-        It references a sibling part under its attribute names.
+        It references, under its attribute names, a sibling part whose route
+        gives a part as the anchor, not the master.
         """
         group = self.group_of[fk.child]
-        return fk.child in self._direct and fk.parent != group and not fk.renamed
+        if fk.child not in self._direct or fk.parent == group or fk.renamed:
+            return False
+        found = anchor_through(fk.parent, fk.attr_map, self.anchor, self.primary_key)
+        return found is not None and found[0] != group
 
     def is_free(self, fk: ForeignKey) -> bool:
         """
