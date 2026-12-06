@@ -112,6 +112,6 @@ def test_interruption_inside_enclosing_transaction_is_left_to_it():
 def test_confirmed_delete_commits():
     table, conn, cascade = _table()
     with mock.patch("builtins.input", return_value="yes"):
-        assert _delete(table, cascade, prompt=True) == 1
+        assert _delete(table, cascade, prompt=True) == {"`s`.`subject`": 1}
     conn.commit_transaction.assert_called_once()
     conn.cancel_transaction.assert_not_called()

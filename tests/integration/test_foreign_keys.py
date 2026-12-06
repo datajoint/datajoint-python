@@ -25,7 +25,7 @@ def test_aliased_fk(schema_adv):
     parents &= dict(full_name="May K. Hall")
     assert set(parents.to_arrays("parent_name")) == {"Hanna R. Walters", "Russel S. James"}
     delete_count = person.delete()
-    assert delete_count == 16
+    assert delete_count[person.full_table_name] == 16
 
 
 def test_describe(schema_adv):

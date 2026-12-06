@@ -186,7 +186,7 @@ def test_enforce_delete_keeps_the_seed(scan_schema):
     counts = seed.cascade(part_integrity="enforce").counts()
     assert counts[Subject.full_table_name] == 1 and counts[Session.full_table_name] == 1
     deleted = seed.delete(prompt=False, part_integrity="enforce")
-    assert deleted == counts[Subject.full_table_name]
+    assert deleted[Subject.full_table_name] == counts[Subject.full_table_name]
     assert _keys(Subject) == [(2,)]
     assert _keys(Session) == [(2, 0)]
     assert len(Scan.Unit()) == 1

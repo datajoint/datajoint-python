@@ -129,9 +129,16 @@ def test_cascade_delete_returns_counts(k_schema):
     assert len(Subject()) == 4
 
 
-def test_table_delete_returns_its_own_count(k_schema):
+def test_table_delete_returns_the_counts_of_every_table(k_schema):
+    """Table.delete() returns the counts of every table it deleted from, as Diagram.delete() does."""
     Subject, Session, Trial, Flag = k_schema
-    assert (Subject & {"subject_id": 1}).delete(prompt=False) == 1
+    preview = (Subject & {"subject_id": 1}).cascade().counts()
+    deleted = (Subject & {"subject_id": 1}).delete(prompt=False)
+    assert isinstance(deleted, dict)
+    assert deleted[Subject.full_table_name] == 1
+    assert deleted[Session.full_table_name] == preview[Session.full_table_name] > 0
+    assert deleted[Trial.full_table_name] == preview[Trial.full_table_name] > 0
+    assert {name: n for name, n in deleted.items() if n} == {name: n for name, n in preview.items() if n}
     assert len(Session & {"subject_id": 1}) == 0 and len(Trial & {"subject_id": 1}) == 0
     assert sorted(Flag.to_arrays("flag_id").tolist()) == [2, 3]
 
@@ -161,7 +168,7 @@ def test_seed_anti_restricted_by_a_descendant(k_schema):
     """Subject - (Session & "quality = 0") deletes subjects 2 and 4 only, not the others once sessions are gone."""
     Subject, Session, Trial, Flag = k_schema
     seed = Subject - (Session & "quality = 0")
-    assert (seed).delete(prompt=False) == 2
+    assert seed.delete(prompt=False)[Subject.full_table_name] == 2
     assert sorted(Subject.to_arrays("subject_id").tolist()) == [1, 3]
     assert len(Session()) == 3
 
@@ -290,7 +297,7 @@ def test_a_statement_that_refers_to_the_same_keys_twice(schema_by_backend):
         deleted = (Lab & {"lab_id": 1}).delete(prompt=False, part_integrity="enforce")
     # MySQL names a temporary table once per statement: the second reference uses a copy
     assert bool(copies) == schema.connection.adapter.temporary_table_once_per_statement
-    assert deleted == counts[Lab.full_table_name] == 1
+    assert deleted[Lab.full_table_name] == counts[Lab.full_table_name] == 1
     assert counts[Rig.full_table_name] == 1 and counts[Link.full_table_name] == 2
     assert Link.keys() == [{"rig_a": 2, "left_id": 0, "rig_b": 2, "right_id": 0}]
 
@@ -384,7 +391,7 @@ def test_verify_passes_and_rolls_back(k_schema):
     assert cascade.delete(verify=True, prompt=False)[Trial.full_table_name] == 5
     # Table.delete takes the counts of a preview as a dict
     preview = (Session & {"subject_id": 1}).cascade().counts()
-    assert (Session & {"subject_id": 1}).delete(verify=preview, prompt=False) == 2
+    assert (Session & {"subject_id": 1}).delete(verify=preview, prompt=False)[Session.full_table_name] == 2
 
 
 def test_prompt_shows_counts_and_commits(k_schema, caplog):
@@ -449,7 +456,8 @@ def group_schema(schema_by_backend):
 def test_part_delete_deletes_whole_entity_instances(group_schema):
     """Part.delete() defaults to part_integrity="cascade": the selected members' groups go, with all members."""
     Ext, Group = group_schema
-    assert (Group.Member & {"group_id": 1, "member_id": 1}).delete(prompt=False) == 2
+    deleted = (Group.Member & {"group_id": 1, "member_id": 1}).delete(prompt=False)
+    assert deleted[Group.Member.full_table_name] == 2 and deleted[Group.full_table_name] == 1
     assert Group.to_arrays("group_id").tolist() == [2]
     assert Group.Member.to_arrays("group_id").tolist() == [2]
 
@@ -460,7 +468,7 @@ def test_part_delete_enforce(group_schema):
     with pytest.raises(DataJointError, match="before its master"):
         (Group.Member & {"group_id": 1, "member_id": 1}).delete(prompt=False, part_integrity="enforce")
     assert len(Group.Member()) == 3
-    assert (Group.Member & {"group_id": 9}).delete(prompt=False, part_integrity="enforce") == 0
+    assert (Group.Member & {"group_id": 9}).delete(prompt=False, part_integrity="enforce")[Group.Member.full_table_name] == 0
 
 
 def test_part_delete_ignore_warns_once(group_schema, caplog):
@@ -544,7 +552,7 @@ def test_group_cycle_is_refused_and_deletes_keep_working(schema_by_backend):
     Subject.insert1({"subject_id": 1})
     Session.insert1({"session_id": 1})
     Analysis.insert1({"session_id": 1, "analysis_id": 1})
-    assert Subject.delete(prompt=False) == 1
-    assert (Session & {"session_id": 1}).delete(prompt=False) == 1
+    assert Subject.delete(prompt=False)[Subject.full_table_name] == 1
+    assert (Session & {"session_id": 1}).delete(prompt=False)[Session.full_table_name] == 1
     assert len(Analysis()) == 0
     assert schema.list_tables()

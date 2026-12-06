@@ -1269,7 +1269,7 @@ class Table(QueryExpression):
         prompt: bool | None = None,
         part_integrity: str = "cascade",
         verify: dict | None = None,
-    ) -> int:
+    ) -> dict[str, int]:
         """
         Delete the selected rows and every row that depends on them.
 
@@ -1320,7 +1320,10 @@ class Table(QueryExpression):
                 If any count differs, the delete rolls back and raises.
 
         Returns:
-            Number of deleted rows (excluding those from dependent tables).
+            dict[str, int]: The number of rows deleted from each table the delete
+            deleted from, by full table name, as ``Diagram.delete()`` returns: the
+            table itself and every table the cascade reached. The table's own count
+            is ``result[self.full_table_name]``.
 
         Raises:
             DataJointError: When `prompt=True`, `transaction=True` and a transaction is already
@@ -1351,7 +1354,8 @@ class Table(QueryExpression):
             return Diagram.expand(self, "down", part_integrity=part_integrity)
 
         counts = run_delete(self.connection, build, transaction, prompt, expected)
-        return counts.get(self.full_table_name, 0)
+        counts.setdefault(self.full_table_name, 0)
+        return counts
 
     def drop_quick(self):
         """

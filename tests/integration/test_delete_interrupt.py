@@ -53,7 +53,7 @@ def _assert_rolled_back_and_usable(Subject, Session):
     assert len(Session()) == 6
     # The connection is usable: a confirmed delete commits on it
     with mock.patch("builtins.input", return_value="yes"):
-        assert (Subject & {"subject_id": 2}).delete(prompt=True) == 1
+        assert (Subject & {"subject_id": 2}).delete(prompt=True)[Subject.full_table_name] == 1
     assert not conn.in_transaction
     assert sorted(Subject.to_arrays("subject_id")) == [1, 3]
     assert len(Session()) == 4
