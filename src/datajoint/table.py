@@ -1055,6 +1055,7 @@ class Table(QueryExpression):
             if any(row["placeholders"][i] != "%s" for i in positions):
                 raise DataJointError("insert(replace=True) cannot insert a primary-key attribute as NULL or default")
             values.append(tuple(row["values"][i] for i in positions))
+        values = self._stored_keys(key, values)
         seen = set()
         for value in values:
             if value in seen:
@@ -1064,6 +1065,23 @@ class Table(QueryExpression):
                 )
             seen.add(value)
         return key, values
+
+    def _stored_keys(self, key, values):
+        """
+        Primary-key values as the table stores them, so that the delete of a replacing insert finds them.
+
+        A single-precision attribute stores the nearest single-precision value,
+        which MySQL compares to the given value as a double: ``0.1`` would not
+        match the stored ``0.1``. Such values are given as the stored value,
+        written out in full.
+        """
+        single = [self.heading[name].type.lower() in ("float", "real") for name in key]
+        if not any(single):
+            return values
+        return [
+            tuple(repr(float(np.float32(float(v)))) if is_single else v for v, is_single in zip(value, single))
+            for value in values
+        ]
 
     def _delete_keys(self, keys):
         """Delete the existing rows with the given primary-key values, as a replacing insert does first."""

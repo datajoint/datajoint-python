@@ -451,3 +451,30 @@ def test_insert_replace_resets_job_metadata(connection_by_backend, backend, pref
         dj.config.jobs.add_job_metadata = original
         connection_by_backend._config.jobs.add_job_metadata = original
         schema.drop(prompt=False)
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace_single_precision_key(connection_by_backend, backend, prefix):
+    """A row keyed on a float32 attribute is overwritten, from rows and from a query."""
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_replace_float", connection=connection_by_backend)
+    try:
+
+        @schema
+        class Reading(dj.Manual):
+            definition = """
+            level : float32
+            ---
+            value : int32
+            """
+
+        Reading.insert([dict(level=0.1, value=1), dict(level=0.7, value=1)])
+        Reading.insert1(dict(level=0.1, value=2), replace=True)
+        assert len(Reading()) == 2
+        assert (Reading & "value = 2").fetch1("level") == pytest.approx(0.1)
+        # The same key given twice, written differently, is still the same key
+        with pytest.raises(dj.errors.DuplicateError, match="more than once"):
+            Reading.insert([dict(level=0.1, value=3), dict(level=0.10000000149, value=4)], replace=True)
+        Reading.insert(Reading.proj(value="value + 10"), replace=True)
+        assert sorted(row["value"] for row in Reading.to_dicts()) == [11, 12]
+    finally:
+        schema.drop(prompt=False)
