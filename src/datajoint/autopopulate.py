@@ -114,6 +114,7 @@ class AutoPopulate:
     _jobs = None
     _upstream = None  # memoized upstream trace for the current make(); built lazily on first use
     _upstream_key = None  # current make() key; not None iff executing inside make()
+    _upstream_phase = None  # the phase of a tripartite make(): "fetch", "compute", or "insert"
 
     @property
     def upstream(self):
@@ -121,24 +122,34 @@ class AutoPopulate:
         The rows the current ``make(self, key)`` call may read.
 
         ``make(key)`` reads from the upstream cone of the whole row it inserts.
-        ``self.upstream`` starts from the rows that the new row references
-        through its primary key, one for each foreign key in the primary key,
-        and everything they depend on, including the parts of every ancestor
-        master and the tables reached through those parts. It is a
-        :class:`~datajoint.diagram.Diagram`, built as one upward expansion with
-        one seed for each of those rows. ``self.upstream[T]`` returns the table
-        ``T`` restricted to its rows there.
+        ``self.upstream[T]`` returns ``T`` restricted to its rows in ``U(S_k)``:
+        the rows that the new row references through its primary key, one for
+        each foreign key in the primary key, and everything they depend on,
+        including the parts of every ancestor master and the tables reached
+        through those parts. These rows do not change during the call.
 
         The *made references* are the foreign keys of this table and of its
         parts outside the primary key: ``make()`` chooses their values.
-        ``self.upstream.fetch1(T, key)`` fetches the one row of a made
-        reference's table whose declared primary key, or a declared unique key,
-        equals ``key``, and adds the rows it depends on to ``self.upstream`` for
-        the rest of the call. Store the fetched row as the reference's value.
+        ``self.upstream[T, key]`` returns the rows of ``T`` that ``make()`` may
+        read so far and that match ``key``, a dict such as a fetched row. When
+        ``T`` is the target of a made reference and ``key`` gives its primary
+        key or a declared unique index, the call fixes that reference: it reads
+        the row from the whole table ``T``, and the rows it depends on can be
+        read with ``self.upstream[X, key]`` for the rest of the call. Store that
+        row in the made reference.
 
-        ``self.upstream[T]`` raises ``DataJointError`` for this table and its
+        Both forms return a query expression: every fetch method (``fetch1``,
+        ``to_dicts``, ``to_arrays``, ``to_pandas``, ``keys``, ...) and every
+        query operator works on it. A key that gives a declared key of ``T`` and
+        matches no row raises :class:`~datajoint.errors.UpstreamKeyError`, a
+        subclass of ``DataJointError``; a nullable made reference may then store
+        NULL.
+
+        ``self.upstream`` raises ``DataJointError`` for this table and its
         parts, which ``make()`` writes; for a table reachable only through made
-        references not fixed yet; and for any other table outside it.
+        references not fixed yet; for any other table outside it; and in
+        ``make_compute`` of a tripartite ``make()``, which reads nothing from
+        the database.
 
         Reading via ``self.upstream`` is the recommended pattern for the
         make() reproducibility contract. See
@@ -147,7 +158,7 @@ class AutoPopulate:
         Raises
         ------
         DataJointError
-            If accessed outside ``make()`` execution.
+            If accessed outside ``make()`` execution, or in ``make_compute``.
 
         Examples
         --------
@@ -156,14 +167,21 @@ class AutoPopulate:
             def make(self, key):
                 date = self.upstream[Session].fetch1("session_date")
                 traces = self.upstream[ExtractTraces].to_arrays("trace")
-                model = self.upstream.fetch1(Model, {"model_id": 3})  # a made reference
-                layers = self.upstream[Architecture].fetch1("layers")  # upstream of Model
-                self.insert1({**key, "model_id": model["model_id"], "summary": compute(traces, date, layers)})
+                params = self.upstream[Params].fetch1()
+                model = self.upstream[Model, params].fetch1()  # fixes the made reference to Model
+                weights = self.upstream[Model.Layer, model].to_arrays("weights")  # every layer of the model
+                self.insert1({**key, "model_id": model["model_id"], "summary": compute(traces, date, weights)})
         """
         if self._upstream_key is None:
             raise DataJointError(
                 "self.upstream is only available inside make(). Outside make(), trace a "
                 "restricted table explicitly: (Parent & key).trace()."
+            )
+        if self._upstream_phase == "compute":
+            raise DataJointError(
+                "self.upstream is not available in make_compute(): make_compute reads nothing from the "
+                "database. Read what it needs in make_fetch() with self.upstream and return it, so that "
+                "the values reach make_compute() and the check after the second make_fetch() covers them."
             )
         if self._upstream is None:
             # Build the diagram lazily on first access and memoize it for this
@@ -799,15 +817,18 @@ class AutoPopulate:
                 make(dict(key), **(make_kwargs or {}))
             else:
                 # tripartite make - transaction is delayed until the final stage
+                self._upstream_phase = "fetch"
                 gen = make(dict(key), **(make_kwargs or {}))
                 fetched_data = next(gen)
                 fetch_hash = deepdiff.DeepHash(fetched_data, ignore_iterable_order=False)[fetched_data]
+                self._upstream_phase = "compute"  # make_compute reads nothing from the database
                 computed_result = next(gen)  # perform the computation
                 # fetch and insert inside a transaction
                 self.connection.start_transaction()
                 vanished = self._vanished_parent(key)
                 if vanished is not None:
                     raise KeyVanished(vanished)
+                self._upstream_phase = "fetch"
                 if self._upstream is not None:
                     # make_fetch runs again: it fixes its made references again before reading above them
                     self._upstream._reset()
@@ -817,6 +838,7 @@ class AutoPopulate:
                     fetch_hash != deepdiff.DeepHash(fetched_data, ignore_iterable_order=False)[fetched_data]
                 ):  # raise error if fetched data has changed
                     raise DataJointError("Referential integrity failed! The `make_fetch` data has changed")
+                self._upstream_phase = "insert"  # continues from what the second make_fetch fixed
                 gen.send(computed_result)  # insert
 
         except KeyVanished as error:
@@ -885,6 +907,7 @@ class AutoPopulate:
             # trace from the previous call.
             self._upstream = None
             self._upstream_key = None
+            self._upstream_phase = None
 
     def _vanished_parent(self, key: dict[str, Any]) -> str | None:
         """

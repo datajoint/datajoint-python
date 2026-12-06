@@ -547,9 +547,10 @@ def test_upstream_cleared_after_make_raises(prefix, connection_test):
 
 
 def test_upstream_seen_across_tripartite_make(prefix, connection_test):
-    """The tripartite make() sees the SAME self.upstream object across all three
-    phases (fetch / compute / insert) for a given key — constructed once,
-    shared. Asserted via object identity, not just a correct result."""
+    """The tripartite make() sees the SAME self.upstream object in its fetch and
+    insert phases for a given key — constructed once, shared. Asserted via
+    object identity, not just a correct result. make_compute reads nothing
+    from the database: self.upstream raises there."""
     schema = dj.Schema(f"{prefix}_upstream_tripartite", connection=connection_test)
 
     @schema
@@ -576,7 +577,9 @@ def test_upstream_seen_across_tripartite_make(prefix, connection_test):
             return (self.upstream[Source].fetch1("value"),)
 
         def make_compute(self, key, value):
-            seen.append((key["source_id"], "compute", id(self.upstream)))
+            with pytest.raises(DataJointError, match="make_compute"):
+                self.upstream
+            seen.append((key["source_id"], "compute", None))
             return (value * 2,)
 
         def make_insert(self, key, doubled):
@@ -590,8 +593,10 @@ def test_upstream_seen_across_tripartite_make(prefix, connection_test):
     # Every phase that ran for a given key must have observed one and the same
     # self.upstream object (not None, not rebuilt per phase).
     ids_by_key = {}
-    for sid, _phase, uid in seen:
-        ids_by_key.setdefault(sid, set()).add(uid)
+    for sid, phase, uid in seen:
+        if phase != "compute":
+            ids_by_key.setdefault(sid, set()).add(uid)
+    assert [phase for sid, phase, _ in seen if sid == 1] == ["fetch", "compute", "fetch", "insert"]
     assert ids_by_key, "tripartite make did not run"
     for sid, ids in ids_by_key.items():
         assert len(ids) == 1, f"source_id={sid}: self.upstream differed across phases: {ids}"

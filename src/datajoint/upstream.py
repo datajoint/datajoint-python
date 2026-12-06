@@ -2,21 +2,29 @@
 ``self.upstream``: the rows a ``make()`` call may read.
 
 ``make(key)`` reads from the upstream cone of the whole row it inserts. Part of
-that cone is known before ``make()`` runs: the rows the new row references
-through its primary key, and everything they depend on. The rest comes from the
-*made references*, the rows the new row and its parts reference through other
-foreign keys, whose values ``make()`` chooses. A made reference becomes readable
-once ``make()`` fixes its value with ``self.upstream.fetch1(X, key)``.
+that cone is known before ``make()`` runs: ``U(S_k)``, the rows the new row
+references through its primary key, and everything they depend on. The rest
+comes from the *made references*, the rows the new row and its parts reference
+through other foreign keys, whose values ``make()`` chooses.
+
+At each point of a call, ``make()`` may read the *readable set*
+``R = U(S_k) ∪ U(a1) ∪ U(a2) ∪ …``, where ``a1, a2, …`` are the rows of the
+made references fixed so far. ``self.upstream[X]`` reads the rows of ``X`` in
+``U(S_k)``; ``self.upstream[X, key]`` reads the rows of ``X`` in ``R`` that
+match ``key``, and, when ``X`` is the target of a made reference and ``key``
+gives a declared key of ``X``, fixes that reference first: it reads the row from
+the whole table and adds the rows it depends on to ``R``.
 """
 
 from __future__ import annotations
 
+import collections.abc
 import inspect
 import logging
 from dataclasses import dataclass
 
 from .diagram import Diagram, _load_graph, _schema_of, _traversal_schema
-from .errors import DataJointError
+from .errors import DataJointError, UpstreamKeyError
 from .expand import node_set
 
 logger = logging.getLogger(__name__.split(".")[0])
@@ -65,24 +73,37 @@ class Upstream(Diagram):
     """
     The rows a ``make(key)`` call may read: ``self.upstream``.
 
-    It is the diagram ``U(S_k)``: the rows that the new row references through
-    its primary key, one for each foreign key in the primary key, and every row
-    they depend on, including the parts of every ancestor master and the tables
-    reached through them. It is built as one upward expansion with one seed for
-    each of those rows. Each made reference fixed with :meth:`fetch1` adds the
-    rows the fetched row depends on.
+    As a diagram, it holds the readable set ``R``: ``U(S_k)``, the rows that the
+    new row references through its primary key, one for each foreign key in the
+    primary key, and every row they depend on, including the parts of every
+    ancestor master and the tables reached through them; and the rows that each
+    made reference fixed so far depends on. It is built as one upward expansion
+    with one seed for each of those rows.
 
-    ``self.upstream[T]`` returns ``T`` restricted to the rows it holds. It
-    raises ``DataJointError`` for the table ``make()`` fills and its parts, for
-    a table reachable only through made references whose values are not fixed
-    yet, and for any other table outside it.
+    ``self.upstream[X]`` returns ``X`` restricted to its rows in ``U(S_k)``,
+    which do not change during the call. ``self.upstream[X, key]`` returns
+    ``X`` restricted to its rows in ``R`` that match ``key``, a dict. Both are
+    query expressions: every fetch method and every query operator works on
+    them.
+
+    A key is *complete* for ``X`` when it gives every attribute of a declared
+    key of ``X``: its primary key or a declared unique index. With a complete
+    key, ``self.upstream[X, key]`` reads the database when it is called, and
+    raises :class:`~datajoint.errors.UpstreamKeyError` when no row matches.
+    When ``X`` is the target of a made reference, a complete key fixes it: the
+    row is read from the whole table ``X``, and the rows it depends on join
+    ``R`` for the rest of the call. Store that row in the made reference.
+
+    Both forms raise ``DataJointError`` for the table ``make()`` fills and its
+    parts, for a table reachable only through made references not fixed yet,
+    and for any other table outside the rows they read.
     """
 
     def __init__(self, table, key) -> None:
         connection = table.connection
         self._target = table.full_table_name
         self._key = dict(key)
-        self._fixed: list = []  # (table, primary key) of each row fetched by fetch1()
+        self._fixed: list = []  # (table, primary key) of each row a made reference was fixed to
         module = inspect.getmodule(type(table))
         context = dict(vars(module)) if module is not None else {}
         self._init_empty(connection, context)
@@ -103,11 +124,12 @@ class Upstream(Diagram):
                     made.append(MadeReference(child, parent, tuple(props["attr_map"].items())))
         self._made = tuple(made)
         self._build()
+        self._base = dict(self._restrictions)  # U(S_k): what self.upstream[X] reads
 
     # --- building ------------------------------------------------------------------
 
     def _build(self) -> None:
-        """Expand upward from the primary key's parent rows and the rows fetched so far, in one plan."""
+        """Expand upward from the primary key's parent rows and the rows fixed so far, in one plan."""
         from .table import FreeTable
 
         seeds = [(parent, parent_key) for parent, parent_key in self._parents] + list(self._fixed)
@@ -124,7 +146,7 @@ class Upstream(Diagram):
 
     def _reset(self) -> None:
         """
-        Forget the made references fixed so far.
+        Forget the made references fixed so far: ``R`` is ``U(S_k)`` again.
 
         A tripartite ``make()`` runs ``make_fetch`` again inside the transaction;
         that run fixes its made references again before it reads above them.
@@ -158,6 +180,14 @@ class Upstream(Diagram):
                 f"{operation}: {name} is the table that make() fills, or one of its parts. "
                 f"make() writes {target} and its parts and reads nothing from them."
             )
+        if full_name in self._restrictions:
+            # readable through a fixed made reference, but not in U(S_k)
+            raise DataJointError(
+                f"{operation}: {name} is readable only through a made reference that make() fixed. "
+                f"self.upstream[X] reads the rows that the key's parents depend on; read the rows "
+                f"of {name} that a fixed reference depends on with self.upstream[{name}, key], "
+                f"where key is a dict such as the fixed row."
+            )
         through = self._unfixed_through(full_name)
         if through:
             references = "; ".join(ref.describe(adapter) for ref in through)
@@ -166,106 +196,114 @@ class Upstream(Diagram):
                 f"{operation}: {name} is reachable only through made references whose values "
                 f"make() has not fixed yet: {references}. A made reference is a foreign key of "
                 f"{target} or of one of its parts outside its primary key, and make() chooses its "
-                f"value. Fix the reference first with self.upstream.fetch1(X, key), where X is the "
+                f"value. Fix the reference first with self.upstream[Y, key], where Y is the "
                 f"referenced table ({', '.join(parents)}) and key gives the values of its declared "
-                f"primary key or of a declared unique key: it fetches that one row and adds the rows "
-                f"it depends on to self.upstream. Store the fetched row as the reference's value."
+                f"primary key or of a declared unique index: it reads that one row and adds the rows "
+                f"it depends on to what make() may read. Store the fetched row as the reference's value."
             )
         raise DataJointError(
             f"{operation}: {name} is not upstream of the row that make() inserts into {target}. "
             f"self.upstream holds the rows that the key's parents depend on, and those of the "
-            f"made references fixed so far with self.upstream.fetch1()."
+            f"made references fixed so far with self.upstream[Y, key]."
         )
 
-    def __getitem__(self, key):
+    def _instance(self, full_name: str, table):
+        """An instance of the table, without restrictions."""
+        if table is None:
+            from .table import FreeTable
+
+            table = FreeTable(self._connection, full_name)
+        return table
+
+    @staticmethod
+    def _complete(table, key) -> bool:
+        """True if ``key`` gives every attribute of the primary key or of a declared unique index of ``table``."""
+        declared = [tuple(table.primary_key)] + [
+            columns for columns, index in (table.heading.indexes or {}).items() if index["unique"]
+        ]
+        return any(set(columns) <= set(key) for columns in declared)
+
+    def __getitem__(self, item):
         """
-        Return table ``key`` restricted to the rows ``make()`` may read from it.
+        Return the rows ``make()`` may read from a table.
+
+        Parameters
+        ----------
+        item : table, or (table, key)
+            ``self.upstream[X]`` returns the rows of ``X`` in ``U(S_k)``.
+            ``self.upstream[X, key]`` returns the rows of ``X`` in ``R`` that
+            match ``key``, a dict; with a complete key for the target of a made
+            reference, it fixes that reference first.
+
+        Returns
+        -------
+        QueryExpression
+            ``X`` restricted to those rows.
 
         Raises
         ------
+        UpstreamKeyError
+            If ``key`` is complete for ``X`` and selects no row.
         DataJointError
             For the table ``make()`` fills and its parts, for a table reachable
             only through made references not fixed yet, and for a table outside
             ``self.upstream``.
         """
-        full_name, table = self._name(key)
-        if full_name in self._own or full_name not in self._restrictions:
+        if isinstance(item, tuple):
+            if len(item) != 2:
+                raise DataJointError(
+                    "self.upstream takes a table, self.upstream[X], or a table and a key, self.upstream[X, key]."
+                )
+            return self._read(*item)
+        full_name, table = self._name(item)
+        if full_name in self._own or full_name not in self._base:
             self._refuse(full_name, f"self.upstream[{_short(full_name, self._connection.adapter)}]")
-        return self._restricted(full_name, table)
+        return self._restricted(full_name, table, restriction=self._base[full_name])
 
-    def fetch1(self, table, key) -> dict:
-        """
-        Fetch the row of a made reference by its declared key, and read above it from now on.
-
-        A made reference is a foreign key of the table ``make()`` fills, or of
-        one of its parts, outside its primary key; ``make()`` chooses its value.
-        ``fetch1`` returns the one row of ``table`` whose declared primary key,
-        or a declared unique key, equals ``key``, and adds the rows it depends on
-        to ``self.upstream`` for the rest of the call. The fetched row is the one
-        to store as the reference's value. A value that ``make()`` computes or
-        copies is registered with the same call before reading above it.
-
-        Parameters
-        ----------
-        table : type, Table, or str
-            The table that a made reference points to.
-        key : dict
-            The values of ``table``'s primary key, or of one of its declared
-            unique keys, and of no other attribute.
-
-        Returns
-        -------
-        dict
-            The row.
-
-        Raises
-        ------
-        DataJointError
-            If no made reference points to ``table``, if ``key`` does not give
-            exactly a declared key of ``table``, or if no row matches. When no
-            row matches, a nullable reference may store NULL instead.
-        """
-        full_name, instance = self._name(table)
+    def _read(self, item, key):
+        """``self.upstream[X, key]``: the rows of ``X`` in ``R`` that match ``key``."""
+        full_name, table = self._name(item)
         adapter = self._connection.adapter
         name = _short(full_name, adapter)
-        target = _short(self._target, adapter)
-        if not any(ref.parent == full_name for ref in self._made):
-            targets = ", ".join(sorted({_short(ref.parent, adapter) for ref in self._made})) or "none"
+        operation = f"self.upstream[{name}, key]"
+        if full_name in self._own:
+            self._refuse(full_name, operation)
+        if not isinstance(key, collections.abc.Mapping):
             raise DataJointError(
-                f"self.upstream.fetch1({name}, ...): no made reference of {target} points to {name}. "
-                f"fetch1() fetches the row of a made reference: a table that {target} or one of its "
-                f"parts references outside its primary key (here: {targets}). Read the parents in "
-                f"the primary key and their ancestors with self.upstream[T]."
+                f"{operation}: key must be a dict of attribute values, such as a fetched row, " f"not {type(key).__name__}."
             )
-        if instance is None:
-            from .table import FreeTable
+        instance = self._instance(full_name, table)
+        complete = self._complete(instance, key)
+        if complete and any(ref.parent == full_name for ref in self._made):
+            self._fix(full_name, instance, key, operation)
+        if full_name not in self._restrictions:
+            if complete or not any(ref.parent == full_name for ref in self._made):
+                self._refuse(full_name, operation)
+            raise DataJointError(
+                f"{operation}: {name} is the target of a made reference of {_short(self._target, adapter)} "
+                f"that make() has not fixed. Fix it with a key that gives the primary key of {name} or one "
+                f"of its declared unique indexes: a search by other attributes does not fix it, because its "
+                f"result would depend on rows the stored reference does not name."
+            )
+        result = self._restricted(full_name, table) & key
+        if complete and not len(result):
+            raise UpstreamKeyError(f"{operation}: no row of {name} that make() may read matches {dict(key)}.")
+        return result
 
-            instance = FreeTable(self._connection, full_name)
-        if not isinstance(key, dict):
-            try:
-                key = dict(key)
-            except (TypeError, ValueError):
-                raise DataJointError(
-                    f"self.upstream.fetch1({name}, key): key must be a dict of attribute values, " f"not {type(key).__name__}."
-                ) from None
-        declared = [tuple(instance.primary_key)] + [
-            columns for columns, index in (instance.heading.indexes or {}).items() if index["unique"]
-        ]
-        if not any(set(key) == set(columns) for columns in declared):
-            accepted = "; ".join("(" + ", ".join(columns) + ")" for columns in declared)
-            raise DataJointError(
-                f"self.upstream.fetch1({name}, key): key must give exactly the declared primary key "
-                f"of {name} or one of its declared unique keys: {accepted}. Got ({', '.join(key)}). "
-                f"Searching a table to choose a reference does not fix it: the result would depend on "
-                f"rows the stored reference does not name."
-            )
+    def _fix(self, full_name: str, instance, key, operation: str) -> None:
+        """Read the row of a made reference from the whole table, and add the rows it depends on to ``R``."""
+        name = _short(full_name, self._connection.adapter)
         matched = instance & key
-        if not len(matched):
-            raise DataJointError(
-                f"self.upstream.fetch1({name}, {key}): no row of {name} matches. "
-                f"A nullable reference may store NULL instead, which records the miss."
+        rows = matched.keys()
+        if not rows:
+            raise UpstreamKeyError(
+                f"{operation}: no row of {name} matches {dict(key)}. "
+                f"A nullable made reference may store NULL instead, which records the miss."
             )
-        row = matched.fetch1()
-        self._fixed.append((full_name, {k: row[k] for k in instance.primary_key}))
+        if len(rows) > 1:  # pragma: no cover - a declared key selects one row
+            raise DataJointError(f"{operation}: {dict(key)} selects {len(rows)} rows of {name}, not one.")
+        row = rows[0]
+        if full_name in self._restrictions and len(self._restricted(full_name) & row):
+            return  # already readable: R does not grow
+        self._fixed.append((full_name, row))
         self._build()
-        return row
