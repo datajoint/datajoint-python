@@ -474,8 +474,8 @@ def test_unhidden_restriction_is_a_cascade_seed(populated):
     )
     assert counts == {a.full_table_name: expected_analysis, s.full_table_name: expected_summary}
     assert expected_analysis == 2 and expected_summary == 2
-    for build in (dj.Diagram.trace, dj.Diagram(Analysis).restrict):
-        build(seed)  # accepted as a seed
+    assert dj.Diagram.trace(seed).counts()[a.full_table_name] == 2
+    assert dj.Diagram(Analysis).restrict(seed).counts() == {a.full_table_name: 2}
     traced = dj.Diagram.trace(Summary.unhide("_job_version") & {"_job_version": "v1"})
     assert traced.counts()[a.full_table_name] == 2
 
