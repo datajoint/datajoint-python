@@ -17,11 +17,10 @@ import datajoint as dj
 def schema_by_backend(connection_by_backend, db_creds_by_backend):
     backend = db_creds_by_backend["backend"]
     name = f"djtest_renamed_seed_{backend}_{str(int(time.time() * 1000))[-8:]}"[:64]
-    quote = connection_by_backend.adapter.quote_identifier
     schema = dj.Schema(name, connection=connection_by_backend)
     yield schema
     if connection_by_backend.is_connected:
-        connection_by_backend.query(f"DROP DATABASE IF EXISTS {quote(name)}")
+        schema.drop(prompt=False)
 
 
 @pytest.fixture
