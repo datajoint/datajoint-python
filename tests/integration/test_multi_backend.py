@@ -354,13 +354,16 @@ def test_insert_replace_refuses_a_referenced_row(connection_by_backend, backend,
 
 @pytest.mark.backend_agnostic
 def test_insert_replace_refuses_a_repeated_key(connection_by_backend, backend, prefix):
-    """The same primary key twice in one replacing insert, or a key left out, is refused before anything is written."""
+    """
+    The same primary key twice in one replacing insert (DuplicateError), or a key
+    left out (DataJointError), is refused before anything is written.
+    """
     schema, Probe, _ = _replace_schema(connection_by_backend, backend, prefix, "replace_twice")
     try:
         Probe.insert1(dict(probe_id=1, label="a"))
-        with pytest.raises(dj.DataJointError, match="more than once"):
+        with pytest.raises(dj.errors.DuplicateError, match="more than once"):
             Probe.insert([dict(probe_id=1, label="b"), dict(probe_id=1, label="c")], replace=True)
-        with pytest.raises(dj.DataJointError, match="more than once"):
+        with pytest.raises(dj.errors.DuplicateError, match="more than once"):
             Probe.insert([dict(probe_id=2, label="b"), dict(probe_id=2, label="c")], replace=True)
         with pytest.raises(dj.DataJointError, match="probe_id"):
             Probe.insert1(dict(label="b"), replace=True)

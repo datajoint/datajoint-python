@@ -864,8 +864,9 @@ class Table(QueryExpression):
 
             - a row to be overwritten is referenced by rows in other tables
               (IntegrityError);
-            - the same primary key appears more than once in ``rows``, or a
-              primary-key attribute is left out (DataJointError);
+            - the same primary key appears more than once in ``rows``
+              (DuplicateError);
+            - a primary-key attribute is left out (DataJointError);
             - a new row matches a different existing row on a unique index
               (DuplicateError).
 
@@ -1058,7 +1059,7 @@ class Table(QueryExpression):
         for value in values:
             if value in seen:
                 given = dict(zip(key, value)) if key else "of the table's one row"
-                raise DataJointError(
+                raise DuplicateError(
                     f"insert(replace=True) received the primary key {given} more than once; nothing was inserted"
                 )
             seen.add(value)
