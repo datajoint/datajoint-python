@@ -1,0 +1,489 @@
+"""
+``self.upstream`` reads from the upstream cone of the whole row ``make()`` inserts.
+
+It starts from ``U(S_k)``, the rows the key references through the primary key
+and everything they depend on, built as one upward plan with several seeds. It
+serves the parts of ancestor masters and the tables reached only through them
+(#1481). A made reference (a foreign key outside the primary key, of the table or
+of one of its parts) is fixed with ``self.upstream.fetch1(X, key)``; the rows
+above it are served only after that.
+"""
+
+import time
+from unittest import mock
+
+import pytest
+
+import datajoint as dj
+import datajoint.diagram
+from datajoint.errors import DataJointError
+
+
+@pytest.fixture(scope="function")
+def schema_by_backend(connection_by_backend, db_creds_by_backend):
+    """A fresh schema per test, parameterized across backends."""
+    backend = db_creds_by_backend["backend"]
+    test_id = str(int(time.time() * 1000))[-8:]
+    schema = dj.Schema(f"djtest_upcone_{backend}_{test_id}"[:64], connection=connection_by_backend)
+    yield schema
+    schema.drop(prompt=False)
+
+
+def _run(table_class, *restrictions):
+    """Populate and raise the first make() error, if any."""
+    table_class.populate(*restrictions, suppress_errors=False)
+
+
+# --- U(S_k) ------------------------------------------------------------------------
+
+
+def test_several_parents_one_plan(schema_by_backend):
+    """Each parent in the primary key seeds the one upward plan; their ancestors are served."""
+    schema = schema_by_backend
+
+    @schema
+    class Lab(dj.Lookup):
+        definition = """
+        lab_id : int32
+        ---
+        lab_name : varchar(16)
+        """
+        contents = [(1, "north"), (2, "south")]
+
+    @schema
+    class Subject(dj.Lookup):
+        definition = """
+        subject_id : int32
+        ---
+        -> Lab
+        """
+        contents = [(10, 1), (20, 2)]
+
+    @schema
+    class Method(dj.Lookup):
+        definition = """
+        method : varchar(8)
+        """
+        contents = [("a",), ("b",)]
+
+    seen = {}
+    plans = []
+
+    @schema
+    class Result(dj.Compute):
+        definition = """
+        -> Subject
+        -> Method
+        ---
+        lab_name : varchar(16)
+        """
+
+        def make(self, key):
+            real_plan = datajoint.diagram.plan
+
+            def counting(*args, **kwargs):
+                plans.append(args[1])
+                return real_plan(*args, **kwargs)
+
+            with mock.patch.object(datajoint.diagram, "plan", counting):
+                upstream = self.upstream
+            seen[(key["subject_id"], key["method"])] = (
+                upstream[Subject].keys(),
+                upstream[Method].keys(),
+                upstream[Lab].fetch1("lab_name"),
+            )
+            self.insert1({**key, "lab_name": upstream[Lab].fetch1("lab_name")})
+
+    _run(Result)
+    assert len(seen) == 4
+    assert seen[(20, "b")] == ([{"subject_id": 20}], [{"method": "b"}], "south")
+    # one plan per make() call, seeded by both parents
+    assert len(plans) == 4
+    assert all({Subject.full_table_name, Method.full_table_name} <= set(seeds) for seeds in plans)
+
+
+def test_parts_of_ancestor_masters(schema_by_backend):
+    """#1481: the parts of an ancestor master and the tables reached only through them are served."""
+    schema = schema_by_backend
+
+    @schema
+    class Device(dj.Lookup):
+        definition = """
+        device_id : int32
+        ---
+        device_name : varchar(16)
+        """
+        contents = [(1, "probe"), (2, "camera"), (3, "unused")]
+
+    @schema
+    class Recording(dj.Entry):
+        definition = """
+        recording_id : int32
+        """
+
+        class Source(dj.Part):
+            definition = """
+            -> master
+            -> Device
+            """
+
+    Recording.insert([(1,), (2,)])
+    Recording.Source.insert([(1, 1), (1, 2), (2, 3)])
+
+    seen = {}
+
+    @schema
+    class Analysis(dj.Compute):
+        definition = """
+        -> Recording
+        ---
+        n_devices : int32
+        """
+
+        def make(self, key):
+            names = sorted(self.upstream[Device].to_dicts(), key=lambda r: r["device_id"])
+            seen[key["recording_id"]] = ([r["device_name"] for r in names], len(self.upstream[Recording.Source]))
+            self.insert1({**key, "n_devices": len(names)})
+
+    _run(Analysis)
+    assert seen == {1: (["probe", "camera"], 2), 2: (["unused"], 1)}
+
+
+def test_part_row_parent_gives_whole_instance(schema_by_backend):
+    """A parent that is a part row brings its whole entity instance."""
+    schema = schema_by_backend
+
+    @schema
+    class Segmentation(dj.Entry):
+        definition = """
+        seg_id : int32
+        """
+
+        class Cell(dj.Part):
+            definition = """
+            -> master
+            cell_id : int32
+            """
+
+    Segmentation.insert([(1,), (2,)])
+    Segmentation.Cell.insert([(1, 1), (1, 2), (1, 3), (2, 1)])
+    seen = {}
+
+    @schema
+    class CellStat(dj.Compute):
+        definition = """
+        -> Segmentation.Cell
+        ---
+        n : int32
+        """
+
+        def make(self, key):
+            seen[(key["seg_id"], key["cell_id"])] = (
+                len(self.upstream[Segmentation.Cell]),
+                len(self.upstream[Segmentation.Cell] & key),
+            )
+            self.insert1({**key, "n": 0})
+
+    _run(CellStat, {"seg_id": 1, "cell_id": 2})
+    assert seen == {(1, 2): (3, 1)}
+
+
+def test_own_table_and_parts_raise(schema_by_backend):
+    """make() writes its own table and parts and reads nothing from them."""
+    schema = schema_by_backend
+
+    @schema
+    class Source(dj.Lookup):
+        definition = """
+        source_id : int32
+        """
+        contents = [(1,)]
+
+    errors = []
+
+    @schema
+    class Fill(dj.Compute):
+        definition = """
+        -> Source
+        """
+
+        class Item(dj.Part):
+            definition = """
+            -> master
+            item : int32
+            """
+
+        def make(self, key):
+            for table in (Fill, Fill.Item):
+                with pytest.raises(DataJointError, match="make\\(\\) fills") as info:
+                    self.upstream[table]
+                errors.append(str(info.value))
+            self.insert1(key)
+
+    _run(Fill)
+    assert len(errors) == 2
+
+
+def test_outside_table_raises(schema_by_backend):
+    """A table that is not upstream at all raises, by class and by name."""
+    schema = schema_by_backend
+
+    @schema
+    class Source(dj.Lookup):
+        definition = """
+        source_id : int32
+        """
+        contents = [(1,)]
+
+    @schema
+    class Unrelated(dj.Lookup):
+        definition = """
+        u_id : int32
+        """
+        contents = [(9,)]
+
+    @schema
+    class Fill(dj.Compute):
+        definition = """
+        -> Source
+        """
+
+        def make(self, key):
+            with pytest.raises(DataJointError, match="not upstream"):
+                self.upstream[Unrelated]
+            with pytest.raises(DataJointError, match="not upstream"):
+                self.upstream["Unrelated"]
+            self.insert1(key)
+
+    _run(Fill)
+    assert len(Fill()) == 1
+
+
+# --- made references ---------------------------------------------------------------
+
+
+def _model_tables(schema, nullable=False):
+    @schema
+    class Architecture(dj.Lookup):
+        definition = """
+        arch_id : int32
+        ---
+        layers : int32
+        """
+        contents = [(1, 3), (2, 5)]
+
+    @schema
+    class Model(dj.Lookup):
+        definition = """
+        model_id : int32
+        ---
+        model_name : varchar(16)
+        -> Architecture
+        unique index (model_name)
+        """
+        contents = [(1, "small", 1), (2, "large", 2)]
+
+    @schema
+    class Params(dj.Lookup):
+        definition = """
+        params_id : int32
+        ---
+        model_id : int32      # the model these parameters are for (not a foreign key)
+        """
+        contents = [(1, 1), (2, 2), (3, 7)]
+
+    return Architecture, Model, Params
+
+
+def test_made_reference_fixed_by_primary_key(schema_by_backend):
+    """Above a made reference is served only after fetch1() fixes it, and only its rows."""
+    schema = schema_by_backend
+    Architecture, Model, Params = _model_tables(schema)
+    before, after = {}, {}
+
+    @schema
+    class Fit(dj.Compute):
+        definition = """
+        -> Params
+        ---
+        -> Model
+        layers : int32
+        """
+
+        def make(self, key):
+            params = self.upstream[Params].fetch1()
+            try:
+                self.upstream[Architecture]
+            except DataJointError as error:
+                before[key["params_id"]] = str(error)
+            model = self.upstream.fetch1(Model, {"model_id": params["model_id"]})
+            layers = self.upstream[Architecture].fetch1("layers")
+            after[key["params_id"]] = (model["model_name"], len(self.upstream[Model]), layers)
+            self.insert1({**key, "model_id": model["model_id"], "layers": layers})
+
+    _run(Fit, "params_id < 3")
+    assert after == {1: ("small", 1, 3), 2: ("large", 1, 5)}
+    assert set(before) == {1, 2}
+    message = before[1]
+    assert "fetch1" in message and "model" in message.lower() and "declared" in message
+
+
+def test_made_reference_miss_and_nullable(schema_by_backend):
+    """A fetch that finds no row raises; a nullable reference may then store NULL."""
+    schema = schema_by_backend
+    Architecture, Model, Params = _model_tables(schema)
+    misses = []
+
+    @schema
+    class Fit(dj.Compute):
+        definition = """
+        -> Params
+        ---
+        -> [nullable] Model
+        """
+
+        def make(self, key):
+            params = self.upstream[Params].fetch1()
+            try:
+                self.upstream.fetch1(Model, {"model_id": params["model_id"]})
+            except DataJointError as error:
+                misses.append(str(error))
+                self.insert1({**key, "model_id": None})
+                return
+            self.insert1({**key, "model_id": params["model_id"]})
+
+    _run(Fit)
+    assert len(misses) == 1 and "no row" in misses[0]
+    assert (Fit & {"params_id": 3}).fetch1("model_id") is None
+    assert len(Fit()) == 3
+
+
+def test_fetch1_by_unique_key_and_refusals(schema_by_backend):
+    """fetch1() accepts a declared unique key; other keys and other tables raise."""
+    schema = schema_by_backend
+    Architecture, Model, Params = _model_tables(schema)
+    rows = []
+
+    @schema
+    class Fit(dj.Compute):
+        definition = """
+        -> Params
+        ---
+        -> Model
+        """
+
+        def make(self, key):
+            with pytest.raises(DataJointError, match="declared primary key"):
+                self.upstream.fetch1(Model, {"arch_id": 1})  # a search, not a declared key
+            with pytest.raises(DataJointError, match="no made reference"):
+                self.upstream.fetch1(Params, key)  # a primary-key parent
+            with pytest.raises(DataJointError, match="no made reference"):
+                self.upstream.fetch1(Architecture, {"arch_id": 1})  # above a made reference
+            model = self.upstream.fetch1("Model", {"model_name": "large"})
+            rows.append(model)
+            assert self.upstream[Architecture].fetch1("arch_id") == 2
+            self.insert1({**key, "model_id": model["model_id"]})
+
+    _run(Fit, {"params_id": 1})
+    assert rows[0]["model_id"] == 2
+
+
+def test_part_made_reference(schema_by_backend):
+    """A part's foreign key to a table outside the group is a made reference of the master's make()."""
+    schema = schema_by_backend
+    Architecture, Model, Params = _model_tables(schema)
+    seen = []
+
+    @schema
+    class Ensemble(dj.Compute):
+        definition = """
+        -> Params
+        """
+
+        class Member(dj.Part):
+            definition = """
+            -> master
+            -> Model
+            """
+
+        def make(self, key):
+            with pytest.raises(DataJointError, match="made references") as info:
+                self.upstream[Architecture]
+            assert "ensemble__member" in str(info.value).lower()
+            self.upstream.fetch1(Model, {"model_id": 1})
+            self.upstream.fetch1(Model, {"model_id": 2})
+            seen.append(sorted(self.upstream[Architecture].keys(), key=lambda k: k["arch_id"]))
+            self.insert1(key)
+            self.Member.insert([{**key, "model_id": 1}, {**key, "model_id": 2}])
+
+    _run(Ensemble, {"params_id": 1})
+    assert seen == [[{"arch_id": 1}, {"arch_id": 2}]]
+
+
+def test_tripartite_fixes_reset(schema_by_backend):
+    """Each run of make_fetch fixes its made references again; the object stays the same."""
+    schema = schema_by_backend
+    Architecture, Model, Params = _model_tables(schema)
+    events = []
+
+    @schema
+    class Fit(dj.Compute):
+        definition = """
+        -> Params
+        ---
+        -> Model
+        layers : int32
+        """
+
+        def make_fetch(self, key):
+            params = self.upstream[Params].fetch1()
+            try:
+                self.upstream[Architecture]
+                events.append(("readable", id(self.upstream)))
+            except DataJointError:
+                events.append(("unfixed", id(self.upstream)))
+            self.upstream.fetch1(Model, {"model_id": params["model_id"]})
+            return params["model_id"], self.upstream[Architecture].fetch1("layers")
+
+        def make_compute(self, key, model_id, layers):
+            return model_id, layers
+
+        def make_insert(self, key, model_id, layers):
+            self.insert1({**key, "model_id": model_id, "layers": layers})
+
+    _run(Fit, {"params_id": 1})
+    assert [kind for kind, _ in events] == ["unfixed", "unfixed"]
+    assert len({uid for _, uid in events}) == 1
+    assert (Fit & {"params_id": 1}).fetch1("layers") == 3
+
+
+# --- a parent row that vanished --------------------------------------------------
+
+
+def test_vanished_parent_skips_the_key(schema_by_backend):
+    """A key whose parent row is gone when self.upstream is built is skipped, with no error job."""
+    schema = schema_by_backend
+
+    @schema
+    class Subject(dj.Entry):
+        definition = """
+        subject_id : int32
+        """
+
+    Subject.insert([(1,), (2,)])
+
+    @schema
+    class Summary(dj.Compute):
+        definition = """
+        -> Subject
+        """
+
+        def make(self, key):
+            if key["subject_id"] == 1:
+                (Subject & key).delete_quick()  # another session's delete, simulated
+            self.upstream[Subject]
+            self.insert1(key)
+
+    Summary.populate(reserve_jobs=True, suppress_errors=False)
+    assert Summary.keys() == [{"subject_id": 2}]
+    assert len(Summary.jobs.errors) == 0

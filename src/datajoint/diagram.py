@@ -1180,6 +1180,18 @@ class Diagram:  # noqa: C901
         DataJointError
             If the table is not a node of the diagram.
         """
+        full_name, table = self._resolve_table(key, self._restrictions)
+        if full_name not in self._restrictions:
+            raise DataJointError(f"Table {full_name} is not in the diagram.")
+        return self._restricted(full_name, table)
+
+    def _resolve_table(self, key, names):
+        """
+        The full table name that ``key`` names, and an instance of its class.
+
+        A class name is looked up among ``names``. The instance is None when the
+        diagram's context does not resolve a string to the user's class.
+        """
         table = None
         if isinstance(key, type) and issubclass(key, Table):
             table = key()
@@ -1197,7 +1209,7 @@ class Diagram:  # noqa: C901
             else:
                 candidates = [
                     n
-                    for n in self._restrictions
+                    for n in names
                     if lookup_class_name(n, self.context) == key or n.lower().rstrip('`"').endswith(key.lower())
                 ]
                 if not candidates:
@@ -1217,9 +1229,7 @@ class Diagram:  # noqa: C901
             raise DataJointError(
                 f"Diagram indexing expects a Table class, a Table instance, or a string; got {type(key).__name__}."
             )
-        if full_name not in self._restrictions:
-            raise DataJointError(f"Table {full_name} is not in the diagram.")
-        return self._restricted(full_name, table)
+        return full_name, table
 
     def counts(self) -> dict:
         """

@@ -91,9 +91,9 @@ class AutoPopulate:
     jobs : Job
         Job table (``~~table_name``) for distributed processing.
     upstream : Diagram
-        Pre-restricted ancestor view for the current ``make(self, key)`` call
-        (property). Available only inside ``make()``; built lazily on first
-        access and memoized for the call. See the property docstring for
+        The rows the current ``make(self, key)`` call may read (property).
+        Available only inside ``make()``; built lazily on first access and
+        memoized for the call. See the property docstring for
         details.
 
     Notes
@@ -110,15 +110,27 @@ class AutoPopulate:
     @property
     def upstream(self):
         """
-        Pre-restricted ancestor view for the current ``make(self, key)`` call.
+        The rows the current ``make(self, key)`` call may read.
 
-        Inside ``make(key)``, ``self.upstream`` is the diagram of the rows that the
-        new row's primary key depends on: for each foreign key in the table's
-        primary key, the parent row that ``key`` names, and everything that row
-        depends on, ``dj.Diagram.expand(Parent & parent_key, "up")``. It includes
-        the parts of every ancestor master. Use ``self.upstream[T]`` to obtain the
-        table ``T`` restricted to those rows; indexing a table outside them raises
-        ``DataJointError``.
+        ``make(key)`` reads from the upstream cone of the whole row it inserts.
+        ``self.upstream`` starts from the rows that the new row references
+        through its primary key, one for each foreign key in the primary key,
+        and everything they depend on, including the parts of every ancestor
+        master and the tables reached through those parts. It is a
+        :class:`~datajoint.diagram.Diagram`, built as one upward expansion with
+        one seed for each of those rows. ``self.upstream[T]`` returns the table
+        ``T`` restricted to its rows there.
+
+        The *made references* are the foreign keys of this table and of its
+        parts outside the primary key: ``make()`` chooses their values.
+        ``self.upstream.fetch1(T, key)`` fetches the one row of a made
+        reference's table whose declared primary key, or a declared unique key,
+        equals ``key``, and adds the rows it depends on to ``self.upstream`` for
+        the rest of the call. Store the fetched row as the reference's value.
+
+        ``self.upstream[T]`` raises ``DataJointError`` for this table and its
+        parts, which ``make()`` writes; for a table reachable only through made
+        references not fixed yet; and for any other table outside it.
 
         Reading via ``self.upstream`` is the recommended pattern for the
         make() reproducibility contract. See
@@ -136,43 +148,23 @@ class AutoPopulate:
             def make(self, key):
                 date = self.upstream[Session].fetch1("session_date")
                 traces = self.upstream[ExtractTraces].to_arrays("trace")
-                self.insert1({**key, "summary": compute(traces, date)})
+                model = self.upstream.fetch1(Model, {"model_id": 3})  # a made reference
+                layers = self.upstream[Architecture].fetch1("layers")  # upstream of Model
+                self.insert1({**key, "model_id": model["model_id"], "summary": compute(traces, date, layers)})
         """
         if self._upstream_key is None:
             raise DataJointError(
-                "self.upstream is only available inside make(). Outside make(), expand a "
-                'restricted table explicitly: dj.Diagram.expand(Parent & key, "up").'
+                "self.upstream is only available inside make(). Outside make(), trace a "
+                "restricted table explicitly: (Parent & key).trace()."
             )
         if self._upstream is None:
             # Build the diagram lazily on first access and memoize it for this
             # make() call, so make() calls that never read self.upstream pay
             # nothing. See #1493.
-            self._upstream = self._build_upstream(self._upstream_key)
+            from .upstream import Upstream
+
+            self._upstream = Upstream(self, self._upstream_key)
         return self._upstream
-
-    def _build_upstream(self, key):
-        """
-        The rows the primary key ``key`` of a new row depends on.
-
-        ``make(key)`` runs before its row is inserted, so ``self & key`` selects
-        nothing. The diagram is the union, over each foreign key in the primary
-        key, of the upward expansion of the parent row that ``key`` names.
-        """
-        from .diagram import Diagram
-        from .table import FreeTable
-
-        connection = self.connection
-        connection.dependencies.load(force=False)
-        module = inspect.getmodule(type(self))
-        context = dict(vars(module)) if module is not None else {}
-        result = Diagram.__new__(Diagram)
-        result._init_empty(connection, context)
-        result._closed_down = result._closed_up = True  # no rows
-        for parent, props in connection.dependencies.parents(self.full_table_name, primary=True):
-            parent_key = {p: key[c] for c, p in props["attr_map"].items() if c in key}
-            seed = Diagram(FreeTable(connection, parent) & parent_key, context=context)
-            result = result + Diagram.expand(seed, "up")
-        return result
 
     class _JobsDescriptor:
         """Descriptor allowing jobs access on both class and instance."""
@@ -756,6 +748,7 @@ class AutoPopulate:
         # here -- the fan-out ingestion pattern -- record the ingesting table and
         # key, which is what makes such a row traceable without one.
         from .jobs import _get_job_version
+        from .upstream import KeyVanished
 
         prov_token = provenance.set_ingesting(self.full_table_name, key, _get_job_version(self.connection._config))
 
@@ -770,6 +763,9 @@ class AutoPopulate:
                 computed_result = next(gen)  # perform the computation
                 # fetch and insert inside a transaction
                 self.connection.start_transaction()
+                if self._upstream is not None:
+                    # make_fetch runs again: it fixes its made references again before reading above them
+                    self._upstream._reset()
                 gen = make(dict(key), **(make_kwargs or {}))  # restart make
                 fetched_data = next(gen)
                 if (
@@ -778,6 +774,16 @@ class AutoPopulate:
                     raise DataJointError("Referential integrity failed! The `make_fetch` data has changed")
                 gen.send(computed_result)  # insert
 
+        except KeyVanished as error:
+            # Another session deleted a row the key references after the key was
+            # reserved: the key has left the key source. Skip it and record no
+            # error; jobs.refresh() removes the reservation as a stale job.
+            try:
+                self.connection.cancel_transaction()
+            except LostConnectionError:
+                pass
+            logger.info(f"Skipping {key} -> {self.full_table_name}: {error}")
+            return False
         except (KeyboardInterrupt, SystemExit, Exception) as error:
             try:
                 self.connection.cancel_transaction()

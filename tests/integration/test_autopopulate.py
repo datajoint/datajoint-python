@@ -437,7 +437,7 @@ def test_upstream_rejects_non_ancestor(prefix, connection_test):
     forms = {form for form, _ in captured_errors}
     assert forms == {"class", "string"}, f"expected both branches to raise, got {forms}"
     class_err = next(exc for form, exc in captured_errors if form == "class")
-    assert "not in the diagram" in str(class_err).lower()
+    assert "not upstream" in str(class_err).lower()
 
 
 def test_upstream_unset_outside_make(prefix, connection_test):
