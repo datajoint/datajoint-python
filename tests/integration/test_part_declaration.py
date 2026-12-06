@@ -427,3 +427,53 @@ def test_part_reference_to_unrelated_table_is_accepted(schema_by_backend):
             """
 
     assert {"session__trial", "report__item"} <= _tables(schema)
+
+
+# --- the declaration hook --------------------------------------------------------
+
+
+def test_two_argument_declare_check_override_still_works(schema_by_backend):
+    """An override of _declare_check written for DataJoint 2.3, without foreign_keys, is still called."""
+    schema = schema_by_backend
+    calls = []
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        def _declare_check(self, primary_key, fk_attribute_map):
+            calls.append(("Session", list(primary_key)))
+            super()._declare_check(primary_key, fk_attribute_map)
+
+    assert calls == [("Session", ["session_id"])]
+    assert Session.is_declared
+
+
+def test_two_argument_override_on_a_part_keeps_the_part_rules(schema_by_backend):
+    """A part whose two-argument override calls super() is still checked against the part rules."""
+    schema = schema_by_backend
+    calls = []
+
+    with pytest.raises(DataJointError, match="cannot reference its master"):
+
+        @schema
+        class Session(dj.Entry):
+            definition = """
+            session_id : int32
+            """
+
+            class Link(dj.Part):
+                definition = """
+                -> master
+                link_id : int32
+                ---
+                -> master.proj(other_session="session_id")
+                """
+
+                def _declare_check(self, primary_key, fk_attribute_map):
+                    calls.append("Link")
+                    super()._declare_check(primary_key, fk_attribute_map)
+
+    assert calls == ["Link"]

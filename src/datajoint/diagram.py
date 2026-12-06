@@ -47,7 +47,7 @@ from .expand import (
     plan,
     reads,
     reexpand,
-    substitute,
+    _incoming,
     tables_read,
 )
 from .expression import QueryExpression
@@ -194,10 +194,11 @@ def _require_table(arg, operation):
 
     A table, a table class, and a restriction of a table (``Session & cond``,
     ``Session - cond``, ``Session & cond & dj.Top(...)``) name a node of the
-    dependency graph. A projection, join, aggregation or union is a query, not a
-    table, and names none. So is a restriction applied after ``dj.Top``
-    (``Session & dj.Top(...) & cond``): the limit must be applied first, so the
-    result is a query that selects from the limited table.
+    dependency graph. A projection, join, aggregation, union or ``dj.U``
+    expression is a query, not a table, and names none. So is a restriction
+    applied after ``dj.Top`` (``Session & dj.Top(...) & cond``): the limit must
+    be applied first, so the result is a query that selects from the limited
+    table.
 
     Parameters
     ----------
@@ -211,6 +212,13 @@ def _require_table(arg, operation):
     DataJointError
         If ``arg`` is a query expression that is not a table.
     """
+    from .expression import U
+
+    if isinstance(arg, U):
+        raise DataJointError(
+            f"{operation} takes a table or a restriction of one, not a dj.U expression. A dj.U "
+            'expression can appear inside the restriction, as in `Session & (dj.U("subject_id") & cond)`.'
+        )
     if not isinstance(arg, QueryExpression) or isinstance(arg, Table):
         return
     if len(arg.support) == 1 and isinstance(arg.support[0], Table) and arg.support[0]._top is not None:
@@ -221,8 +229,9 @@ def _require_table(arg, operation):
         )
     raise DataJointError(
         f"{operation} takes a table or a restriction of one, not a projection, join, "
-        f"aggregation or other query; restrict the table instead of projecting it: "
-        f"`Table & cond` selects the same rows as `Table.proj() & cond`."
+        f"aggregation, union or other query. Restrict the table itself: write "
+        f"`Session & cond` instead of `Session.proj(...) & cond`, and "
+        f"`Session & (Subject & cond)` instead of `(Session * Subject) & cond`."
     )
 
 
@@ -242,6 +251,11 @@ def _seed_term(table_expr):
     from .table import FreeTable
 
     name = table_expr.full_table_name
+    for keys in getattr(table_expr, "_unmatched_dicts", ()):
+        logger.warning(
+            f"The seed restricts {name} by a dict that names none of its attributes "
+            f"({', '.join(map(str, keys))}), so it selects all rows of {name}."
+        )
     if table_expr._top is not None:
         keys = table_expr.keys()
         if not keys:
@@ -249,7 +263,7 @@ def _seed_term(table_expr):
         sql = make_condition(FreeTable(table_expr.connection, name), keys, set())
         if sql is True or sql is False:
             return sql
-        return Cond(name, (sql,), frozenset(table_expr.primary_key), True)
+        return Cond(name, (sql,), frozenset(table_expr.primary_key), True, held=True)
     items = list(table_expr.restriction)
     if any(c is False for c in items):
         return False
@@ -277,13 +291,15 @@ def _schema_of(full_table_name: str, adapter) -> str:
     return adapter.split_full_table_name(full_table_name)[0]
 
 
-def _load_graph(connection, schema_names=(), direction=None) -> None:
+def _load_graph(connection, schema_names=(), direction=None, max_rounds=None) -> None:
     """
     Load the connection's dependency graph, without dropping any schema already loaded.
 
     Every diagram on a connection shares one graph. Loading adds the activated
     schemas, ``schema_names``, and, with ``direction``, every schema reachable
-    from them through foreign keys in that direction ("down" or "up").
+    from them through foreign keys in that direction ("down" or "up"), or, with
+    ``max_rounds``, every schema within that many foreign keys of them: a
+    bounded expansion loads only the schemas its steps can reach.
     """
     dependencies = connection.dependencies
     adapter = connection.adapter
@@ -292,7 +308,9 @@ def _load_graph(connection, schema_names=(), direction=None) -> None:
         known |= dependencies._loaded_schemas
     if direction is not None and known:
         find = adapter.find_downstream_schemas_sql if direction == "down" else adapter.find_upstream_schemas_sql
-        while True:
+        rounds = 0
+        while max_rounds is None or rounds < max_rounds:
+            rounds += 1
             listed = ", ".join(adapter.quote_string(s) for s in known)
             new = {row[0] for row in connection.query(find(listed))} - known
             if not new:
@@ -304,19 +322,36 @@ def _load_graph(connection, schema_names=(), direction=None) -> None:
 
 
 _EXPAND_FOR_NUMBER = {
-    "+": 'dj.Diagram.expand(d, "down", max_steps={n})',
-    "-": 'dj.Diagram.expand(d, "up", max_steps={n})',
+    "+": 'dj.Diagram.expand(<diagram>, "down", max_steps={n})',
+    "-": 'dj.Diagram.expand(<diagram>, "up", max_steps={n})',
 }
 
 
-def _refuse_number(arg, operator: str) -> None:
-    """Numbers are never operands of a diagram operator."""
-    if isinstance(arg, numbers.Number) and not isinstance(arg, QueryExpression):
-        message = f"A diagram cannot be combined with a number: d {operator} {arg!r} is not defined."
-        if operator in _EXPAND_FOR_NUMBER and isinstance(arg, numbers.Integral) and not isinstance(arg, bool):
-            replacement = _EXPAND_FOR_NUMBER[operator].format(n=arg)
-            message += f" For the expansion of d by at most {arg} steps, write {replacement}."
-        raise DataJointError(message)
+def _refuse_number(arg, operation: str) -> None:
+    """
+    Numbers are never operands of a diagram operator, nor sources of a diagram.
+
+    Parameters
+    ----------
+    arg : object
+        The operand or source.
+    operation : str
+        An operator (``"+"``, ``"-"``, ``"*"``), or the name of the call that
+        received ``arg``, such as ``"dj.Diagram()"``.
+    """
+    if not isinstance(arg, numbers.Number) or isinstance(arg, QueryExpression):
+        return
+    if operation not in ("+", "-", "*"):
+        raise DataJointError(
+            f"{operation} takes a table, a restricted table, a schema, a module, or a diagram, " f"not the number {arg!r}."
+        )
+    if operation in _EXPAND_FOR_NUMBER and isinstance(arg, numbers.Integral) and not isinstance(arg, bool) and arg >= 0:
+        replacement = _EXPAND_FOR_NUMBER[operation].format(n=arg)
+        raise DataJointError(f"Diagram {operation} {arg!r} is removed in DataJoint 2.4. Use {replacement}.")
+    raise DataJointError(
+        f"Diagram {operation} {arg!r} is not defined: a number is never an operand of a diagram "
+        "operator. + is the union, * the intersection, and - the difference of two diagrams."
+    )
 
 
 class _ClassOnly:
@@ -344,6 +379,19 @@ def _removed(message):
         raise DataJointError(message)
 
     return staticmethod(removed)
+
+
+class _Gone:
+    """A method that no longer exists: reading it raises ``AttributeError``, with the replacement."""
+
+    def __init__(self, message):
+        self.message = message
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, instance, owner):
+        raise AttributeError(self.message, name=self.name, obj=owner if instance is None else instance)
 
 
 _BUILT_BY_CONSTRUCTOR = "it was built by dj.Diagram(), which follows no foreign keys"
@@ -393,6 +441,42 @@ class _Enforced:
         self.direction = direction
         self.restrictions = restrictions
         self.seeds = seeds
+
+
+def _narrow_down(schema, record, narrowed) -> dict:
+    """
+    The restrictions of a downward expansion with some nodes replaced, and the nodes below them recomputed.
+
+    Parameters
+    ----------
+    schema : TraversalSchema
+        The schema description.
+    record : _Enforced
+        The expansion: its restriction of each node and its seed.
+    narrowed : dict
+        The new restriction of some of its nodes.
+
+    Returns
+    -------
+    dict
+        The restriction of each node: the new one for a node in ``narrowed``,
+        the one built again from its parents for a node below one, and the
+        expansion's own otherwise (the same object).
+    """
+    r = record.restrictions
+    nodes = [t for t in r if t in schema.tables]
+    result: dict = {}
+    changed: set = set()
+    for t in schema._sort(schema.table_graph(nodes)):
+        if t in narrowed:
+            result[t] = narrowed[t]
+            changed.add(t)
+        elif any(fk.parent in changed for fk in schema.fks_of(t)):
+            result[t] = or_([record.seeds.get(t)] + _incoming(schema, t, "down", result))
+            changed.add(t)
+        else:
+            result[t] = r[t]
+    return result
 
 
 def _where(restriction, adapter) -> str:
@@ -454,7 +538,7 @@ class Diagram:  # noqa: C901
             frame = inspect.currentframe().f_back
             context = dict(frame.f_globals, **frame.f_locals)
             del frame
-        _refuse_number(source, "+")
+        _refuse_number(source, "dj.Diagram()")
         _require_table(source, "dj.Diagram()")
         if inspect.isclass(source) and issubclass(source, Table):
             source = source()
@@ -676,7 +760,7 @@ class Diagram:  # noqa: C901
             If ``arg`` is a table with a restriction: ``remove()`` acts on whole
             tables. To take rows out of a node, use ``d - (Table & cond)``.
         """
-        _refuse_number(arg, "remove")
+        _refuse_number(arg, "Diagram.remove()")
         if isinstance(arg, Diagram):
             names = set(arg._restrictions)
         else:
@@ -794,7 +878,8 @@ class Diagram:  # noqa: C901
         if isinstance(seed, Diagram):
             source = seed
         else:
-            _refuse_number(seed, "expand")
+            _refuse_number(seed, "dj.Diagram.expand()")
+            _require_table(seed, "dj.Diagram.expand()")
             frame = inspect.currentframe().f_back
             context = dict(frame.f_globals, **frame.f_locals)
             del frame
@@ -804,7 +889,8 @@ class Diagram:  # noqa: C901
         connection = source._connection
         adapter = connection.adapter
         seeds = dict(source._restrictions)
-        _load_graph(connection, {_schema_of(t, adapter) for t in seeds}, direction)
+        # a step crosses one foreign key, and a master and its parts share a schema
+        _load_graph(connection, {_schema_of(t, adapter) for t in seeds}, direction, max_steps)
         schema = _traversal_schema(connection)
         restrictions = plan(schema, seeds, direction, part_integrity, max_steps, origins)
         result = source._new()
@@ -883,9 +969,7 @@ class Diagram:  # noqa: C901
             if r.get(part, False) is not False:
                 where.append(f"({compile_term(r[part], adapter)}) IS NOT TRUE")
         clause = f" WHERE {' AND '.join(f'({w})' for w in where)}" if where else ""
-        return self._connection.query(
-            f"SELECT COUNT(*) FROM (SELECT DISTINCT {carry} FROM {part}{clause}) AS _split"
-        ).fetchone()[0]
+        return self._connection.query(adapter.count_distinct_sql(part, carry, clause)).fetchone()[0]
 
     @staticmethod
     def _report_split(kind, part_integrity, master, part, count) -> None:
@@ -916,12 +1000,18 @@ class Diagram:  # noqa: C901
         )
 
     cascade = _removed(
-        "Diagram.cascade() is removed in 2.4. Use (Table & cond).cascade() or "
-        'dj.Diagram.expand(seed, "down"), which defaults to part_integrity="cascade".'
+        'Diagram.cascade() is removed in DataJoint 2.4. Use dj.Diagram.expand(<seed>, "down", ...), '
+        "or <table>.cascade(...) on a table or a restricted table. "
+        'The default part_integrity is now "cascade" (it was "enforce"): a cascade that reaches '
+        'part rows deletes their whole entity instances. Pass part_integrity="enforce" to refuse '
+        "such a cascade, as Diagram.cascade() did by default."
     )
-    trace = _removed('Diagram.trace() is removed in 2.4. Use (Table & cond).trace() or dj.Diagram.expand(seed, "up").')
-    restrict = _removed(
-        "Diagram.restrict() is removed in 2.4. Use dj.Diagram.expand(): for the rows that depend on "
+    trace = _removed(
+        'Diagram.trace() is removed in DataJoint 2.4. Use dj.Diagram.expand(<seed>, "up", ...), '
+        "or <table>.trace(...) on a table or a restricted table."
+    )
+    restrict = _Gone(
+        "Diagram.restrict() is removed in DataJoint 2.4. Use dj.Diagram.expand(): for the rows that depend on "
         'several seeds at once, intersect their expansions, as in dj.Diagram.expand(a, "down") * '
         'dj.Diagram.expand(b, "down"); to restrict one node, add or subtract a restricted table.'
     )
@@ -1040,17 +1130,23 @@ class Diagram:  # noqa: C901
         runs must not read a table deleted from before it. Every restriction that
         reads a table other than a proper ancestor of its node (such as the lift
         of a master from its parts, a seed restricted by a descendant, a subquery
-        on the node's own table, or the right operand of a difference), or a
-        string condition with a subquery, is replaced by the primary keys it
-        selects, held in a temporary table on the server before anything is
-        deleted. The others stay subqueries: the tables they read are deleted
-        after their node. A restriction that refers to one already replaced
-        reads its keys.
+        on the node's own table, or the right operand of a difference), a string
+        condition with a subquery, or keys read when the diagram was built, is
+        replaced by the primary keys it selects, held in a temporary table on the
+        server before anything is deleted. The others stay subqueries: the tables
+        they read are deleted after their node.
+
+        Each replacement belongs to its own node. A node whose restriction is the
+        same term as that of a parent, through a required foreign key that keeps
+        the attribute names, and that reads only the parent's primary key, reads
+        the parent's keys instead of holding its own: it selects the rows that
+        reference those parent rows. No other node's restriction is changed,
+        because one term can stand for the rows of several tables.
 
         Before that, the check of each ``"enforce"`` expansion runs again. For a
         downward one, the master rows it holds are held as keys, each of its
         part rows must have its master among them, and its parts are deleted as
-        all part rows of those masters.
+        all part rows of those masters, with the rows that depend on them.
 
         Call it inside the delete's transaction.
 
@@ -1068,28 +1164,56 @@ class Diagram:  # noqa: C901
         adapter = self._connection.adapter
         graph = self._graph
         schema = _traversal_schema(self._connection)
-        rewrite: dict = {}
         node_level: dict = {}
         for record in self._enforced:
-            self._check_again(record, schema, keys, rewrite, node_level)
-        replace: dict = {}
+            self._check_again(record, schema, keys, node_level)
+        held: dict = {}  # node -> the keys (or False) its restriction selects, held on the server
         restrictions = {}
         order = self._order()
         for name in order:
             original = self._restrictions[name]
             r = node_level.get(name, original)
-            if rewrite or replace:
-                r = substitute(r, {**rewrite, **replace})
             if r is not True and r is not False:
                 ancestors = nx.ancestors(graph, name) if name in graph else set()
                 if any(t is None or t not in ancestors for t in tables_read(r)):
-                    r = keys.materialize(name, self._primary_key(name, schema), _where(r, adapter))
-                    if original is not True and original is not False:
-                        replace[id(original)] = r
+                    shared = self._parent_keys(schema, name, r, held) if r is original else None
+                    if shared is not None:
+                        r = shared
+                    else:
+                        r = keys.materialize(name, self._primary_key(name, schema), _where(r, adapter))
+                    if name not in node_level:
+                        held[name] = r
             restrictions[name] = r
         return [
             (name, None if restrictions[name] is False else _where(restrictions[name], adapter)) for name in reversed(order)
         ]
+
+    def _parent_keys(self, schema, name, r, held):
+        """
+        The keys held for a parent whose restriction is ``r`` itself, if they select the same rows of ``name``.
+
+        They do when the foreign key to the parent is required and keeps the
+        attribute names, ``r`` reads only the parent's primary key, and the keys
+        are on attributes of that primary key: each row of ``name`` then meets
+        ``r`` exactly when the parent row it references does. None if no parent
+        qualifies.
+        """
+        if name not in schema.tables:
+            return None
+        attrs = reads(r)
+        if attrs is None:
+            return None
+        for fk in schema.fks_of(name):
+            parent = fk.parent
+            if parent not in held or self._restrictions.get(parent) is not r:
+                continue
+            if fk.renamed or schema.is_nullable(fk):
+                continue
+            parent_key = set(schema.primary_key(parent))
+            keys = held[parent]
+            if attrs <= parent_key and (keys is False or set(keys.attrs) <= parent_key):
+                return keys
+        return None
 
     def _primary_key(self, name, schema) -> tuple:
         if name in schema.tables:
@@ -1098,7 +1222,7 @@ class Diagram:  # noqa: C901
 
         return tuple(FreeTable(self._connection, name).primary_key)
 
-    def _check_again(self, record, schema, keys, rewrite, node_level) -> None:
+    def _check_again(self, record, schema, keys, node_level) -> None:
         """
         Run the check of one ``"enforce"`` expansion again, inside the delete's transaction.
 
@@ -1106,9 +1230,11 @@ class Diagram:  # noqa: C901
         expansion holds are held as keys; every part row the expansion holds, of
         each compared part, must have its master among them. Each part of the
         group that the expansion reaches is then deleted as every part row of
-        those masters, so a part row inserted since the diagram was built is
-        deleted only with its master. Up: every master row the expansion holds
-        must still come with all its part rows.
+        those masters, and the rows that depend on the parts follow them, so a
+        part row inserted since the diagram was built is deleted only with its
+        master. This applies to each node where the diagram holds exactly the
+        expansion's rows; elsewhere the check alone runs. Up: every master row
+        the expansion holds must still come with all its part rows.
         """
         r = record.restrictions
         if record.direction == "up":
@@ -1122,8 +1248,7 @@ class Diagram:  # noqa: C901
             return
         adapter = self._connection.adapter
         quote = adapter.quote_identifier
-        # the diagram is this expansion alone: a part that holds all rows can be rewritten too
-        alone = r.keys() == self._restrictions.keys() and all(self._restrictions[t] is r[t] for t in r)
+        narrowed: dict = {}
         for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
             parts = schema.members(master)[1:]
             compared = [p for p in parts if self._compared_down(schema, record, p)]
@@ -1137,20 +1262,22 @@ class Diagram:  # noqa: C901
                 split = and_([r[part], is_not_true(reexpand(schema, part, held))])
                 if split is False:
                     continue
-                count = keys.run(
-                    f"SELECT COUNT(*) FROM (SELECT DISTINCT {carry} FROM {part}{_where(split, adapter)}) AS _split"
-                ).fetchone()[0]
+                count = keys.run(adapter.count_distinct_sql(part, carry, _where(split, adapter))).fetchone()[0]
                 if count:
                     self._report_split("down", "enforce", master, part, count)
             for part in parts:
-                term = r.get(part, False)
-                if term is False:
-                    continue
-                new = reexpand(schema, part, held)
-                if term is not True:
-                    rewrite[id(term)] = new
-                elif alone:
-                    node_level[part] = new
+                if r.get(part, False) is not False:
+                    narrowed[part] = reexpand(schema, part, held)
+        if not narrowed:
+            return
+        # the diagram is this expansion alone: a node that holds all rows or none can be replaced too
+        alone = r.keys() == self._restrictions.keys() and all(self._restrictions[t] is r[t] for t in r)
+        for name, term in _narrow_down(schema, record, narrowed).items():
+            if term is r[name] or self._restrictions.get(name, False) is not r[name]:
+                continue
+            if isinstance(r[name], bool) and not alone:
+                continue
+            node_level[name] = term
 
     @staticmethod
     def _compared_down(schema, record, part) -> bool:
@@ -1203,6 +1330,7 @@ class Diagram:  # noqa: C901
             table._restriction_attributes = None
             table._restriction_attributes_exact = True
             table._top = None
+            table._unmatched_dicts = ()
         elif isinstance(key, str):
             if "`" in key or '"' in key:
                 full_name = key

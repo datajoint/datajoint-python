@@ -227,7 +227,7 @@ def declare(drawn: Drawn, schema_obj, dj) -> dict:
         parts = {n: d for n, d in drawn.definitions.items() if d[2] == name}
         for pname, (pclass, pdef, _) in parts.items():
             attrs[pclass] = type(pclass, (dj.Part,), {"definition": pdef})
-        cls = type(class_name, (dj.Manual,), attrs)
+        cls = type(class_name, (dj.Entry,), attrs)
         context[class_name] = cls
         schema_obj(cls, context=context)
         classes[name] = cls

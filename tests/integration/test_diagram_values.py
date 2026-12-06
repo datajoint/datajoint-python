@@ -141,11 +141,53 @@ def test_difference_keeps_every_node_and_removes_rows_by_membership(k):
 
 def test_numbers_are_never_operands(k):
     d = dj.Diagram(k["Session"])
-    for operation in (lambda: d + 1, lambda: d - 2, lambda: d + True, lambda: d * 1, lambda: d - 0.5):
-        with pytest.raises(DataJointError, match="cannot be combined with a number"):
-            operation()
-    with pytest.raises(DataJointError, match=r'dj\.Diagram\.expand\(d, "up", max_steps=2\)'):
+    with pytest.raises(DataJointError, match=r"Diagram \+ 1 is removed in DataJoint 2\.4\. Use dj\.Diagram\.expand\("):
+        d + 1
+    with pytest.raises(
+        DataJointError,
+        match=r'Diagram - 2 is removed in DataJoint 2\.4\. Use dj\.Diagram\.expand\(<diagram>, "up", max_steps=2\)\.',
+    ):
         d - 2
+    for operation in (lambda: d + True, lambda: d * 1, lambda: d - 0.5, lambda: d + -1):
+        with pytest.raises(DataJointError, match="is not defined: a number is never an operand"):
+            operation()
+    with pytest.raises(DataJointError, match=r"dj\.Diagram\(\) takes .* not the number 3"):
+        dj.Diagram(3)
+    with pytest.raises(DataJointError, match=r"dj\.Diagram\.expand\(\) takes .* not the number 3"):
+        dj.Diagram.expand(3, "down")
+    with pytest.raises(DataJointError, match=r"Diagram\.remove\(\) takes .* not the number 1"):
+        d.remove(1)
+
+
+def test_queries_are_refused_as_sources_with_the_restriction_to_write(k):
+    Session, Subject = k["Session"], k["Subject"]
+    join_advice = r"`Session & \(Subject & cond\)` instead of `\(Session \* Subject\) & cond`"
+    with pytest.raises(DataJointError, match=r"dj\.Diagram\(\) takes a table.*" + join_advice):
+        dj.Diagram(Session * Subject)
+    with pytest.raises(DataJointError, match=r"dj\.Diagram\.expand\(\) takes a table.*Session\.proj\(\.\.\.\)"):
+        dj.Diagram.expand(Session.proj(), "down")
+    with pytest.raises(DataJointError, match=r"dj\.Diagram\(\) takes a table .* not a dj\.U expression"):
+        dj.Diagram(dj.U("subject_id"))
+    with pytest.raises(DataJointError, match=r"dj\.Diagram\.expand\(\) takes a table .* not a dj\.U expression"):
+        dj.Diagram.expand(dj.U("subject_id"), "down")
+
+
+def test_a_dict_that_names_no_attribute_warns_as_a_seed(k, caplog):
+    Session = k["Session"]
+    seed = Session & {"no_such_attr": 1}
+    assert len(seed) == len(Session())  # all rows, as in any restriction
+    for build in (lambda: dj.Diagram(seed), lambda: dj.Diagram.expand(seed, "down"), lambda: seed.cascade()):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="datajoint"):
+            d = build()
+        assert d.counts()[Session.full_table_name] == len(Session())
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("names none of its attributes" in m and "no_such_attr" in m for m in messages), messages
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="datajoint"):
+        dj.Diagram(Session & {"subject_id": 1})
+        dj.Diagram(Session & {})
+    assert not [r for r in caplog.records if "names none of its attributes" in r.getMessage()]
 
 
 def test_expand_is_called_on_the_class(k):
@@ -165,12 +207,17 @@ def test_expand_is_called_on_the_class(k):
 
 def test_removed_calls_name_their_replacements(k):
     Session = k["Session"]
-    with pytest.raises(DataJointError, match=r"\.cascade\(\)"):
+    with pytest.raises(DataJointError, match=r"Diagram\.cascade\(\) is removed in DataJoint 2\.4") as error:
         dj.Diagram.cascade(Session)
-    with pytest.raises(DataJointError, match=r"\.trace\(\)"):
+    assert 'The default part_integrity is now "cascade" (it was "enforce")' in str(error.value)
+    assert 'Pass part_integrity="enforce" to refuse such a cascade' in str(error.value)
+    with pytest.raises(DataJointError, match=r"Diagram\.trace\(\) is removed in DataJoint 2\.4.*<table>\.trace"):
         dj.Diagram.trace(Session)
-    with pytest.raises(DataJointError, match=r"dj\.Diagram\.expand"):
+    # restrict() no longer exists: reading it raises AttributeError, which names the replacement
+    with pytest.raises(AttributeError, match=r"dj\.Diagram\.expand"):
         dj.Diagram(Session).restrict(Session & {"subject_id": 1})
+    assert not hasattr(dj.Diagram(Session), "restrict")
+    assert not hasattr(dj.Diagram, "restrict")
 
 
 def test_cascade_and_trace_are_expand(k):
@@ -292,3 +339,50 @@ def test_all_rows_propagate_down_along_required_foreign_keys(k):
     assert d.counts()[Flag.full_table_name] == 2
     up = dj.Diagram.expand(Session, "up")
     assert up.counts()[Subject.full_table_name] == 3  # not subject 4, which has no sessions
+
+
+def test_bounded_expansion_loads_only_the_schemas_its_steps_reach(connection_by_backend, db_creds_by_backend):
+    """dj.Diagram.expand(..., max_steps=n) loads the schemas within n foreign keys; without it, all reachable ones."""
+    backend = db_creds_by_backend["backend"]
+    test_id = str(int(time.time() * 1000))[-8:]
+    names = [f"djtest_dvload{i}_{backend}_{test_id}"[:64] for i in (1, 2, 3)]
+    schemas = [dj.Schema(name, connection=connection_by_backend) for name in names]
+    other = None
+    try:
+
+        @schemas[0]
+        class First(dj.Entry):
+            definition = """
+            first_id : int32
+            """
+
+        @schemas[1]
+        class Second(dj.Entry):
+            definition = """
+            -> First
+            second_id : int32
+            """
+
+        @schemas[2]
+        class Third(dj.Entry):
+            definition = """
+            -> Second
+            third_id : int32
+            """
+
+        # a new session that has activated none of the schemas
+        other = dj.Connection(
+            host=db_creds_by_backend["host"], user=db_creds_by_backend["user"], password=db_creds_by_backend["password"]
+        )
+        first = dj.FreeTable(other, First.full_table_name)
+        d = dj.Diagram.expand(first, "down", max_steps=1)
+        assert set(d.tables) == {First.full_table_name, Second.full_table_name}
+        assert other.dependencies._loaded_schemas == {names[0], names[1]}
+        d = dj.Diagram.expand(first, "down")
+        assert Third.full_table_name in d.tables
+        assert other.dependencies._loaded_schemas >= set(names)
+    finally:
+        if other is not None:
+            other.close()
+        for schema in reversed(schemas):
+            schema.drop(prompt=False)

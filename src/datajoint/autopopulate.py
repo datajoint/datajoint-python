@@ -735,6 +735,15 @@ class AutoPopulate:
                 jobs.complete(key)
             return False
 
+        vanished = self._vanished_parent(key)
+        if vanished is not None:
+            # Another session deleted a row the key references after the key was
+            # read from the key source: skip it and record no error.
+            if not is_generator:
+                self.connection.cancel_transaction()
+            logger.info(f"Skipping {key} -> {self.full_table_name}: {vanished}")
+            return False
+
         logger.jobs(f"Making {key} -> {self.full_table_name}")
         self.__class__._allow_insert = True
 
@@ -763,6 +772,9 @@ class AutoPopulate:
                 computed_result = next(gen)  # perform the computation
                 # fetch and insert inside a transaction
                 self.connection.start_transaction()
+                vanished = self._vanished_parent(key)
+                if vanished is not None:
+                    raise KeyVanished(vanished)
                 if self._upstream is not None:
                     # make_fetch runs again: it fixes its made references again before reading above them
                     self._upstream._reset()
@@ -789,6 +801,17 @@ class AutoPopulate:
                 self.connection.cancel_transaction()
             except LostConnectionError:
                 pass
+            if isinstance(error, Exception) and not isinstance(error, LostConnectionError):
+                # make() failed, for example inserting a row whose parent another
+                # session deleted while make() ran: if a row the key references is
+                # gone, the key has left the key source, and the job is skipped.
+                try:
+                    vanished = self._vanished_parent(key)
+                except Exception:
+                    vanished = None
+                if vanished is not None:
+                    logger.info(f"Skipping {key} -> {self.full_table_name}: {vanished}")
+                    return False
             error_message = "{exception}{msg}".format(
                 exception=error.__class__.__name__,
                 msg=": " + str(error) if str(error) else "",
@@ -829,6 +852,31 @@ class AutoPopulate:
             # trace from the previous call.
             self._upstream = None
             self._upstream_key = None
+
+    def _vanished_parent(self, key: dict[str, Any]) -> str | None:
+        """
+        Describe the first row that ``key`` references through the primary key and that no longer exists.
+
+        Each foreign key in the primary key is checked with one parameterized
+        query, so the check does not depend on how a condition quotes values.
+
+        Returns
+        -------
+        str or None
+            A description of the missing row, or None if every such row exists.
+        """
+        connection = self.connection
+        quote = connection.adapter.quote_identifier
+        for parent, props in connection.dependencies.parents(self.full_table_name, primary=True):
+            pairs = [(child_attr, parent_attr) for child_attr, parent_attr in props["attr_map"].items() if child_attr in key]
+            if not pairs:
+                continue
+            where = " AND ".join(f"{quote(parent_attr)} = %s" for _, parent_attr in pairs)
+            args = tuple(key[child_attr] for child_attr, _ in pairs)
+            if connection.query(f"SELECT 1 FROM {parent} WHERE {where} LIMIT 1", args=args).fetchone() is None:
+                parent_key = {parent_attr: key[child_attr] for child_attr, parent_attr in pairs}
+                return f"the row {parent_key} of {parent}, which the key references, no longer exists."
+        return None
 
     def progress(self, *restrictions: Any, display: bool = False) -> tuple[int, int]:
         """

@@ -67,13 +67,13 @@ def test_diagram_algebra(schema_simp):
     assert diag5._restrictions[B.full_table_name] is False
     assert diag5._restrictions[A.full_table_name] is True
     for number in (1, 0, True, 2.5):
-        with _pytest.raises(dj.DataJointError, match="cannot be combined with a number"):
+        with _pytest.raises(dj.DataJointError, match="removed in DataJoint 2.4|is not defined"):
             diag0 + number
-        with _pytest.raises(dj.DataJointError, match="cannot be combined with a number"):
+        with _pytest.raises(dj.DataJointError, match="removed in DataJoint 2.4|is not defined"):
             diag0 - number
-    with _pytest.raises(dj.DataJointError, match=r'dj.Diagram.expand\(d, "down", max_steps=3\)'):
+    with _pytest.raises(dj.DataJointError, match=r'dj.Diagram.expand\(<diagram>, "down", max_steps=3\)'):
         diag0 + 3
-    with _pytest.raises(dj.DataJointError, match=r'dj.Diagram.expand\(d, "up", max_steps=3\)'):
+    with _pytest.raises(dj.DataJointError, match=r'dj.Diagram.expand\(<diagram>, "up", max_steps=3\)'):
         diag0 - 3
 
 

@@ -130,6 +130,12 @@ class TraversalSchema:
     carry : dict[str, dict[str, str]]
         For each member of a group, the attribute that carries each attribute of
         the master's primary key. The master maps its key onto itself.
+    stray : tuple[ForeignKey, ...]
+        Foreign keys between two members of one group that map the master's key
+        onto other attributes than the ones that carry it, such as a second,
+        renamed reference of a part to its master. They link rows of two entity
+        instances of the group. Parts declared before DataJoint 2.4 may have
+        them; later declarations are refused.
     """
 
     def __init__(self, tables: Iterable[TableInfo], foreign_keys: Iterable[ForeignKey]) -> None:
@@ -150,6 +156,8 @@ class TraversalSchema:
         self.carry: dict[str, dict[str, str]] = {}
         for master, members in self.parts.items():
             self._find_chains(master, members)
+        self.stray = tuple(fk for fk in self.foreign_keys if self._is_stray(fk))
+        self._stray_set = frozenset(self.stray)
 
     @classmethod
     def from_graph(cls, graph: nx.MultiDiGraph, names: Iterable[str] | None = None) -> TraversalSchema:
@@ -198,7 +206,8 @@ class TraversalSchema:
         except nx.NetworkXUnfeasible:  # pragma: no cover - foreign keys form no cycle
             order = list(parts)
         for part in order:
-            for fk in self._fks_of[part]:
+            # a reference that keeps the attribute names is the chain when there is one
+            for fk in sorted(self._fks_of[part], key=lambda fk: fk.renamed):
                 if fk.parent not in carry or self.is_nullable(fk):
                     continue
                 by_parent = {p: c for c, p in fk.attr_map}
@@ -228,10 +237,39 @@ class TraversalSchema:
         """True if any attribute of the foreign key can be NULL in the child."""
         return bool(set(fk.attributes) & self.tables[fk.child].nullable)
 
-    def is_free(self, fk: ForeignKey) -> bool:
-        """True if the foreign key lies inside one group: it costs no step."""
+    def _is_stray(self, fk: ForeignKey) -> bool:
         group = self.group_of.get(fk.child)
-        return group is not None and self.group_of.get(fk.parent) == group
+        if group is None or self.group_of.get(fk.parent) != group:
+            return False
+        by_parent = {p: c for c, p in fk.attr_map}
+        child, parent = self.carry[fk.child], self.carry[fk.parent]
+        return any(by_parent.get(parent[m]) != child[m] for m in self.tables[group].primary_key)
+
+    def is_free(self, fk: ForeignKey) -> bool:
+        """True if the foreign key lies inside one group and stays inside one entity instance: it costs no step."""
+        group = self.group_of.get(fk.child)
+        return group is not None and self.group_of.get(fk.parent) == group and fk not in self._stray_set
+
+    def check_no_stray(self, tables: Iterable[str]) -> None:
+        """
+        Raise if a group among ``tables`` has a foreign key that links two of its entity instances.
+
+        ``part_integrity="cascade"`` treats each group as one node, which such a
+        foreign key would turn into a cycle.
+        """
+        tables = set(tables)
+        for fk in self.stray:
+            if fk.child in tables:
+                attributes = ", ".join(c if c == p else f"{c} -> {p}" for c, p in fk.attr_map)
+                raise DataJointError(
+                    f"The part {fk.child} references {fk.parent}, in its own master-part group, "
+                    f"under other attributes than the ones that carry the master's key ({attributes}). "
+                    "That foreign key links rows of two entity instances, so "
+                    'part_integrity="cascade" cannot keep entity instances whole across it. '
+                    "DataJoint 2.4 refuses such a part when it is declared; this one was declared "
+                    'earlier. Use part_integrity="enforce" or "ignore", which follow foreign keys '
+                    "alone, or declare the part again without that foreign key."
+                )
 
     def members(self, master: str) -> tuple:
         """The master and the parts in its group, master first."""
@@ -315,12 +353,17 @@ class Cond:
         True if every identifier in ``sql`` names an attribute of the table, so
         the condition can be applied under renamed attributes. False for a string
         condition and for a condition with a subquery.
+    held : bool
+        True if the condition lists primary keys read when the diagram was built,
+        as for a ``dj.Top`` seed. A delete holds such keys in a temporary table
+        on the server instead of repeating the list in each of its statements.
     """
 
     table: str
     sql: tuple
     reads: frozenset | None = None
     renamable: bool = False
+    held: bool = False
 
 
 @dataclass(frozen=True)
@@ -516,12 +559,17 @@ def depth(term) -> int:
 
 
 def tables_read(term) -> set:
-    """The tables a restriction's subqueries read, at any depth; None in the set when unknown."""
+    """
+    The tables a restriction's subqueries read, at any depth; None in the set when unknown.
+
+    A condition that lists keys read when the diagram was built counts as unknown
+    too, so that a delete holds those keys on the server.
+    """
     found: set = set()
 
     def visit(t):
         if isinstance(t, Cond):
-            if any(_has_select(s) for s in t.sql):
+            if t.held or any(_has_select(s) for s in t.sql):
                 found.add(None)  # a subquery in compiled or raw SQL: its tables are not parsed
         elif isinstance(t, Passed):
             visit(t.term)
@@ -804,6 +852,8 @@ def plan(
     nodes = node_set(schema, active | (set(origins) & set(schema.tables)), direction, part_integrity, max_steps)
     nodes |= set(seeds)
     cascade = part_integrity == "cascade"
+    if cascade:
+        schema.check_no_stray(nodes)
     if max_steps is not None and max_steps < _longest_path(schema, active, nodes, direction, cascade):
         restrictions = _bounded_pass(schema, seeds, direction, cascade, nodes, max_steps)
     elif cascade:

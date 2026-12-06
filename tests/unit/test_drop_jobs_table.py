@@ -1,5 +1,5 @@
 """
-Unit tests: drop_quick() drops the jobs table of a Computed or Imported table,
+Unit tests: drop_quick() drops the jobs table of a Compute or Ingest table,
 and of no other table (#1601). The database is a mock that records each query.
 """
 
@@ -54,19 +54,19 @@ def test_auto_populated_table_drops_its_jobs_table(adapter, table_name):
 
 @pytest.mark.parametrize("table_name", ["result", "#result", "__result__part"])
 def test_other_tiers_leave_jobs_tables(adapter, table_name):
-    """A Manual, Lookup or Part table never drops a jobs table, even one its name maps to."""
+    """An Entry, Lookup or Part table never drops a jobs table, even one its name maps to."""
     dropped = _dropped(adapter, table_name, declared={table_name, "~~result", "~~result__part"})
     assert dropped == [f"DROP TABLE {adapter.make_full_table_name('s', table_name)}"]
 
 
 def test_missing_jobs_table_is_skipped(adapter):
-    """A Computed table whose jobs table was never declared drops only itself."""
+    """A Compute table whose jobs table was never declared drops only itself."""
     dropped = _dropped(adapter, "__result", declared={"__result"})
     assert dropped == [f"DROP TABLE {adapter.make_full_table_name('s', '__result')}"]
 
 
 @pytest.mark.parametrize("table_name, namesake", [("_result", "__result"), ("__result", "_result")])
 def test_shared_jobs_table_is_kept(adapter, table_name, namesake):
-    """An Imported `_result` and a Computed `__result` share `~~result`: dropping one keeps it."""
+    """An Ingest `_result` and a Compute `__result` share `~~result`: dropping one keeps it."""
     dropped = _dropped(adapter, table_name, declared={table_name, namesake, "~~result"})
     assert dropped == [f"DROP TABLE {adapter.make_full_table_name('s', table_name)}"]

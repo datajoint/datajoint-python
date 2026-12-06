@@ -195,8 +195,8 @@ def test_cascade_minus_trace(k_schema):
     assert len(Session()) == 0 and len(Trial()) == 0 and Flag.to_arrays("flag_id").tolist() == [3]
 
 
-def test_parallel_foreign_keys_refer_to_the_same_keys_twice(schema_by_backend):
-    """A child with two foreign keys to a node held as keys names its table of keys twice in one DELETE."""
+def test_parallel_foreign_keys_to_a_node_held_as_keys(schema_by_backend):
+    """A child with two foreign keys to a node held as keys selects its own rows before anything is deleted."""
     schema = schema_by_backend
 
     @schema
@@ -215,6 +215,69 @@ def test_parallel_foreign_keys_refer_to_the_same_keys_twice(schema_by_backend):
     Ext.insert([{"ext_id": i} for i in (1, 2, 3)])
     Pair.insert([{"a": 1, "b": 2}, {"a": 2, "b": 3}, {"a": 3, "b": 3}])
     seed = Ext & (Pair & "a = 1").proj(ext_id="a")  # restricted by a descendant: held as keys
+    counts = delete_matches_preview(seed.cascade(), [Ext, Pair])
+    assert counts[Ext.full_table_name] == 1 and counts[Pair.full_table_name] == 1
+    assert sorted(zip(*Pair.to_arrays("a", "b"))) == [(2, 3), (3, 3)]
+
+
+def test_a_statement_that_refers_to_the_same_keys_twice(schema_by_backend):
+    """
+    A DELETE that names one table of keys twice gets a copy for the second reference on MySQL.
+
+    An "enforce" delete deletes the parts it compares with their master as the
+    parts of the masters it holds, read from a table of keys; a child that
+    references two such parts under renamed attributes reads that table twice.
+    """
+    schema = schema_by_backend
+
+    @schema
+    class Lab(dj.Entry):
+        definition = """
+        lab_id : int32
+        """
+
+    @schema
+    class Rig(dj.Entry):
+        definition = """
+        rig_id : int32
+        ---
+        -> Lab
+        """
+
+        class Left(dj.Part):
+            definition = """
+            -> master
+            left_id : int32
+            ---
+            -> Lab
+            """
+
+        class Right(dj.Part):
+            definition = """
+            -> master
+            right_id : int32
+            ---
+            -> Lab
+            """
+
+    @schema
+    class Link(dj.Entry):
+        definition = """
+        -> Rig.Left.proj(rig_a='rig_id')
+        -> Rig.Right.proj(rig_b='rig_id')
+        """
+
+    Lab.insert([{"lab_id": i} for i in (1, 2)])
+    Rig.insert([{"rig_id": i, "lab_id": i} for i in (1, 2)])
+    Rig.Left.insert([{"rig_id": i, "left_id": 0, "lab_id": i} for i in (1, 2)])
+    Rig.Right.insert([{"rig_id": i, "right_id": 0, "lab_id": i} for i in (1, 2)])
+    Link.insert(
+        [
+            {"rig_a": 1, "left_id": 0, "rig_b": 1, "right_id": 0},
+            {"rig_a": 1, "left_id": 0, "rig_b": 2, "right_id": 0},
+            {"rig_a": 2, "left_id": 0, "rig_b": 2, "right_id": 0},
+        ]
+    )
     copy = KeyTables._copy
     copies = []
 
@@ -223,11 +286,13 @@ def test_parallel_foreign_keys_refer_to_the_same_keys_twice(schema_by_backend):
         return copy(self, name, number)
 
     with mock.patch.object(KeyTables, "_copy", recording_copy):
-        counts = delete_matches_preview(seed.cascade(), [Ext, Pair])
+        counts = (Lab & {"lab_id": 1}).cascade(part_integrity="enforce").counts()
+        deleted = (Lab & {"lab_id": 1}).delete(prompt=False, part_integrity="enforce")
     # MySQL names a temporary table once per statement: the second reference uses a copy
     assert bool(copies) == schema.connection.adapter.temporary_table_once_per_statement
-    assert counts[Ext.full_table_name] == 1 and counts[Pair.full_table_name] == 1
-    assert sorted(zip(*Pair.to_arrays("a", "b"))) == [(2, 3), (3, 3)]
+    assert deleted == counts[Lab.full_table_name] == 1
+    assert counts[Rig.full_table_name] == 1 and counts[Link.full_table_name] == 2
+    assert Link.keys() == [{"rig_a": 2, "left_id": 0, "rig_b": 2, "right_id": 0}]
 
 
 def test_temporary_tables_are_dropped(k_schema, connection_by_backend):

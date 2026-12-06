@@ -186,7 +186,7 @@ def test_diagram_rejects_a_projection(subject):
         lambda: dj.Diagram(Subject) * (Subject.proj() & "subject_id = 1"),
         lambda: dj.Diagram.expand(Subject * Subject.proj(other="subject_id"), "down"),
     ):
-        with pytest.raises(DataJointError, match="restrict the table"):
+        with pytest.raises(DataJointError, match="Restrict the table itself"):
             build()
     # a restriction after dj.Top selects from the limited table: a query, not a table
     top_then_restrict = Subject & dj.Top(2, "subject_id DESC") & "subject_id > 1"

@@ -261,9 +261,12 @@ class _RestrictionAttributes(set):
 
     ``exact`` is False once a string condition is read: its names come from
     ``extract_column_names``, which parses the SQL text and can miss some.
+    ``unmatched`` holds the keys of each non-empty dict that names none of the
+    attributes, and so selects all rows.
     """
 
     exact = True
+    unmatched: tuple = ()
 
 
 def assert_join_compatibility(
@@ -552,6 +555,8 @@ def make_condition(
     if isinstance(condition, collections.abc.Mapping):
         common_attributes = set(c.split(".", 1)[0] for c in condition).intersection(query_expression.heading.names)
         if not common_attributes:
+            if condition and isinstance(columns, _RestrictionAttributes):
+                columns.unmatched = columns.unmatched + (tuple(condition),)
             return not negate  # no matching attributes -> evaluates to True
         columns.update(common_attributes)
         return combine_conditions(

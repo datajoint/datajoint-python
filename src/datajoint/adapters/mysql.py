@@ -1034,6 +1034,22 @@ class MySQLAdapter(DatabaseAdapter):
         """The privilege a session needs to create temporary tables, for error messages."""
         return "CREATE TEMPORARY TABLES on the schema"
 
+    def count_distinct_sql(self, table: str, columns: str, where: str) -> str:
+        """
+        Count distinct values over the selected rows held apart first.
+
+        Read straight from the table, ``SELECT DISTINCT`` with a condition that
+        holds a ``NOT EXISTS`` can be planned on MySQL 8.4 as a skip scan for
+        deduplication that runs before the NOT EXISTS test: it keeps one row
+        per value before the condition is tested, and so drops values the
+        condition selects. Selecting the rows in a derived table that is not merged into
+        the query avoids that plan.
+        """
+        return (
+            f"SELECT COUNT(*) FROM (SELECT /*+ NO_MERGE(_rows) */ DISTINCT {columns} "
+            f"FROM (SELECT {columns} FROM {table}{where}) AS _rows) AS _distinct"
+        )
+
     def commit_sql(self) -> str:
         """Generate COMMIT statement."""
         return "COMMIT"

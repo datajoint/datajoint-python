@@ -375,3 +375,41 @@ def test_skip_after_a_nullable_reference_requires_every_attribute_set():
     rows = rows_by_table(Evaluator(schema, db).rows(restrictions))
     assert rows["subject"] == {(1,)}
     assert rows["surgery"] == {(1, 1)}
+
+
+# =============================================================================
+# A part declared before 2.4 with a second, renamed reference to its master
+# =============================================================================
+
+
+def _legacy_link_schema(renamed: str) -> TraversalSchema:
+    """Session with a part Link that references its master twice: as ``-> master`` and under ``renamed``."""
+    return TraversalSchema(
+        [
+            TableInfo("session", ("session_id",)),
+            TableInfo("session__link", ("link_id", "session_id"), master="session"),
+        ],
+        sorted(
+            [
+                ForeignKey("session__link", "session", (("session_id", "session_id"),)),
+                ForeignKey("session__link", "session", ((renamed, "session_id"),)),
+            ],
+            key=lambda fk: (fk.child, fk.parent, fk.attr_map),
+        ),
+    )
+
+
+@pytest.mark.parametrize("renamed", ["other_session", "zz_session"])
+def test_legacy_second_reference_to_master(renamed):
+    """The unrenamed reference is the chain; the renamed one is not free, and "cascade" refuses the group."""
+    ts = _legacy_link_schema(renamed)
+    assert ts.carry["session__link"] == {"session_id": "session_id"}
+    (stray,) = ts.stray
+    assert stray.attr_map == ((renamed, "session_id"),) and not ts.is_free(stray)
+    seed = cond("session", "session_id=1", {"session_id"})
+    with pytest.raises(DataJointError, match="cannot keep entity instances whole"):
+        plan(ts, {"session": seed}, "down")
+    # following foreign keys alone, the link rows that reference session 1 under the renamed key are reached
+    r = plan(ts, {"session": seed}, "down", "enforce")
+    terms = r["session__link"].terms
+    assert {t.rename if isinstance(t, Passed) else None for t in terms} == {((renamed, "session_id"),), None}

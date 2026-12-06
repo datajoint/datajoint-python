@@ -56,7 +56,7 @@ def test_drop_removes_jobs_table(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
@@ -69,7 +69,7 @@ def test_drop_removes_jobs_table(schema_by_backend):
         contents = [(1,), (2,)]
 
     @schema
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -89,7 +89,7 @@ def test_drop_removes_jobs_table(schema_by_backend):
     assert not get_table_lineages(schema.connection, schema.database, "~~result")
 
     @schema
-    class Result(dj.Computed):  # same name, primary key now includes Param
+    class Result(dj.Compute):  # same name, primary key now includes Param
         definition = """
         -> Item
         -> Param
@@ -111,13 +111,13 @@ def test_drop_quick_removes_jobs_table(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -147,13 +147,13 @@ def test_cascading_drop_removes_only_dropped_tables_jobs(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema
-    class Stage1(dj.Computed):
+    class Stage1(dj.Compute):
         definition = """
         -> Item
         ---
@@ -164,7 +164,7 @@ def test_cascading_drop_removes_only_dropped_tables_jobs(schema_by_backend):
             self.insert1(dict(key, value=key["item"]))
 
     @schema
-    class Stage2(dj.Computed):
+    class Stage2(dj.Compute):
         definition = """
         -> Stage1
         ---
@@ -175,7 +175,7 @@ def test_cascading_drop_removes_only_dropped_tables_jobs(schema_by_backend):
             raise RuntimeError("not ready")
 
     @schema
-    class Other(dj.Computed):
+    class Other(dj.Compute):
         definition = """
         -> Item
         ---
@@ -205,17 +205,17 @@ def test_cascading_drop_removes_only_dropped_tables_jobs(schema_by_backend):
 
 
 def test_drop_manual_table_keeps_jobs_table(schema_by_backend):
-    """Dropping a Manual table leaves the jobs table its name maps to, which belongs to a Computed table."""
+    """Dropping an Entry table leaves the jobs table its name maps to, which belongs to a Compute table."""
     schema = schema_by_backend
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -231,7 +231,7 @@ def test_drop_manual_table_keeps_jobs_table(schema_by_backend):
     assert len(computed.jobs) == 3
 
     @schema
-    class Result(dj.Manual):  # table `result`; `~~result` belongs to `__result`
+    class Result(dj.Entry):  # table `result`; `~~result` belongs to `__result`
         definition = """
         result_id : int32
         """
@@ -248,7 +248,7 @@ def test_jobs_rejects_stale_jobs_table(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
@@ -261,7 +261,7 @@ def test_jobs_rejects_stale_jobs_table(schema_by_backend):
         contents = [(1,), (2,)]
 
     @schema
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -281,7 +281,7 @@ def test_jobs_rejects_stale_jobs_table(schema_by_backend):
     with mock.patch("datajoint.table._own_jobs_table", return_value=None):
 
         @schema
-        class Result(dj.Computed):  # same name, primary key now includes Param
+        class Result(dj.Compute):  # same name, primary key now includes Param
             definition = """
             -> Item
             -> Param
@@ -318,7 +318,7 @@ def test_jobs_accepts_table_with_native_key_attribute(schema_by_backend, caplog)
     schema = schema_by_backend
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
@@ -326,7 +326,7 @@ def test_jobs_accepts_table_with_native_key_attribute(schema_by_backend, caplog)
     with dj.config.override(jobs__allow_new_pk_fields_in_computed_tables=True):
 
         @schema
-        class Result(dj.Computed):
+        class Result(dj.Compute):
             definition = """
             -> Item
             index : int32
@@ -351,7 +351,7 @@ def test_declare_drops_leftover_jobs_table(schema_by_backend, caplog, wider_key)
     schema = schema_by_backend
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
@@ -364,7 +364,7 @@ def test_declare_drops_leftover_jobs_table(schema_by_backend, caplog, wider_key)
         contents = [{"param": 1}]
 
     @schema
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -384,7 +384,7 @@ def test_declare_drops_leftover_jobs_table(schema_by_backend, caplog, wider_key)
     with caplog.at_level(logging.WARNING, logger="datajoint"):
 
         @schema
-        class Result(dj.Computed):  # same name, same primary key or one that includes Param
+        class Result(dj.Compute):  # same name, same primary key or one that includes Param
             definition = f"""
             -> Item
             {"-> Param" if wider_key else ""}
@@ -406,10 +406,10 @@ def test_declare_drops_leftover_jobs_table(schema_by_backend, caplog, wider_key)
 
 
 def _namesakes(schema, computed_wider_key=False):
-    """An Imported `_result` and a Computed `__result`, which map to the same jobs table `~~result`."""
+    """An Ingest `_result` and a Compute `__result`, which map to the same jobs table `~~result`."""
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
@@ -422,7 +422,7 @@ def _namesakes(schema, computed_wider_key=False):
         contents = [{"param": 1}]
 
     @schema
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = f"""
         -> Item
         {"-> Param" if computed_wider_key else ""}
@@ -439,7 +439,7 @@ def _namesakes(schema, computed_wider_key=False):
     assert len(computed.jobs.errors) == 3
 
     @schema
-    class Result(dj.Imported):
+    class Result(dj.Ingest):
         definition = """
         -> Item
         ---
@@ -455,12 +455,12 @@ def _namesakes(schema, computed_wider_key=False):
 @pytest.mark.parametrize("first", ["imported", "computed"])
 def test_drop_keeps_jobs_table_shared_with_namesake(schema_by_backend, caplog, first):
     """
-    Dropping either of an Imported `_result` and a Computed `__result` keeps their
+    Dropping either of an Ingest `_result` and a Compute `__result` keeps their
     shared jobs table and its records; dropping the other then drops it.
     """
     schema = schema_by_backend
     _, computed, imported = _namesakes(schema)
-    # Declaring the Imported table kept the jobs table of the Computed one
+    # Declaring the Ingest table kept the jobs table of the Compute one
     assert {"_result", "__result", "~~result"} <= _table_names(schema)
     jobs = dj.FreeTable(schema.connection, computed.jobs.full_table_name)
     assert sorted(jobs.to_arrays("status")) == ["error"] * 3

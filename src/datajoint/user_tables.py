@@ -252,6 +252,8 @@ class Part(UserTable, metaclass=PartMeta):
         DataJointError
             If the declaration breaks one of the rules.
         """
+        if foreign_keys is None:  # called by an override written for the two-argument hook
+            foreign_keys = getattr(self, "_declaring_foreign_keys", None)
         super()._declare_check(primary_key, fk_attribute_map, foreign_keys)
         if foreign_keys is None:
             return

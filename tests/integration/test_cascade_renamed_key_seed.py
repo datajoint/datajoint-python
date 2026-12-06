@@ -72,10 +72,10 @@ def test_projection_seed_raises(parent_child, seed_name):
     Parent, Child = parent_child
     seed = PROJECTION_SEEDS[seed_name](Parent)
     for direction in ("down", "up"):
-        with pytest.raises(DataJointError, match="restrict the table"):
+        with pytest.raises(DataJointError, match="Restrict the table itself"):
             dj.Diagram.expand(seed, direction)
     for build in (dj.Diagram, lambda s: dj.Diagram(Parent) + s, lambda s: dj.Diagram(Parent) - s):
-        with pytest.raises(DataJointError, match="restrict the table"):
+        with pytest.raises(DataJointError, match="Restrict the table itself"):
             build(seed)
     assert not hasattr(seed, "delete")
     assert len(Parent()) == 3 and len(Child()) == 3

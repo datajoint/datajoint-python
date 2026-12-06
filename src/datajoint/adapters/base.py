@@ -1377,6 +1377,21 @@ class DatabaseAdapter(ABC):
         """The privilege a session needs to create temporary tables, for error messages."""
         return "TEMP on the database"
 
+    def count_distinct_sql(self, table: str, columns: str, where: str) -> str:
+        """
+        Count the distinct values of ``columns`` among the rows of ``table`` that ``where`` selects.
+
+        Parameters
+        ----------
+        table : str
+            The full table name.
+        columns : str
+            Comma-separated, quoted column names.
+        where : str
+            A WHERE clause, or an empty string for all rows.
+        """
+        return f"SELECT COUNT(*) FROM (SELECT DISTINCT {columns} FROM {table}{where}) AS _distinct"
+
     # =========================================================================
     # Functions and Expressions
     # =========================================================================

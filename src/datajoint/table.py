@@ -94,6 +94,7 @@ class Table(QueryExpression):
     """
 
     _table_name = None  # must be defined in subclass
+    _declaring_foreign_keys = None  # the foreign keys while declare() runs the declaration hook
 
     # These properties must be set by the schema decorator (schemas.py) at class level
     # or by FreeTable at instance level
@@ -176,8 +177,20 @@ class Table(QueryExpression):
             foreign_keys=foreign_keys,
         )
 
-        # Declaration hook for validation (AutoPopulate and Part override it)
-        self._declare_check(primary_key, fk_attribute_map, foreign_keys)
+        # Declaration hook for validation (AutoPopulate and Part override it).
+        # An override written for the two-argument hook of DataJoint 2.3 still
+        # works: it is called without the foreign keys, and the hooks of this
+        # library read them from the table while it is being declared.
+        self._declaring_foreign_keys = foreign_keys
+        try:
+            try:
+                inspect.signature(self._declare_check).bind(primary_key, fk_attribute_map, foreign_keys)
+            except TypeError:
+                self._declare_check(primary_key, fk_attribute_map)
+            else:
+                self._declare_check(primary_key, fk_attribute_map, foreign_keys)
+        finally:
+            self._declaring_foreign_keys = None
 
         # A jobs table is declared only for an existing table, so one found under the
         # name of a table not yet declared was left by an earlier table of that name
@@ -244,7 +257,9 @@ class Table(QueryExpression):
         foreign_keys : list, optional
             One entry per foreign key, with its parent, attribute map, and
             whether it is in the primary key and nullable (see
-            :func:`~datajoint.declare.prepare_declare`).
+            :func:`~datajoint.declare.prepare_declare`). An override may leave
+            this parameter out, as in DataJoint 2.3; it is then called with the
+            first two arguments only.
         """
         pass  # Default: no validation
 
@@ -1328,8 +1343,8 @@ class Table(QueryExpression):
         Drops the table without cascading to dependent tables and without user prompt.
 
         An auto-populated table's jobs table (``~~table_name``) is dropped with it,
-        unless another table in the schema shares that jobs table: an Imported
-        ``_name`` and a Computed ``__name`` both map to ``~~name``.
+        unless another table in the schema shares that jobs table: an Ingest
+        ``_name`` and a Compute ``__name`` both map to ``~~name``.
         """
         if self.is_declared:
             # Clean up lineage entries for this table
@@ -1801,13 +1816,13 @@ def _own_jobs_table(table):
     """
     Return the jobs table of ``table`` as a FreeTable, if it exists and is not shared.
 
-    Only a Computed or Imported table has a jobs table: ``~~`` followed by its
+    Only a Compute or Ingest table (dj.Computed or dj.Imported) has a jobs table: ``~~`` followed by its
     table name without leading underscores. The tier is read from the table name,
     as ``Schema.jobs`` does, because ``drop()`` reaches each table as a FreeTable.
-    A Manual ``result`` and a Computed ``__result`` map to the same ``~~result``,
-    which belongs to the Computed table.
+    An Entry ``result`` and a Compute ``__result`` map to the same ``~~result``,
+    which belongs to the Compute table.
 
-    An Imported ``_result`` and a Computed ``__result`` share ``~~result``, and its
+    An Ingest ``_result`` and a Compute ``__result`` share ``~~result``, and its
     rows do not record which table they belong to. While the other table is
     declared, the jobs table is not this table's to drop: this returns None.
 
@@ -1844,12 +1859,12 @@ def _jobs_table_namesake(table):
     """
     Return the declared table whose jobs table has the same name as that of ``table``.
 
-    An Imported ``_result`` and a Computed ``__result`` both map to ``~~result``.
+    An Ingest ``_result`` and a Compute ``__result`` both map to ``~~result``.
 
     Parameters
     ----------
     table : Table
-        A Computed or Imported table.
+        A Compute or Ingest table.
 
     Returns
     -------

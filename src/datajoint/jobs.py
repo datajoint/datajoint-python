@@ -1,7 +1,7 @@
 """
 Job queue management for AutoPopulate 2.0.
 
-Each auto-populated table (Computed/Imported) has an associated jobs table
+Each auto-populated table (Compute or Ingest) has an associated jobs table
 with the naming pattern ``~~table_name``. The jobs table tracks job status,
 priority, scheduling, and error information.
 """
@@ -46,7 +46,7 @@ def declare_jobs_table(table: Table) -> Job | None:
     Parameters
     ----------
     table : Table
-        A declared Computed or Imported table.
+        A declared Compute or Ingest table (dj.Computed or dj.Imported).
 
     Returns
     -------
@@ -109,14 +109,14 @@ class Job(Table):
     """
     Per-table job queue for AutoPopulate 2.0.
 
-    Each auto-populated table (Computed/Imported) has an associated job table
+    Each auto-populated table (Compute or Ingest) has an associated job table
     with the naming pattern ``~~table_name``. The job table tracks job status,
     priority, scheduling, and error information.
 
     Parameters
     ----------
     target_table : Table
-        The Computed/Imported table instance this jobs table manages.
+        The Compute or Ingest table instance this jobs table manages.
 
     Attributes
     ----------
@@ -147,7 +147,7 @@ class Job(Table):
         Parameters
         ----------
         target_table : Table
-            The Computed/Imported table instance this jobs table manages.
+            The Compute or Ingest table instance this jobs table manages.
         """
         self._target = target_table
         self._connection = target_table.connection

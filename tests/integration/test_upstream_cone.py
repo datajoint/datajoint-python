@@ -460,9 +460,55 @@ def test_tripartite_fixes_reset(schema_by_backend):
 # --- a parent row that vanished --------------------------------------------------
 
 
-def test_vanished_parent_skips_the_key(schema_by_backend):
-    """A key whose parent row is gone when self.upstream is built is skipped, with no error job."""
+def _other_session(db_creds_by_backend):
+    """A second connection, standing for another session."""
+    return dj.Connection(
+        host=db_creds_by_backend["host"],
+        user=db_creds_by_backend["user"],
+        password=db_creds_by_backend["password"],
+    )
+
+
+@pytest.mark.parametrize("reads_upstream", [True, False])
+def test_vanished_parent_skips_the_key(schema_by_backend, db_creds_by_backend, reads_upstream):
+    """A key whose parent row another session deletes while make() runs is skipped, with no error job."""
     schema = schema_by_backend
+    other = _other_session(db_creds_by_backend)
+
+    @schema
+    class Subject(dj.Entry):
+        definition = """
+        subject_id : int32
+        """
+
+    Subject.insert([(1,), (2,)])
+    subject = Subject.full_table_name
+
+    @schema
+    class Summary(dj.Compute):
+        definition = """
+        -> Subject
+        """
+
+        def make(self, key):
+            if key["subject_id"] == 1:
+                other.query(f"DELETE FROM {subject} WHERE subject_id = %s", args=(1,))  # committed at once
+            if reads_upstream:
+                self.upstream[Subject].to_dicts()
+            self.insert1(key)
+
+    try:
+        Summary.populate(reserve_jobs=True, suppress_errors=False)
+    finally:
+        other.close()
+    assert Summary.keys() == [{"subject_id": 2}]
+    assert len(Summary.jobs.errors) == 0
+
+
+def test_vanished_parent_skipped_before_make(schema_by_backend):
+    """A key whose parent row is gone before make() runs is skipped without calling make()."""
+    schema = schema_by_backend
+    calls = []
 
     @schema
     class Subject(dj.Entry):
@@ -479,11 +525,69 @@ def test_vanished_parent_skips_the_key(schema_by_backend):
         """
 
         def make(self, key):
-            if key["subject_id"] == 1:
-                (Subject & key).delete_quick()  # another session's delete, simulated
-            self.upstream[Subject]
+            calls.append(key["subject_id"])
             self.insert1(key)
 
-    Summary.populate(reserve_jobs=True, suppress_errors=False)
+    original = Summary._vanished_parent
+
+    def vanish_first(self, key):
+        if key["subject_id"] == 1:
+            (Subject & key).delete_quick()  # the key left the key source after it was read
+        return original(self, key)
+
+    with mock.patch.object(Summary, "_vanished_parent", vanish_first):
+        Summary.populate(suppress_errors=False)
+    assert calls == [2]
     assert Summary.keys() == [{"subject_id": 2}]
-    assert len(Summary.jobs.errors) == 0
+
+
+def test_failed_make_with_its_parents_present_records_an_error(schema_by_backend):
+    """A make() that fails while every row its key references exists is an error, not a skipped key."""
+    schema = schema_by_backend
+
+    @schema
+    class Subject(dj.Entry):
+        definition = """
+        subject_id : int32
+        """
+
+    Subject.insert1((1,))
+
+    @schema
+    class Summary(dj.Compute):
+        definition = """
+        -> Subject
+        """
+
+        def make(self, key):
+            raise ValueError("bad data")
+
+    Summary.populate(reserve_jobs=True, suppress_errors=True)
+    assert len(Summary.jobs.errors) == 1
+
+
+def test_backslash_key_is_made(schema_by_backend):
+    """A key whose value holds a backslash or a quote is made, on both backends."""
+    schema = schema_by_backend
+
+    @schema
+    class Item(dj.Lookup):
+        definition = """
+        name : varchar(16)
+        """
+        contents = [("plain",), ("back\\slash",), ("it's",)]
+
+    @schema
+    class Derived(dj.Compute):
+        definition = """
+        -> Item
+        ---
+        n : int32
+        """
+
+        def make(self, key):
+            self.upstream[Item]  # builds self.upstream for the key
+            self.insert1({**key, "n": len(Item())})
+
+    Derived.populate(suppress_errors=False)
+    assert sorted(row["name"] for row in Derived.to_dicts()) == sorted(["plain", "back\\slash", "it's"])

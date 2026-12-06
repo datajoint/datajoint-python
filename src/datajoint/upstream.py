@@ -102,20 +102,9 @@ class Upstream(Diagram):
                 elif parent not in self._own:
                     made.append(MadeReference(child, parent, tuple(props["attr_map"].items())))
         self._made = tuple(made)
-        self._check_parents()
         self._build()
 
     # --- building ------------------------------------------------------------------
-
-    def _check_parents(self) -> None:
-        """Raise ``KeyVanished`` if a row the key references through the primary key is gone."""
-        from .table import FreeTable
-
-        for parent, parent_key in self._parents:
-            if not len(FreeTable(self._connection, parent) & parent_key):
-                raise KeyVanished(
-                    f"The row of {parent} that the key {self._key} of {self._target} references " f"no longer exists."
-                )
 
     def _build(self) -> None:
         """Expand upward from the primary key's parent rows and the rows fetched so far, in one plan."""
@@ -140,7 +129,6 @@ class Upstream(Diagram):
         A tripartite ``make()`` runs ``make_fetch`` again inside the transaction;
         that run fixes its made references again before it reads above them.
         """
-        self._check_parents()
         if self._fixed:
             self._fixed = []
             self._build()
