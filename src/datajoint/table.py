@@ -1006,14 +1006,19 @@ class Table(QueryExpression):
 
         A replacing insert sets every column outside the primary key, so a
         column the insert leaves out takes its default, as on MySQL.
+
+        Both clauses name the table's declared key columns, hidden ones
+        included: a table that declares no primary key is keyed on the hidden
+        ``_singleton`` column, and ``self.primary_key`` leaves it out.
         """
+        if not (replace or skip_duplicates):
+            return "INSERT", ""
+        self.heading.attributes  # force lazy load; hidden attributes are filtered out of it
+        key = [name for name, attr in self.heading._attributes.items() if attr.in_key]
         if replace:
-            self.heading.attributes  # force lazy load; hidden attributes are filtered out of it
-            columns = [name for name in self.heading._attributes if name not in self.primary_key]
-            return self.adapter.replace_sql(self.primary_key, columns)
-        if skip_duplicates:
-            return "INSERT", self.adapter.skip_duplicates_clause(self.full_table_name, self.primary_key)
-        return "INSERT", ""
+            columns = [name for name in self.heading._attributes if name not in key]
+            return self.adapter.replace_sql(key, columns)
+        return "INSERT", self.adapter.skip_duplicates_clause(self.full_table_name, key)
 
     def _has_prov_attribute(self):
         """Whether this table carries the hidden extrinsic-provenance attribute."""

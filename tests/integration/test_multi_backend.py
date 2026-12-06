@@ -269,3 +269,25 @@ def test_insert_replace(connection_by_backend, backend, prefix):
         assert len(Tag()) == 1
     finally:
         schema.drop(prompt=False)
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace_and_skip_without_declared_key(connection_by_backend, backend, prefix):
+    """A table that declares no primary key holds one row, which replace=True and skip_duplicates=True respect."""
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_singleton", connection=connection_by_backend)
+
+    @schema
+    class Setting(dj.Lookup):
+        definition = """
+        ---
+        value : int32
+        """
+
+    try:
+        Setting.insert1(dict(value=3))
+        Setting.insert1(dict(value=5), skip_duplicates=True)
+        assert Setting.to_dicts() == [dict(value=3)]
+        Setting.insert1(dict(value=5), replace=True)
+        assert Setting.to_dicts() == [dict(value=5)]
+    finally:
+        schema.drop(prompt=False)
