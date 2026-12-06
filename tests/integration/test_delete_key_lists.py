@@ -364,6 +364,83 @@ def test_no_value_is_written_into_the_sql(schema_by_backend, statements):
     assert any("x'); DROP TABLE y; --" in args for _, args in statements)
 
 
+# --- the "enforce" check, run again inside the delete -------------------------------
+
+
+def _groups(schema, group_type, values):
+    """Ext; Group, held through Ext 1 except the last; Group.Member, which references Ext."""
+
+    @schema
+    class Ext(dj.Lookup):
+        definition = """
+        ext_id : int32
+        """
+
+    @schema
+    class Group(dj.Entry):
+        definition = f"""
+        group_id : {group_type}
+        ---
+        -> Ext
+        """
+
+        class Member(dj.Part):
+            definition = """
+            -> master
+            member_id : int32
+            ---
+            -> Ext
+            """
+
+    Ext.insert([{"ext_id": 1}, {"ext_id": 2}])
+    ext = [1] * (len(values) - 1) + [2]
+    Group.insert([{"group_id": v, "ext_id": e} for v, e in zip(values, ext)])
+    Group.Member.insert([{"group_id": v, "member_id": m, "ext_id": e} for v, e in zip(values, ext) for m in (1, 2)])
+    return Ext, Group
+
+
+GROUP_KEYS = {
+    "int32": ("int32", list(range(8))),
+    # NaN equals NaN on PostgreSQL, so a NaN master key is held like any other
+    "float64_nan": ("float64", [float("nan"), 0.5, -1.5, 1e300, 2.25, 3.0, 7.0, 9.5]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GROUP_KEYS))
+def test_enforce_check_sends_the_held_masters_in_batches(
+    schema_by_backend, db_creds_by_backend, statements, monkeypatch, name
+):
+    """The check compares the masters of the part rows with the masters held without sending the whole key list."""
+    if name == "float64_nan" and db_creds_by_backend["backend"] != "postgresql":
+        pytest.skip("MySQL stores no NaN")
+    monkeypatch.setattr(delete, "KEY_BATCH_SIZE", 2)
+    group_type, values = GROUP_KEYS[name]
+    Ext, Group = _groups(schema_by_backend, group_type, values)
+    cascade = (Ext & {"ext_id": 1}).cascade(part_integrity="enforce")
+    counts = cascade.counts()
+    deleted = cascade.delete(prompt=False)
+    assert deleted == counts
+    assert counts[Group.full_table_name] == 7 and counts[Group.Member.full_table_name] == 14
+    assert len(Group()) == 1 and len(Group.Member()) == 2
+    assert statements and max(len(args) for _, args in statements) <= 2
+
+
+@pytest.mark.parametrize("name", sorted(GROUP_KEYS))
+def test_enforce_check_finds_a_part_row_added_since(schema_by_backend, db_creds_by_backend, monkeypatch, name):
+    """A part row of a master that is not held, added after the cascade was built, fails the delete."""
+    if name == "float64_nan" and db_creds_by_backend["backend"] != "postgresql":
+        pytest.skip("MySQL stores no NaN")
+    monkeypatch.setattr(delete, "KEY_BATCH_SIZE", 2)
+    group_type, values = GROUP_KEYS[name]
+    Ext, Group = _groups(schema_by_backend, group_type, values)
+    cascade = (Ext & {"ext_id": 1}).cascade(part_integrity="enforce")
+    Group.Member.insert1({"group_id": values[-1], "member_id": 3, "ext_id": 1})  # its group is not held
+    before = _rows([Ext, Group, Group.Member])
+    with pytest.raises(dj.DataJointError, match="before its master"):
+        cascade.delete(prompt=False)
+    assert _rows([Ext, Group, Group.Member]) == before
+
+
 # --- a login without the privilege to create temporary tables ------------------------
 
 DELETER = "djnotemp"

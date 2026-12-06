@@ -1253,8 +1253,11 @@ class Diagram:  # noqa: C901
             if held is not False:
                 held = keys.materialize(master, schema.primary_key(master), held)
             for part in compared:
-                split = and_([r[part], is_not_true(reexpand(schema, part, held))])
-                count = self._count_masters(schema, part, split, keys.count)
+                # the master rows of the part rows held, less the master keys held, compared in
+                # client memory: a restriction to the rows outside a key list would send the whole
+                # list in one statement, which PostgreSQL checks row by row against each key
+                reached = lift(schema, part, r[part])
+                count = keys.count_outside(master, schema.primary_key(master), reached, held)
                 if count:
                     self._report_split("down", "enforce", master, part, count)
             for part in parts:

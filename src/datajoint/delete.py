@@ -21,6 +21,7 @@ steps:
 
 from __future__ import annotations
 
+import decimal
 import logging
 import re
 import uuid
@@ -85,6 +86,28 @@ class KeyLists:
         """
         if restriction is False:
             return False
+        keys = self._read(table, attributes, restriction)
+        if not keys:
+            return False
+        marker = f"{self._prefix}{len(self._lists)}"
+        self._lists[marker] = keys
+        return Keys(table, marker, tuple(attributes))
+
+    def count_outside(self, table: str, attributes, restriction, listed) -> int:
+        """
+        The number of rows of ``table`` that ``restriction`` selects whose keys are not in a key list.
+
+        The keys are read and compared in client memory. ``listed`` is a
+        ``Keys`` term that ``materialize`` returned for the same table and
+        attributes, or False for an empty list.
+        """
+        if restriction is False:
+            return 0
+        held = set() if listed is False else {_comparable(key) for key in self._lists[listed.marker]}
+        return sum(_comparable(key) not in held for key in self._read(table, attributes, restriction))
+
+    def _read(self, table: str, attributes, restriction) -> list[tuple]:
+        """The distinct keys of the rows of ``table`` that ``restriction`` selects, read as ``materialize`` reads them."""
         from .table import FreeTable
 
         types = FreeTable(self.connection, table).heading.attributes
@@ -95,11 +118,7 @@ class KeyLists:
         for cursor in self._statements(f"SELECT DISTINCT {columns} FROM {table}", restriction):
             for row in cursor.fetchall():
                 keys[tuple(bytes(v) if isinstance(v, memoryview) else v for v in row)] = None
-        if not keys:
-            return False
-        marker = f"{self._prefix}{len(self._lists)}"
-        self._lists[marker] = list(keys)
-        return Keys(table, marker, tuple(attributes))
+        return list(keys)
 
     def count(self, table: str, restriction) -> int:
         """The number of rows of ``table`` that ``restriction`` selects."""
@@ -177,6 +196,14 @@ class KeyLists:
         """``(targets) IN ((%s, ...), ...)`` for ``keys``, one placeholder for each value."""
         row = "(" + ", ".join(["%s"] * len(keys[0])) + ")"
         return f"({targets}) IN ({', '.join([row] * len(keys))})"
+
+
+_NAN = object()
+
+
+def _comparable(key: tuple) -> tuple:
+    """``key`` with each NaN replaced by one marker, so that two reads of the same row compare equal."""
+    return tuple(_NAN if isinstance(v, (float, decimal.Decimal)) and v != v else v for v in key)
 
 
 def _check_counts(deleted: dict, expected: dict) -> None:
