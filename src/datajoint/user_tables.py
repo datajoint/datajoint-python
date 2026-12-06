@@ -240,10 +240,11 @@ class Part(UserTable, metaclass=PartMeta):
            instance. A part may reference any other part of its master, whatever
            chain that part follows to the master. A part that references its
            master directly (``-> master``) has the master as its anchor, and may
-           also reference other parts of its master under their own attribute
-           names, whatever route those give: such a part row is meant to
-           reference part rows of its own master row, which design review
-           confirms.
+           also reference, under their own attribute names, other parts whose
+           route gives a part as the anchor; a sibling whose route gives the
+           master is still held to the same anchor attributes. Such a part row
+           is meant to reference part rows of its own master row, which design
+           review confirms.
         3. The graph of master-part groups stays acyclic: a foreign key of the part
            to a table outside its group may not reach a table that depends on the
            master, with each master and its parts taken as one node.
