@@ -1087,6 +1087,35 @@ class DatabaseAdapter(ABC):
         """
         ...
 
+    def load_nullable_columns_sql(self, schemas_list: str, like_pattern: str) -> str:
+        """
+        Generate query to load the nullable columns of all tables across schemas.
+
+        Used by the dependency graph to tell nullable foreign keys from required ones.
+
+        Parameters
+        ----------
+        schemas_list : str
+            Comma-separated, quoted schema names for an IN clause.
+        like_pattern : str
+            SQL LIKE pattern to exclude (e.g., "'~%%'" for internal tables).
+
+        Returns
+        -------
+        str
+            SQL query returning rows with columns:
+            - tab: fully qualified table name (quoted)
+            - column_name: nullable column name
+        """
+        q = self.quote_identifier("x")[0]
+        return (
+            f"SELECT concat('{q}', table_schema, '{q}.{q}', table_name, '{q}') as tab, column_name "
+            f"FROM information_schema.columns "
+            f"WHERE table_name NOT LIKE {like_pattern} "
+            f"AND table_schema in ({schemas_list}) "
+            f"AND is_nullable = 'YES'"
+        )
+
     @abstractmethod
     def load_foreign_keys_sql(self, schemas_list: str, like_pattern: str) -> str:
         """

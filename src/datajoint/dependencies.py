@@ -201,12 +201,14 @@ class Dependencies(nx.MultiDiGraph):
         self._conn = connection
         self._loaded = False
         self._loaded_schemas = set()  # schema names currently represented in the graph
+        self._traversal_schema = None  # the schema description built from this graph, see datajoint.expand
         super().__init__(self)
 
     def clear(self) -> None:
         """Clear the graph and reset loaded state."""
         self._loaded = False
         self._loaded_schemas = set()
+        self._traversal_schema = None
         super().clear()
 
     def load(self, force: bool = True, schema_names: set[str] | None = None) -> None:
@@ -256,9 +258,14 @@ class Dependencies(nx.MultiDiGraph):
             as_dict=True,
         )
 
+        # load the nullable columns, which tell nullable foreign keys from required ones
+        nullable = defaultdict(set)
+        for tab, column in self._conn.query(adapter.load_nullable_columns_sql(schemas_list, like_pattern)):
+            nullable[tab].add(column)
+
         # add nodes to the graph
         for n, pk in pks.items():
-            self.add_node(n, primary_key=pk)
+            self.add_node(n, primary_key=pk, nullable=nullable[n])
 
         # Process foreign keys (same for both backends)
         keys = ({k.lower(): v for k, v in elem.items()} for elem in fk_keys)
@@ -311,7 +318,8 @@ class Dependencies(nx.MultiDiGraph):
         dependent tables, even those in schemas that haven't been
         explicitly activated.
 
-        Called automatically by ``Diagram.cascade()`` and ``Table.drop()``.
+        Called automatically by ``Table.drop()``. ``Diagram.expand()`` loads the
+        schemas downstream of its seed itself.
         Call manually before constructing a ``Diagram`` to include
         cross-schema dependencies in visualization::
 
@@ -346,10 +354,10 @@ class Dependencies(nx.MultiDiGraph):
         Iteratively discovers schemas that the currently loaded schemas
         reference, expanding the dependency graph until no new schemas
         are found. This ensures that upstream restriction propagation
-        (``Diagram.trace()``) reaches all ancestor tables, including
+        (``Diagram.expand(seed, "up")``) reaches all ancestor tables, including
         those in schemas the user has not explicitly activated.
 
-        Called automatically by ``Diagram.trace()``. Symmetric to
+        Used by the part declaration check. Symmetric to
         :meth:`load_all_downstream`.
 
         Parameters
@@ -372,7 +380,7 @@ class Dependencies(nx.MultiDiGraph):
             known_schemas |= new_schemas
 
         # Skip the expensive rebuild when the graph already contains every needed
-        # schema, so repeated Diagram.trace() calls within one populate() don't
+        # schema, so repeated calls within one operation don't
         # reload the whole dependency tree per key. See #1493.
         if self._loaded and known_schemas <= self._loaded_schemas:
             return
