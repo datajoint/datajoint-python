@@ -86,10 +86,15 @@ class Upstream(Diagram):
     query expressions: every fetch method and every query operator works on
     them.
 
-    A key is *complete* for ``X`` when it gives every attribute of a declared
-    key of ``X``: its primary key or a declared unique index. With a complete
-    key, ``self.upstream[X, key]`` reads the database when it is called, and
-    raises :class:`~datajoint.errors.UpstreamKeyError` when no row matches.
+    A key is *complete* for ``X`` when it gives a value other than None for
+    every attribute of a declared key of ``X``: its primary key or a declared
+    unique index. A complete key selects at most one row, and restricts ``X``
+    by the attributes of that declared key alone, so a fetched row from another
+    table can serve as the key even when it shares other attribute names with
+    ``X``. With a complete key, ``self.upstream[X, key]`` reads the database
+    when it is called, and raises :class:`~datajoint.errors.UpstreamKeyError`
+    when no row matches. Any other key restricts ``X`` by every attribute it
+    shares with ``X``, as a dict restriction does.
     When ``X`` is the target of a made reference, a complete key fixes it: the
     row is read from the whole table ``X``, and the rows it depends on join
     ``R`` for the rest of the call. Store that row in the made reference.
@@ -101,6 +106,7 @@ class Upstream(Diagram):
 
     def __init__(self, table, key) -> None:
         connection = table.connection
+        self._owner = table  # the table whose make() call this serves
         self._target = table.full_table_name
         self._key = dict(key)
         self._fixed: list = []  # (table, primary key) of each row a made reference was fixed to
@@ -159,7 +165,28 @@ class Upstream(Diagram):
 
     def _name(self, key) -> tuple:
         """The full table name ``key`` names, among every loaded table, and an instance of its class."""
+        from .table import Table
+
+        if isinstance(key, Table) and (key.restriction or key._top is not None):
+            raise DataJointError(
+                "self.upstream takes a table without restrictions: restrict what it returns instead, "
+                "as in self.upstream[X] & condition."
+            )
         return self._resolve_table(key, self._connection.dependencies.nodes())
+
+    def _check_open(self) -> None:
+        """Raise unless the ``make()`` call that built this object is running and may read."""
+        owner = self._owner
+        if owner._upstream is not self:
+            raise DataJointError(
+                "This self.upstream belongs to a make() call that has ended. "
+                "Read self.upstream inside the make() call that uses it."
+            )
+        if owner._upstream_phase == "compute":
+            raise DataJointError(
+                "self.upstream is not available in make_compute(): make_compute reads nothing from the "
+                "database. Read what it needs in make_fetch() with self.upstream and return it."
+            )
 
     def _unfixed_through(self, full_name: str) -> list:
         """The made references through which ``full_name`` can be reached upward."""
@@ -216,12 +243,21 @@ class Upstream(Diagram):
         return table
 
     @staticmethod
-    def _complete(table, key) -> bool:
-        """True if ``key`` gives every attribute of the primary key or of a declared unique index of ``table``."""
+    def _declared_key(table, key) -> dict | None:
+        """
+        The values ``key`` gives for a declared key of ``table``, or None if it gives none completely.
+
+        A declared key is the primary key or a declared unique index. Every one of
+        its attributes must be in ``key`` with a value other than None: a unique
+        index admits any number of rows whose values are NULL.
+        """
         declared = [tuple(table.primary_key)] + [
-            columns for columns, index in (table.heading.indexes or {}).items() if index["unique"]
+            tuple(columns) for columns, index in (table.heading.indexes or {}).items() if index["unique"]
         ]
-        return any(set(columns) <= set(key) for columns in declared)
+        for columns in declared:
+            if all(c in key and key[c] is not None for c in columns):
+                return {c: key[c] for c in columns}
+        return None
 
     def __getitem__(self, item):
         """
@@ -249,6 +285,7 @@ class Upstream(Diagram):
             only through made references not fixed yet, and for a table outside
             ``self.upstream``.
         """
+        self._check_open()
         if isinstance(item, tuple):
             if len(item) != 2:
                 raise DataJointError(
@@ -273,9 +310,10 @@ class Upstream(Diagram):
                 f"{operation}: key must be a dict of attribute values, such as a fetched row, " f"not {type(key).__name__}."
             )
         instance = self._instance(full_name, table)
-        complete = self._complete(instance, key)
-        if complete and any(ref.parent == full_name for ref in self._made):
-            self._fix(full_name, instance, key, operation)
+        declared = self._declared_key(instance, key)
+        complete = declared is not None
+        if declared is not None and any(ref.parent == full_name for ref in self._made):
+            self._fix(full_name, instance, declared, operation)
         if full_name not in self._restrictions:
             if complete or not any(ref.parent == full_name for ref in self._made):
                 self._refuse(full_name, operation)
@@ -285,24 +323,21 @@ class Upstream(Diagram):
                 f"of its declared unique indexes: a search by other attributes does not fix it, because its "
                 f"result would depend on rows the stored reference does not name."
             )
-        result = self._restricted(full_name, table) & key
+        result = self._restricted(full_name, table) & (declared if complete else dict(key))
         if complete and not len(result):
-            raise UpstreamKeyError(f"{operation}: no row of {name} that make() may read matches {dict(key)}.")
+            raise UpstreamKeyError(f"{operation}: no row of {name} that make() may read matches {declared}.")
         return result
 
-    def _fix(self, full_name: str, instance, key, operation: str) -> None:
+    def _fix(self, full_name: str, instance, declared: dict, operation: str) -> None:
         """Read the row of a made reference from the whole table, and add the rows it depends on to ``R``."""
         name = _short(full_name, self._connection.adapter)
-        matched = instance & key
-        rows = matched.keys()
+        rows = (instance & declared).keys()
         if not rows:
             raise UpstreamKeyError(
-                f"{operation}: no row of {name} matches {dict(key)}. "
+                f"{operation}: no row of {name} matches {declared}. "
                 f"A nullable made reference may store NULL instead, which records the miss."
             )
-        if len(rows) > 1:  # pragma: no cover - a declared key selects one row
-            raise DataJointError(f"{operation}: {dict(key)} selects {len(rows)} rows of {name}, not one.")
-        row = rows[0]
+        row = rows[0]  # a declared key with no NULL value selects one row
         if full_name in self._restrictions and len(self._restricted(full_name) & row):
             return  # already readable: R does not grow
         self._fixed.append((full_name, row))

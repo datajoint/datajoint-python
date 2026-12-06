@@ -787,3 +787,175 @@ def test_uuid_key_is_made(schema_by_backend, db_creds_by_backend):
     Words.populate(suppress_errors=False)
     assert len(Words()) == 2
     assert Words.progress() == (0, 2)
+
+
+# --- keys and table forms --------------------------------------------------------
+
+
+def test_complete_key_restricts_by_its_declared_key(schema_by_backend):
+    """A fetched row as the key restricts by the declared key only, not by other attributes it shares with X."""
+    schema = schema_by_backend
+    seen = {}
+
+    @schema
+    class Arch(dj.Lookup):
+        definition = """
+        arch_id : int32
+        ---
+        label : varchar(16)
+        """
+        contents = [(1, "conv"), (2, "dense")]
+
+    @schema
+    class Model(dj.Lookup):
+        definition = """
+        model_id : int32
+        ---
+        -> Arch
+        label : varchar(16)    # the same name as Arch.label, another meaning
+        """
+        contents = [(1, 1, "small")]
+
+    @schema
+    class Params(dj.Lookup):
+        definition = """
+        params_id : int32
+        ---
+        model_id : int32
+        label : varchar(16)
+        """
+        contents = [(1, 1, "first")]
+
+    @schema
+    class Fit(dj.Compute):
+        definition = """
+        -> Params
+        ---
+        -> Model
+        """
+
+        def make(self, key):
+            params = self.upstream[Params].fetch1()
+            model = self.upstream[Model, params].fetch1()  # params.label differs from model.label
+            seen["arch"] = self.upstream[Arch, model].fetch1("label")  # model.label differs from arch.label
+            seen["search"] = len(self.upstream[Arch, {"label": "small"}])  # not complete: label restricts
+            with pytest.raises(UpstreamKeyError) as info:
+                self.upstream[Arch, {"arch_id": 2, "label": "conv"}]  # arch 2 is not readable
+            seen["message"] = str(info.value)
+            self.insert1({**key, "model_id": model["model_id"]})
+
+    _run(Fit)
+    assert seen["arch"] == "conv"
+    assert seen["search"] == 0
+    assert "'arch_id': 2" in seen["message"] and "label" not in seen["message"]
+
+
+def test_null_in_a_unique_index_is_not_a_complete_key(schema_by_backend):
+    """A unique index admits several NULL rows: a key giving None for it is a search, not a declared key."""
+    schema = schema_by_backend
+    seen = {}
+
+    @schema
+    class Model(dj.Lookup):
+        definition = """
+        model_id : int32
+        ---
+        tag = null : varchar(8)
+        unique index (tag)
+        """
+        contents = [(1, None), (2, None), (3, "big")]
+
+    @schema
+    class Params(dj.Lookup):
+        definition = """
+        params_id : int32
+        ---
+        tag = null : varchar(8)
+        unique index (tag)
+        """
+        contents = [(1, None)]
+
+    @schema
+    class Fit(dj.Compute):
+        definition = """
+        -> Params
+        ---
+        -> Model
+        """
+
+        def make(self, key):
+            with pytest.raises(DataJointError, match="has not fixed") as info:
+                self.upstream[Model, {"tag": None}]
+            seen["refusal"] = type(info.value)
+            # not a declared key of Params either: an ordinary restriction, which raises no UpstreamKeyError
+            seen["params"] = len(self.upstream[Params, {"tag": None}])
+            model = self.upstream[Model, {"tag": "big"}].fetch1()
+            self.insert1({**key, "model_id": model["model_id"]})
+
+    _run(Fit)
+    assert seen["refusal"] is DataJointError
+    assert "params" in seen
+    assert Fit.fetch1("model_id") == 3
+
+
+def test_restricted_table_is_refused(schema_by_backend):
+    """self.upstream takes a table without restrictions; restricting what it returns is the way to narrow it."""
+    schema = schema_by_backend
+    Architecture, Model, Params = _model_tables(schema)
+    seen = {}
+
+    @schema
+    class Fit(dj.Compute):
+        definition = """
+        -> Params
+        ---
+        -> Model
+        """
+
+        def make(self, key):
+            for form in (Params & "params_id > 100", Params().proj(), Params & {"params_id": key["params_id"]}):
+                with pytest.raises(DataJointError):
+                    self.upstream[form]
+            with pytest.raises(DataJointError, match="without restrictions"):
+                self.upstream[Params & "params_id > 100", {}]
+            seen["narrowed"] = len(self.upstream[Params] & "params_id > 100")
+            seen["instance"] = len(self.upstream[Params()])
+            model = self.upstream[Model, {"model_id": 1}].fetch1()
+            self.insert1({**key, "model_id": model["model_id"]})
+
+    _run(Fit, {"params_id": 1})
+    assert seen == {"narrowed": 0, "instance": 1}
+
+
+def test_stored_upstream_closes(schema_by_backend):
+    """A stored reference to self.upstream reads nothing in make_compute or after make() returns."""
+    schema = schema_by_backend
+    Architecture, Model, Params = _model_tables(schema)
+    stash, seen = [], {}
+
+    @schema
+    class Fit(dj.Compute):
+        definition = """
+        -> Params
+        ---
+        -> Model
+        """
+
+        def make_fetch(self, key):
+            stash.append(self.upstream)
+            return (self.upstream[Params].fetch1("model_id"),)
+
+        def make_compute(self, key, model_id):
+            with pytest.raises(DataJointError, match="make_compute") as info:
+                stash[0][Params].fetch1()
+            seen["compute"] = str(info.value)
+            return (model_id,)
+
+        def make_insert(self, key, model_id):
+            seen["insert"] = stash[-1][Params].fetch1("model_id")  # readable again
+            self.insert1({**key, "model_id": model_id})
+
+    _run(Fit, {"params_id": 1})
+    assert seen["insert"] == 1 and "make_compute" in seen["compute"]
+    with pytest.raises(DataJointError, match="has ended"):
+        stash[0][Params]

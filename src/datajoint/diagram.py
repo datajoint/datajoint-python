@@ -929,19 +929,15 @@ class Diagram:  # noqa: C901
         expansion makes both comparisons, on every part table it holds rows of.
         ``"enforce"`` raises on a split; ``"ignore"`` logs a warning.
         """
-        adapter = self._connection.adapter
-        quote = adapter.quote_identifier
         r = self._restrictions
         for kind in ("down", "up") if bounded else (direction,):
             for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
-                key = schema.primary_key(master)
-                master_key = ", ".join(quote(m) for m in key)
                 for part in schema.members(master)[1:]:
-                    count = self._count_split(schema, seeds, kind, bounded, master, part, master_key)
+                    count = self._count_split(schema, seeds, kind, bounded, master, part)
                     if count:
                         self._report_split(kind, part_integrity, master, part, count)
 
-    def _count_split(self, schema, seeds, kind, bounded, master, part, master_key, restrictions=None) -> int:
+    def _count_split(self, schema, seeds, kind, bounded, master, part, restrictions=None) -> int:
         """The number of master rows whose entity instance the expansion splits, for one part table."""
         r = self._restrictions if restrictions is None else restrictions
         if kind == "down":
@@ -1240,16 +1236,13 @@ class Diagram:  # noqa: C901
         """
         r = record.restrictions
         if record.direction == "up":
-            quote = self._connection.adapter.quote_identifier
             for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
-                master_key = ", ".join(quote(m) for m in schema.primary_key(master))
                 for part in schema.members(master)[1:]:
-                    count = self._count_split(schema, record.seeds, "up", False, master, part, master_key, r)
+                    count = self._count_split(schema, record.seeds, "up", False, master, part, r)
                     if count:
                         self._report_split("up", "enforce", master, part, count)
             return
         adapter = self._connection.adapter
-        quote = adapter.quote_identifier
         narrowed: dict = {}
         for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
             parts = schema.members(master)[1:]
