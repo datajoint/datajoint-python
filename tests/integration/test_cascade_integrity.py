@@ -103,7 +103,7 @@ def test_cascade_empty_materialization_sentinel(schema_by_backend):
     Master.insert([(1,)])
     Master.P.insert([(1, 1)])  # only ext 1 is referenced; ext 2 matches nothing
 
-    counts = dj.Diagram.cascade(Ext & {"ext_id": 2}, part_integrity="cascade").counts()
+    counts = (Ext & {"ext_id": 2}).cascade(part_integrity="cascade").counts()
     assert (
         counts.get(Master.full_table_name, 1) == 0
     ), f"master must appear with zero matches (empty-materialization sentinel); got {counts}"
@@ -148,7 +148,7 @@ def test_upward_u3_nonprimary_master_fk(schema_by_backend):
     # part under master 1 references ext 1; part under master 2 references ext 2
     Master.P.insert([(1, 10, 1), (2, 20, 2)])
 
-    counts = dj.Diagram.cascade(Ext & {"ext_id": 1}, part_integrity="cascade").counts()
+    counts = (Ext & {"ext_id": 1}).cascade(part_integrity="cascade").counts()
 
     assert counts.get(Master.full_table_name, 0) == 1, (
         f"only master 1 (via the secondary-FK part row) must be restricted; got {counts} — "
@@ -216,11 +216,11 @@ def test_enforce_preview_refuses_split_master(schema_by_backend):
     Probe, Group = _declare_probe_groups(schema_by_backend)
 
     with pytest.raises(DataJointError, match="before its master"):
-        dj.Diagram.cascade(Probe & {"probe": 1})
+        (Probe & {"probe": 1}).cascade(part_integrity="enforce")
     with pytest.raises(DataJointError, match="before its master"):
-        dj.Diagram.cascade(Probe & {"probe": 1}, part_integrity="enforce")
+        (Probe & {"probe": 1}).cascade(part_integrity="enforce")
 
-    counts = dj.Diagram.cascade(Probe & {"probe": 1}, part_integrity="ignore").counts()
+    counts = (Probe & {"probe": 1}).cascade(part_integrity="ignore").counts()
     assert counts[Group.full_table_name] == 1
     assert counts[Group.Member.full_table_name] == 2
 
@@ -250,7 +250,7 @@ def test_enforce_refuses_part_seed(schema_by_backend):
     with pytest.raises(DataJointError, match="before its master"):
         (part & {"group_id": 7, "probe": 1}).delete(prompt=False)
     with pytest.raises(DataJointError, match="before its master"):
-        dj.Diagram.cascade(part & {"group_id": 7, "probe": 1})
+        (part & {"group_id": 7, "probe": 1}).cascade(part_integrity="enforce")
 
     assert len(Group.Member()) == 5
     assert len(Group()) == 3

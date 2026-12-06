@@ -25,11 +25,14 @@ def _table(delete_side_effect=None):
 
 
 class _Cascade(list):
-    """Stands in for the Diagram that Diagram.cascade() returns: iterable both ways."""
+    """Stands in for the Diagram that Diagram.expand() returns: iterable, with the restrictions a delete applies."""
+
+    def _delete_restrictions(self):
+        return [(step.full_table_name, step) for step in reversed(self)]
 
 
 def _delete(table, cascade, **kwargs):
-    with mock.patch("datajoint.diagram.Diagram.cascade", return_value=cascade):
+    with mock.patch("datajoint.diagram.Diagram.expand", return_value=cascade):
         return table.delete(**kwargs)
 
 

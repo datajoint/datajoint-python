@@ -112,23 +112,22 @@ class AutoPopulate:
         """
         Pre-restricted ancestor view for the current ``make(self, key)`` call.
 
-        Inside ``make()``, ``self.upstream`` is a ``Diagram`` constructed via
-        :meth:`Diagram.trace(self & key) <datajoint.Diagram.trace>`. Use
-        ``self.upstream[T]`` to obtain a pre-restricted ``QueryExpression``
-        (or ``FreeTable``, when indexed by a string) for any ancestor of
-        ``self``.
+        Inside ``make(key)``, ``self.upstream`` is the diagram of the rows that the
+        new row's primary key depends on: for each foreign key in the table's
+        primary key, the parent row that ``key`` names, and everything that row
+        depends on, ``dj.Diagram.expand(Parent & parent_key, "up")``. It includes
+        the parts of every ancestor master. Use ``self.upstream[T]`` to obtain the
+        table ``T`` restricted to those rows; indexing a table outside them raises
+        ``DataJointError``.
 
         Reading via ``self.upstream`` is the recommended pattern for the
-        make() reproducibility contract: the framework guarantees the
-        restriction matches the current ``key``, and indexing a non-ancestor
-        table raises ``DataJointError``. See
+        make() reproducibility contract. See
         :doc:`reference/specs/autopopulate` for the contract.
 
         Raises
         ------
         DataJointError
-            If accessed outside ``make()`` execution. To construct a trace
-            explicitly, use ``dj.Diagram.trace(self & key)``.
+            If accessed outside ``make()`` execution.
 
         Examples
         --------
@@ -141,18 +140,39 @@ class AutoPopulate:
         """
         if self._upstream_key is None:
             raise DataJointError(
-                "self.upstream is only available inside make(). "
-                "Outside make(), construct a trace explicitly: "
-                "dj.Diagram.trace(self & key)."
+                "self.upstream is only available inside make(). Outside make(), expand a "
+                'restricted table explicitly: dj.Diagram.expand(Parent & key, "up").'
             )
         if self._upstream is None:
-            # Build the trace lazily on first access and memoize it for this
+            # Build the diagram lazily on first access and memoize it for this
             # make() call, so make() calls that never read self.upstream pay
             # nothing. See #1493.
-            from .diagram import Diagram
-
-            self._upstream = Diagram.trace(self & self._upstream_key)
+            self._upstream = self._build_upstream(self._upstream_key)
         return self._upstream
+
+    def _build_upstream(self, key):
+        """
+        The rows the primary key ``key`` of a new row depends on.
+
+        ``make(key)`` runs before its row is inserted, so ``self & key`` selects
+        nothing. The diagram is the union, over each foreign key in the primary
+        key, of the upward expansion of the parent row that ``key`` names.
+        """
+        from .diagram import Diagram
+        from .table import FreeTable
+
+        connection = self.connection
+        connection.dependencies.load(force=False)
+        module = inspect.getmodule(type(self))
+        context = dict(vars(module)) if module is not None else {}
+        result = Diagram.__new__(Diagram)
+        result._init_empty(connection, context)
+        result._closed_down = result._closed_up = True  # no rows
+        for parent, props in connection.dependencies.parents(self.full_table_name, primary=True):
+            parent_key = {p: key[c] for c, p in props["attr_map"].items() if c in key}
+            seed = Diagram(FreeTable(connection, parent) & parent_key, context=context)
+            result = result + Diagram.expand(seed, "up")
+        return result
 
     class _JobsDescriptor:
         """Descriptor allowing jobs access on both class and instance."""

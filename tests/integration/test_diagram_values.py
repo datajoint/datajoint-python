@@ -1,0 +1,294 @@
+"""
+Diagrams as values: the constructor, the operators, remove(), prune(), indexing,
+counts(), and the calls removed in 2.4.
+
+The schema is the K schema of the traversal shape catalog, with a master-part
+group: Subject, Session (a child of Subject), Trial (a child of Session), Flag
+(a nullable reference to Subject), and Recording with its part Recording.Channel.
+"""
+
+import logging
+import time
+
+import pytest
+
+import datajoint as dj
+from datajoint.errors import DataJointError
+
+
+@pytest.fixture
+def k(connection_by_backend, db_creds_by_backend):
+    backend = db_creds_by_backend["backend"]
+    schema = dj.Schema(f"djtest_values_{backend}_{str(int(time.time() * 1000))[-8:]}", connection=connection_by_backend)
+
+    @schema
+    class Subject(dj.Entry):
+        definition = """
+        subject_id : int32
+        ---
+        species : varchar(16)
+        """
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        -> Subject
+        session_id : int32
+        ---
+        quality : int32
+        """
+
+    @schema
+    class Trial(dj.Entry):
+        definition = """
+        -> Session
+        trial_id : int32
+        """
+
+    @schema
+    class Flag(dj.Entry):
+        definition = """
+        flag_id : int32
+        ---
+        -> [nullable] Subject
+        """
+
+    @schema
+    class Recording(dj.Entry):
+        definition = """
+        -> Session
+        recording_id : int32
+        """
+
+        class Channel(dj.Part):
+            definition = """
+            -> master
+            channel : int32
+            """
+
+    @schema
+    class Unrelated(dj.Lookup):
+        definition = """
+        u_id : int32
+        """
+
+    Subject.insert([(1, "mouse"), (2, "rat"), (3, "mouse"), (4, "rat")])
+    Session.insert([(1, 1, 0), (1, 2, 1), (2, 1, 1), (3, 1, 0)])
+    Trial.insert([(1, 1, 1), (1, 2, 1), (2, 1, 1), (3, 1, 1)])
+    Flag.insert([(1, 1), (2, 3), (3, None)])
+    Recording.insert([(1, 1, 1), (1, 2, 1)])
+    Recording.Channel.insert([(1, 1, 1, 1), (1, 1, 1, 2)])
+    yield dict(
+        schema=schema,
+        Subject=Subject,
+        Session=Session,
+        Trial=Trial,
+        Flag=Flag,
+        Recording=Recording,
+        Unrelated=Unrelated,
+    )
+    schema.drop(prompt=False)
+
+
+def names(*tables):
+    return {t.full_table_name for t in tables}
+
+
+def test_constructor_holds_the_rows_of_a_restricted_table(k):
+    Session, Recording = k["Session"], k["Recording"]
+    d = dj.Diagram(Session & {"subject_id": 1})
+    assert set(d.tables) == names(Session)
+    assert d.counts() == {Session.full_table_name: 2}
+    # a part comes with its master and siblings; only its own node holds rows
+    d = dj.Diagram(Recording.Channel & {"channel": 1})
+    assert set(d.tables) == names(Recording, Recording.Channel)
+    assert d.counts() == {Recording.full_table_name: 0, Recording.Channel.full_table_name: 1}
+    assert not d._closed_down and not d._closed_up
+
+
+def test_tables_is_read_only(k):
+    d = dj.Diagram(k["schema"])
+    with pytest.raises(AttributeError):
+        d.tables = ()
+
+
+def test_union_and_intersection_combine_rows(k):
+    Session = k["Session"]
+    d = dj.Diagram(Session & {"subject_id": 1}) + (Session & {"subject_id": 2})
+    assert d.counts()[Session.full_table_name] == 3
+    d = dj.Diagram(Session & "quality = 1") * (Session & {"subject_id": 1})
+    assert d.counts()[Session.full_table_name] == 1
+    # + Table holds all rows, whatever the other operand held
+    d = dj.Diagram(Session & {"subject_id": 1}) + Session
+    assert d._restrictions[Session.full_table_name] is True
+
+
+def test_difference_keeps_every_node_and_removes_rows_by_membership(k):
+    Subject, Session, Flag = k["Subject"], k["Session"], k["Flag"]
+    d = dj.Diagram(k["schema"]) - Session
+    assert Session.full_table_name in d.tables and d.counts()[Session.full_table_name] == 0
+    # a NULL in the tested column neither keeps nor removes a row unexpectedly
+    assert len(Flag - "subject_id = 1") == 1
+    assert (dj.Diagram(Flag) - (Flag & "subject_id = 1")).counts()[Flag.full_table_name] == 2
+    # a cascade minus a trace is closed downward; minus a cascade it is not
+    cascade = (Subject & {"subject_id": 1}).cascade()
+    trace = (k["Trial"] & {"subject_id": 1, "session_id": 2, "trial_id": 1}).trace()
+    assert (cascade - trace)._closed_down
+    assert not (cascade - (Session & {"session_id": 2}).cascade())._closed_down
+    counts = (cascade - trace).counts()
+    assert counts[Subject.full_table_name] == 0 and counts[Session.full_table_name] == 1
+
+
+def test_numbers_are_never_operands(k):
+    d = dj.Diagram(k["Session"])
+    for operation in (lambda: d + 1, lambda: d - 2, lambda: d + True, lambda: d * 1, lambda: d - 0.5):
+        with pytest.raises(DataJointError, match="cannot be combined with a number"):
+            operation()
+    with pytest.raises(DataJointError, match=r'dj\.Diagram\.expand\(d, "up", max_steps=2\)'):
+        d - 2
+
+
+def test_expand_is_called_on_the_class(k):
+    d = dj.Diagram(k["Session"])
+    with pytest.raises(DataJointError, match=r"dj\.Diagram\.expand\(d, direction\)"):
+        d.expand("down")
+    with pytest.raises(DataJointError, match=r'dj\.Diagram\.expand\(dj\.Diagram\.expand\(seed, "down"\), "up"\)'):
+        dj.Diagram.expand(d, "both")
+    with pytest.raises(ValueError):
+        dj.Diagram.expand(d, "sideways")
+    with pytest.raises(ValueError):
+        dj.Diagram.expand(d, "down", part_integrity="casade")
+    for bad in (-1, 1.5, True, "2"):
+        with pytest.raises(ValueError):
+            dj.Diagram.expand(d, "down", max_steps=bad)
+
+
+def test_removed_calls_name_their_replacements(k):
+    Session = k["Session"]
+    with pytest.raises(DataJointError, match=r"\.cascade\(\)"):
+        dj.Diagram.cascade(Session)
+    with pytest.raises(DataJointError, match=r"\.trace\(\)"):
+        dj.Diagram.trace(Session)
+    with pytest.raises(DataJointError, match=r"dj\.Diagram\.expand"):
+        dj.Diagram(Session).restrict(Session & {"subject_id": 1})
+
+
+def test_cascade_and_trace_are_expand(k):
+    Session, Subject = k["Session"], k["Subject"]
+    seed = Session & {"subject_id": 1}
+    assert seed.cascade().counts() == dj.Diagram.expand(seed, "down").counts()
+    assert seed.trace().counts() == dj.Diagram.expand(seed, "up").counts()
+    assert seed.cascade()._closed_down and not seed.cascade()._closed_up
+    assert seed.trace()._closed_up and not seed.trace()._closed_down
+    assert not seed.cascade(max_steps=5)._closed_down
+    # the constructor's diagram as the seed gives the same expansion
+    assert dj.Diagram.expand(dj.Diagram(seed), "down").counts() == seed.cascade().counts()
+    # nothing is passed upward: an empty seed traces to nothing (K5)
+    assert (Session & {"subject_id": 4}).trace().counts()[Subject.full_table_name] == 0
+    assert (Session & {"subject_id": 4}).cascade().counts()[Session.full_table_name] == 0
+
+
+def test_bounded_expansions(k):
+    Subject, Session, Trial, Recording = k["Subject"], k["Session"], k["Trial"], k["Recording"]
+    d = dj.Diagram.expand(Subject & {"subject_id": 1}, "down", max_steps=1)
+    assert names(Subject, Session, k["Flag"]) == set(d.tables)
+    assert dj.Diagram.expand(Subject, "down", max_steps=0).tables == (Subject.full_table_name,)
+    # foreign keys inside a group cost no step
+    d = dj.Diagram.expand(Session & {"subject_id": 1, "session_id": 1}, "down", max_steps=1)
+    assert names(Session, Trial, Recording, Recording.Channel) == set(d.tables)
+    assert d.counts()[Recording.Channel.full_table_name] == 2
+
+
+def test_indexing(k):
+    Subject, Session = k["Subject"], k["Session"]
+    d = (Session & {"subject_id": 1, "session_id": 2}).trace()
+    subject = d[Subject]
+    assert isinstance(subject, Subject) and subject.fetch1("subject_id") == 1
+    assert len(d["Subject"]) == 1
+    assert len(d[Subject.full_table_name]) == 1
+    with pytest.raises(DataJointError, match="not in the diagram"):
+        d[k["Unrelated"]]
+    # a node that holds all rows returns the table itself
+    assert len(dj.Diagram(k["schema"])[Session]) == 4
+
+
+def test_counts_every_node(k):
+    d = (k["Subject"] & {"subject_id": 2}).cascade()
+    counts = d.counts()
+    assert set(counts) == set(d.tables)
+    assert counts[k["Recording"].Channel.full_table_name] == 0
+    assert d._last_counts == counts
+
+
+def test_remove_takes_out_whole_groups(k):
+    Session, Recording, Unrelated = k["Session"], k["Recording"], k["Unrelated"]
+    full = dj.Diagram(k["schema"])
+    assert not set(full.remove(Recording.Channel).tables) & names(Recording, Recording.Channel)
+    assert not set(full.remove(Recording).tables) & names(Recording, Recording.Channel)
+    assert full.remove(k["schema"]).tables == ()
+    cascade = (Session & {"subject_id": 1}).cascade()
+    assert cascade.remove(Unrelated).tables == cascade.tables  # disjoint: nothing removed
+    assert cascade.remove(Unrelated)._closed_down
+    removed = cascade.remove(dj.Diagram(Recording))
+    assert not removed._closed_down and Session.full_table_name in removed.tables
+    with pytest.raises(DataJointError, match="whole tables"):
+        full.remove(Session & {"subject_id": 1})
+
+
+def test_prune_keeps_a_master_with_rows_in_its_parts(k):
+    Recording, Session = k["Recording"], k["Session"]
+    d = dj.Diagram(Recording) + (Recording.Channel & {"channel": 1})
+    d = d - Recording  # the master holds no rows, its part holds one
+    pruned = d.prune()
+    assert set(pruned.tables) == names(Recording, Recording.Channel)
+    pruned = (Session & {"subject_id": 2}).cascade().prune()
+    assert not set(pruned.tables) & names(Recording, Recording.Channel)
+    for table in pruned.tables:
+        master = dj.dependencies.extract_master(table)
+        assert master is None or master in pruned.tables
+
+
+def test_collapse_changes_only_drawing(k):
+    d = (k["Subject"] & {"subject_id": 1}).cascade()
+    collapsed = d.collapse()
+    assert collapsed.counts() == d.counts()
+    assert collapsed._closed_down
+    assert collapsed._expanded_nodes == set()
+
+
+def test_part_integrity_in_each_direction(k, caplog):
+    Session, Recording = k["Session"], k["Recording"]
+    seed = Recording.Channel & {"channel": 1}
+    with pytest.raises(DataJointError, match="before its master"):
+        seed.cascade(part_integrity="enforce")
+    with caplog.at_level(logging.WARNING, logger="datajoint"):
+        d = seed.cascade(part_integrity="ignore")
+    assert "without their master rows" in caplog.text
+    assert d.counts()[Recording.full_table_name] == 0
+    # cascade lifts to the master and takes the whole instance
+    assert seed.cascade().counts()[Recording.Channel.full_table_name] == 2
+    # up: a master reached without all its part rows
+    trace_seed = Recording.Channel & {"channel": 1}
+    with pytest.raises(DataJointError, match="without all of their part rows"):
+        trace_seed.trace(part_integrity="enforce")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="datajoint"):
+        trace_seed.trace(part_integrity="ignore")
+    assert "without all of their part rows" in caplog.text
+    # no split, no warning
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="datajoint"):
+        (Session & {"subject_id": 1}).cascade(part_integrity="ignore")
+    assert "part_integrity" not in caplog.text
+
+
+def test_all_rows_propagate_down_along_required_foreign_keys(k):
+    Subject, Session, Trial, Flag = k["Subject"], k["Session"], k["Trial"], k["Flag"]
+    d = dj.Diagram.expand(Subject, "down")
+    assert d._restrictions[Subject.full_table_name] is True
+    assert d._restrictions[Session.full_table_name] is True
+    assert d._restrictions[Trial.full_table_name] is True
+    assert d._restrictions[Flag.full_table_name] is not True  # nullable: the flags whose subject is set
+    assert d.counts()[Flag.full_table_name] == 2
+    up = dj.Diagram.expand(Session, "up")
+    assert up.counts()[Subject.full_table_name] == 3  # not subject 4, which has no sessions

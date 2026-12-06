@@ -181,10 +181,10 @@ def test_diagram_rejects_a_projection(subject):
         lambda: dj.Diagram(Subject.proj()),
         lambda: dj.Diagram(Subject) + Subject.proj(),
         lambda: dj.Diagram(Subject) - Subject.proj(sid="subject_id"),
-        lambda: dj.Diagram.cascade(Subject.proj()),
-        lambda: dj.Diagram.trace((Subject & "subject_id = 1").proj()),
-        lambda: dj.Diagram(Subject).restrict(Subject.proj() & "subject_id = 1"),
-        lambda: dj.Diagram.cascade(Subject * Subject.proj(other="subject_id")),
+        lambda: dj.Diagram.expand(Subject.proj(), "down"),
+        lambda: dj.Diagram.expand((Subject & "subject_id = 1").proj(), "up"),
+        lambda: dj.Diagram(Subject) * (Subject.proj() & "subject_id = 1"),
+        lambda: dj.Diagram.expand(Subject * Subject.proj(other="subject_id"), "down"),
     ):
         with pytest.raises(DataJointError, match="restrict the table"):
             build()
@@ -192,19 +192,19 @@ def test_diagram_rejects_a_projection(subject):
     top_then_restrict = Subject & dj.Top(2, "subject_id DESC") & "subject_id > 1"
     assert not isinstance(top_then_restrict, Subject)
     for build in (
-        lambda: dj.Diagram.cascade(top_then_restrict),
-        lambda: dj.Diagram.trace(top_then_restrict),
-        lambda: dj.Diagram(Subject).restrict(top_then_restrict),
+        lambda: dj.Diagram.expand(top_then_restrict, "down"),
+        lambda: dj.Diagram.expand(top_then_restrict, "up"),
+        lambda: dj.Diagram(Subject) + top_then_restrict,
     ):
         with pytest.raises(DataJointError, match="apply dj.Top after the other restrictions"):
             build()
     # the same rows, with dj.Top applied last, are a restriction of the table
     restrict_then_top = Subject & "subject_id > 1" & dj.Top(2, "subject_id DESC")
     assert isinstance(restrict_then_top, Subject)
-    assert len(dj.Diagram.cascade(restrict_then_top).counts()) == 1
+    assert restrict_then_top.cascade(part_integrity="enforce").counts()[Subject.full_table_name] == 2
     # a table and a restriction of one are still accepted
-    assert Subject.full_table_name in dj.Diagram(Subject & "subject_id = 1").nodes_to_show
-    assert len(dj.Diagram.cascade(Subject & "subject_id = 1").counts()) == 1
+    assert Subject.full_table_name in dj.Diagram(Subject & "subject_id = 1").tables
+    assert (Subject & "subject_id = 1").cascade(part_integrity="enforce").counts()[Subject.full_table_name] == 1
 
 
 # ---------------------------------------------------------------------------

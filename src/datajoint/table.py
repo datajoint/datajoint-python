@@ -18,7 +18,7 @@ import pandas
 from . import provenance
 from .condition import AndList, make_condition
 from .declare import alter, declare, parse_foreign_key_reference
-from .dependencies import extract_master
+from .dependencies import extract_master, topo_sort
 from .errors import (
     AccessError,
     DataJointError,
@@ -1180,6 +1180,60 @@ class Table(QueryExpression):
         count = cursor.rowcount if get_count else None
         return count
 
+    def cascade(self, part_integrity: str = "cascade", max_steps: int | None = None):
+        """
+        The rows that depend on this table's rows: ``dj.Diagram.expand(self, "down")``.
+
+        ``self`` is the table or a restriction of it. Without ``max_steps``, the
+        result is the preview of a delete: it loads every schema downstream of the
+        table and holds, in each table, the rows that a delete with the same
+        ``part_integrity`` removes.
+
+        Args:
+            part_integrity: ``"cascade"`` (default) keeps entity instances whole: a
+                part row reached brings its master row and the master's other part
+                rows. ``"enforce"`` follows foreign keys only and raises if the result
+                holds a part row without its master row. ``"ignore"`` follows foreign
+                keys only and logs a warning when it does.
+            max_steps: The largest number of foreign keys from the seed to a row;
+                None (default) for all rows that depend on the seed.
+
+        Returns:
+            Diagram: the tables the expansion reaches, each restricted to its rows.
+        """
+        from .diagram import Diagram
+
+        frame = inspect.currentframe().f_back
+        context = dict(frame.f_globals, **frame.f_locals)
+        del frame
+        return Diagram.expand(Diagram(self, context=context), "down", part_integrity=part_integrity, max_steps=max_steps)
+
+    def trace(self, part_integrity: str = "cascade", max_steps: int | None = None):
+        """
+        The rows this table's rows depend on: ``dj.Diagram.expand(self, "up")``.
+
+        ``self`` is the table or a restriction of it. The result loads every
+        schema upstream of the table and holds, in each table, the rows that the
+        seed rows depend on, with the parts of every master it reaches.
+
+        Args:
+            part_integrity: ``"cascade"`` (default) keeps entity instances whole.
+                ``"enforce"`` follows foreign keys only and raises if the result holds
+                a master row without all its part rows. ``"ignore"`` follows foreign
+                keys only and logs a warning when it does.
+            max_steps: The largest number of foreign keys from the seed to a row;
+                None (default) for all rows the seed depends on.
+
+        Returns:
+            Diagram: the tables the expansion reaches, each restricted to its rows.
+        """
+        from .diagram import Diagram
+
+        frame = inspect.currentframe().f_back
+        context = dict(frame.f_globals, **frame.f_locals)
+        del frame
+        return Diagram.expand(Diagram(self, context=context), "up", part_integrity=part_integrity, max_steps=max_steps)
+
     def delete(
         self,
         transaction: bool = True,
@@ -1209,7 +1263,7 @@ class Table(QueryExpression):
         a short transaction that commits as soon as they finish::
 
             restricted = MyTable & restriction
-            cascade = dj.Diagram.cascade(restricted)
+            cascade = restricted.cascade(part_integrity="enforce")
             cascade.counts()  # rows per affected table
             restricted.delete(prompt=False)
 
@@ -1250,7 +1304,7 @@ class Table(QueryExpression):
             raise ValueError(f"part_integrity must be 'enforce', 'ignore', or 'cascade', " f"got {part_integrity!r}")
         from .diagram import Diagram
 
-        diagram = Diagram.cascade(self, part_integrity=part_integrity)
+        diagram = Diagram.expand(self, "down", part_integrity=part_integrity)
 
         conn = self.connection
         prompt = conn._config["safemode"] if prompt is None else prompt
@@ -1277,7 +1331,7 @@ class Table(QueryExpression):
         # Execute deletes in reverse topological order (leaves first)
         root_count = 0
         try:
-            for ft in reversed(diagram):
+            for _, ft in diagram._delete_restrictions():
                 count = ft.delete_quick(get_count=True)
                 logger.info("Deleting {count} rows from {table}".format(count=count, table=ft.full_table_name))
                 if ft.full_table_name == self.full_table_name:
@@ -1421,33 +1475,31 @@ class Table(QueryExpression):
                 "A table with an applied restriction cannot be dropped. " "Call drop() on the unrestricted Table."
             )
         import networkx as nx
-        from .diagram import Diagram
 
         self.connection.dependencies.load_all_downstream()
-        diagram = Diagram(self)
+        graph = self.connection.dependencies
         # The table, its descendants (across schemas), and the parts of every master
         # among them, with their descendants in turn
         dropped = {self.full_table_name}
         while True:
             grown = set(dropped)
             for name in dropped:
-                grown |= nx.descendants(diagram, name)
-            grown |= {node for node in diagram.nodes if extract_master(node) in grown}
+                grown |= nx.descendants(graph, name)
+            grown |= {node for node in graph.nodes if extract_master(node) in grown}
             if grown == dropped:
                 break
             dropped = grown
-        diagram.nodes_to_show = dropped
-        diagram._expanded_nodes = set(dropped)
+        order = [FreeTable(self.connection, name) for name in topo_sort(graph.subgraph(dropped))]
         conn = self.connection
         prompt = conn._config["safemode"] if prompt is None else prompt
 
         do_drop = True
         if prompt:
-            for ft in diagram:
+            for ft in order:
                 logger.info("{table} ({count} tuples)".format(table=ft.full_table_name, count=len(ft)))
             do_drop = user_choice("Proceed?", default="no") == "yes"
         if do_drop:
-            for ft in reversed(diagram):
+            for ft in reversed(order):
                 ft.drop_quick()
             logger.info("Tables dropped. Restart kernel.")
 

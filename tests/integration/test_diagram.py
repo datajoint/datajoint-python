@@ -45,18 +45,36 @@ def test_diagram(schema_simp):
     assert set(cls.__name__ for cls in (A, B, D, E, L)).issubset(graph.nodes())
 
 
+def _names(*classes):
+    return {cls.full_table_name for cls in classes}
+
+
 def test_diagram_algebra(schema_simp):
-    """Test Diagram algebra operations (+, -, *)."""
+    """+ and * combine the nodes of two diagrams; - keeps the left nodes; remove() takes out whole groups."""
     diag0 = dj.Diagram(B)
-    diag1 = diag0 + 3
-    diag2 = dj.Diagram(E) - 3
+    diag1 = dj.Diagram.expand(B, "down", max_steps=3)
+    diag2 = dj.Diagram.expand(E, "up", max_steps=3)
     diag3 = diag1 * diag2
-    diag4 = (diag0 + E).add_parts() - B - E
-    assert diag0.nodes_to_show == set(cls.full_table_name for cls in [B])
-    assert diag1.nodes_to_show == set(cls.full_table_name for cls in (B, B.C, E, E.F, E.G, E.H, E.M, G))
-    assert diag2.nodes_to_show == set(cls.full_table_name for cls in (A, B, D, E, L))
-    assert diag3.nodes_to_show == set(cls.full_table_name for cls in (B, E))
-    assert diag4.nodes_to_show == set(cls.full_table_name for cls in (B.C, E.F, E.G, E.H, E.M))
+    diag4 = (diag0 + E).remove(B)
+    diag5 = dj.Diagram(schema_simp, context=LOCALS_SIMPLE) - B
+    assert set(diag0.tables) == _names(B, B.C)  # a table comes with its whole group
+    assert set(diag1.tables) == _names(B, B.C, E, E.F, E.G, E.H, E.M, G)
+    assert set(diag2.tables) == _names(A, B, B.C, D, E, E.F, E.G, E.H, E.M, L)
+    assert set(diag3.tables) == _names(B, B.C, E, E.F, E.G, E.H, E.M)
+    assert set(diag4.tables) == _names(E, E.F, E.G, E.H, E.M)
+    # - acts on rows only: B stays a node, holding no rows
+    assert B.full_table_name in diag5.tables
+    assert diag5._restrictions[B.full_table_name] is False
+    assert diag5._restrictions[A.full_table_name] is True
+    for number in (1, 0, True, 2.5):
+        with _pytest.raises(dj.DataJointError, match="cannot be combined with a number"):
+            diag0 + number
+        with _pytest.raises(dj.DataJointError, match="cannot be combined with a number"):
+            diag0 - number
+    with _pytest.raises(dj.DataJointError, match=r'dj.Diagram.expand\(d, "down", max_steps=3\)'):
+        diag0 + 3
+    with _pytest.raises(dj.DataJointError, match=r'dj.Diagram.expand\(d, "up", max_steps=3\)'):
+        diag0 - 3
 
 
 def test_repr_svg(schema_adv):
@@ -104,69 +122,63 @@ def schema_simp_pop(schema_simp):
 
 
 def test_prune_unrestricted(schema_simp_pop):
-    """Prune on unrestricted diagram removes physically empty tables."""
+    """Prune on a schema diagram removes the empty tables."""
     diag = dj.Diagram(schema_simp_pop, context=LOCALS_SIMPLE)
-    original_count = len(diag.nodes_to_show)
+    original_count = len(diag.tables)
     pruned = diag.prune()
 
     # Populated tables (A, L, B, B.C, D, E, E.F, G, etc.) should survive
     for cls in (A, B, D, E, L):
-        assert cls.full_table_name in pruned.nodes_to_show, f"{cls.__name__} should not be pruned"
+        assert cls.full_table_name in pruned.tables, f"{cls.__name__} should not be pruned"
 
     # Empty tables like Profile should be removed
-    assert Profile.full_table_name not in pruned.nodes_to_show, "empty Profile should be pruned"
+    assert Profile.full_table_name not in pruned.tables, "empty Profile should be pruned"
 
     # Pruned diagram should have fewer nodes
-    assert len(pruned.nodes_to_show) < original_count
+    assert len(pruned.tables) < original_count
 
 
-def test_prune_after_restrict(schema_simp_pop):
-    """Prune after restrict removes tables with zero matching rows."""
-    diag = dj.Diagram(schema_simp_pop, context=LOCALS_SIMPLE)
-    restricted = diag.restrict(A & "id_a=0")
-    counts = restricted.counts()
+def test_prune_after_expand(schema_simp_pop):
+    """Prune removes the nodes that hold no rows, keeping a master while one of its parts holds rows."""
+    expanded = dj.Diagram.expand(A & "id_a=0", "down")
+    counts = expanded.counts()
 
-    pruned = restricted.prune()
+    pruned = expanded.prune()
     pruned_counts = pruned.counts()
 
-    # Every table in pruned preview should have > 0 rows
-    assert all(c > 0 for c in pruned_counts.values()), "pruned diagram should have no zero-count tables"
-
-    # Tables with zero rows in the original preview should be gone
+    for table, count in pruned_counts.items():
+        parts = [t for t in pruned_counts if dj.dependencies.extract_master(t) == table]
+        assert count > 0 or any(pruned_counts[p] for p in parts), f"{table} holds no rows but was not pruned"
     for table, count in counts.items():
-        if count == 0:
-            assert table not in pruned._restrict_conditions, f"{table} had 0 rows but was not pruned"
+        if count == 0 and not any(counts[p] for p in counts if dj.dependencies.extract_master(p) == table):
+            assert table not in pruned.tables, f"{table} had 0 rows but was not pruned"
+    # a part never appears without its master
+    for table in pruned.tables:
+        master = dj.dependencies.extract_master(table)
+        assert master is None or master in pruned.tables
 
 
-def test_prune_raises_on_cascade(schema_simp_pop):
-    """prune() raises on a cascade Diagram — cascade must retain all tables for safe deletion."""
-    cascaded = dj.Diagram.cascade(A & "id_a=0")
-    with _pytest.raises(dj.DataJointError, match="prune.*cannot be used.*cascade"):
-        cascaded.prune()
+def test_prune_on_cascade_is_not_closed_downward(schema_simp_pop):
+    """prune() applies to a cascade; its result is neither closed downward nor closed upward."""
+    cascaded = (A & "id_a=0").cascade()
+    assert cascaded._closed_down
+    pruned = cascaded.prune()
+    assert not pruned._closed_down and not pruned._closed_up
 
 
 def test_prune_idempotent(schema_simp_pop):
     """Pruning twice gives the same result."""
-    diag = dj.Diagram(schema_simp_pop, context=LOCALS_SIMPLE)
-    restricted = diag.restrict(A & "id_a=0")
-    pruned_once = restricted.prune()
+    expanded = dj.Diagram.expand(A & "id_a=0", "down")
+    pruned_once = expanded.prune()
     pruned_twice = pruned_once.prune()
-
-    assert pruned_once.nodes_to_show == pruned_twice.nodes_to_show
-    assert set(pruned_once._restrict_conditions) == set(pruned_twice._restrict_conditions)
+    assert pruned_once.tables == pruned_twice.tables
 
 
-def test_prune_then_restrict(schema_simp_pop):
-    """Restrict can be called after prune."""
-    diag = dj.Diagram(schema_simp_pop, context=LOCALS_SIMPLE)
-    pruned = diag.restrict(A & "id_a < 5").prune()
-    # Restrict again on the same seed table with a tighter condition
-    further = pruned.restrict(A & "id_a=0")
-
-    # Should not raise; further restriction should narrow results
+def test_prune_then_intersect(schema_simp_pop):
+    """A pruned diagram combines with others like any diagram."""
+    pruned = dj.Diagram.expand(A & "id_a < 5", "down").prune()
+    further = pruned * dj.Diagram.expand(A & "id_a=0", "down")
     counts = further.counts()
-    assert all(c >= 0 for c in counts.values())
-    # Tighter restriction should produce fewer or equal rows
     pruned_counts = pruned.counts()
     for table in counts:
         assert counts[table] <= pruned_counts.get(table, 0)

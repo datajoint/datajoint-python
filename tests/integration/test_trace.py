@@ -1,9 +1,9 @@
 """
-Integration tests for ``Diagram.trace()`` — upstream restriction propagation.
+Integration tests for ``Table.trace()``, ``dj.Diagram.expand(seed, "up")``.
 
-The upstream mirror of ``Diagram.cascade()``. Walks the FK graph from a
-restricted seed to every ancestor with OR convergence. Reuses the upward
-propagation rules (U1/U2/U3 in cascade.md) added by #1468.
+The upward mirror of ``Table.cascade()``: from a restricted seed, the rows the
+seed rows depend on, in every ancestor table, combined over all foreign-key
+paths.
 """
 
 import pytest
@@ -62,7 +62,7 @@ def test_trace_single_hop(schema_by_backend):
     Parent.insert([(1, "alice"), (2, "bob")])
     Child.insert([(1, 10), (1, 11), (2, 20)])
 
-    trace = dj.Diagram.trace(Child & {"parent_id": 1, "child_id": 10})
+    trace = (Child & {"parent_id": 1, "child_id": 10}).trace()
 
     # Seed itself
     assert len(trace[Child]) == 1
@@ -99,7 +99,7 @@ def test_trace_multi_hop(schema_by_backend):
     Parent.insert([(1, 10), (1, 11), (2, 20)])
     Child.insert([(1, 10, 100), (1, 11, 110), (2, 20, 200)])
 
-    trace = dj.Diagram.trace(Child & {"gp_id": 1, "parent_id": 10, "child_id": 100})
+    trace = (Child & {"gp_id": 1, "parent_id": 10, "child_id": 100}).trace()
 
     # All three ancestors restricted to the one contributing tuple per level
     assert len(trace[Child]) == 1
@@ -133,7 +133,7 @@ def test_trace_renamed_fk(schema_by_backend):
 
     # Observation columns: obs_id, subject_id (renamed), measurement.
     # No `animal_id` column on Observation — the upward walk must reverse the rename.
-    trace = dj.Diagram.trace(Observation & {"obs_id": 10})
+    trace = (Observation & {"obs_id": 10}).trace()
 
     assert len(trace[Animal]) == 1
     assert trace[Animal].fetch1("animal_id") == 1
@@ -168,7 +168,7 @@ def test_trace_or_convergence_two_paths(schema_by_backend):
         ]
     )
 
-    trace = dj.Diagram.trace(Downstream & {"downstream_id": 100})
+    trace = (Downstream & {"downstream_id": 100}).trace()
 
     # Source is restricted via BOTH FK paths from row 100 → {1, 2}
     contributing = set(trace[Source].fetch("source_id"))
@@ -201,18 +201,18 @@ def test_trace_rejects_non_ancestor(schema_by_backend):
     B.insert([(99,)])
     C.insert([(1, 10)])
 
-    trace = dj.Diagram.trace(C & {"a_id": 1, "c_id": 10})
+    trace = (C & {"a_id": 1, "c_id": 10}).trace()
 
     # A is an ancestor — OK
     assert len(trace[A]) == 1
 
     # B is unrelated — should raise
-    with pytest.raises(DataJointError, match="not in this trace"):
+    with pytest.raises(DataJointError, match="not in the diagram"):
         trace[B]
 
 
 def test_trace_string_indexing_returns_freetable(schema_by_backend):
-    """trace[str] returns a FreeTable (no class needed in caller scope)."""
+    """trace[str] returns the user's class when the context resolves it, and a FreeTable otherwise."""
     from datajoint.table import FreeTable
 
     @schema_by_backend
@@ -231,12 +231,18 @@ def test_trace_string_indexing_returns_freetable(schema_by_backend):
     Parent.insert([(1,), (2,)])
     Child.insert([(1, 10), (2, 20)])
 
-    trace = dj.Diagram.trace(Child & {"parent_id": 1, "child_id": 10})
+    trace = (Child & {"parent_id": 1, "child_id": 10}).trace()
 
-    # String accepts the SQL-quoted full name
+    # String accepts the SQL-quoted full name; the caller's context resolves the class
     parent_via_string = trace[Parent.full_table_name]
-    assert isinstance(parent_via_string, FreeTable)
+    assert isinstance(parent_via_string, Parent)
     assert len(parent_via_string) == 1
+
+    # Without the class in the context, a FreeTable
+    seed = dj.Diagram(Child & {"parent_id": 1, "child_id": 10}, context={})
+    free = dj.Diagram.expand(seed, "up")[Parent.full_table_name]
+    assert isinstance(free, FreeTable)
+    assert len(free) == 1
 
 
 def test_trace_counts(schema_by_backend):
@@ -266,7 +272,7 @@ def test_trace_counts(schema_by_backend):
     Parent.insert([(1, 10), (1, 11), (2, 20)])
     Child.insert([(1, 10, 100), (1, 11, 110), (2, 20, 200)])
 
-    trace = dj.Diagram.trace(Child & {"gp_id": 1})
+    trace = (Child & {"gp_id": 1}).trace()
     counts = trace.counts()
 
     assert counts[Grandparent.full_table_name] == 1
@@ -316,7 +322,7 @@ def test_trace_multi_hop_diamond_or_convergence(schema_by_backend):
     # Leaf PK order: root_id, left_id, root_id2, right_id, leaf_id
     Leaf.insert([(1, 10, 2, 20, 100)])
 
-    trace = dj.Diagram.trace(Leaf & {"leaf_id": 100})
+    trace = (Leaf & {"leaf_id": 100}).trace()
 
     # Root reached via Leaf→Left→Root (root_id=1) OR Leaf→Right→Root
     # (root_id2=2 reversed to root_id=2). Union = {1, 2}; Root 3 excluded.
@@ -359,7 +365,7 @@ def test_trace_cross_schema_ancestor(schema_by_backend, connection_by_backend):
         Upstream.insert([(1, "a"), (2, "b")])
         Downstream.insert([(1, 10), (2, 20)])
 
-        trace = dj.Diagram.trace(Downstream & {"up_id": 1, "down_id": 10})
+        trace = (Downstream & {"up_id": 1, "down_id": 10}).trace()
 
         assert len(trace[Upstream]) == 1
         assert trace[Upstream].fetch1("up_id") == 1
@@ -383,7 +389,7 @@ def test_trace_seed_with_no_ancestors(schema_by_backend):
 
     Standalone.insert([(1,), (2,)])
 
-    trace = dj.Diagram.trace(Standalone & {"std_id": 1})
+    trace = (Standalone & {"std_id": 1}).trace()
 
     # Only the seed is in the trace
     assert len(trace[Standalone]) == 1
@@ -391,19 +397,13 @@ def test_trace_seed_with_no_ancestors(schema_by_backend):
     assert counts == {Standalone.full_table_name: 1}
 
 
-def test_trace_stops_at_master_no_part_down_collection(schema_by_backend):
-    """Pins shipped merge-table semantics: trace walks ancestor FK edges only.
-    It does NOT descend from an ancestor Master into that Master's Parts — an
-    ancestor's Part is included only when the Part itself lies on an FK path
-    to the seed. In the merge shape Parent -> Master.P -> Master -> Child,
-    trace(Child & key) reaches Master but neither Master.P nor Parent.
+def test_trace_includes_the_parts_of_an_ancestor_master(schema_by_backend):
+    """A trace includes the parts of every master it reaches, and their ancestors (#1481).
 
-    This corrects the design comment on datajoint/datajoint-python discussion
-    1232, which described a Master->Parts down-collection that was never
-    implemented; the spec (trace.md §Allowed table set) matches this
-    test. If down-collection is ever added deliberately, this test must be
-    revised alongside the spec — it exists so the semantics cannot drift
-    silently."""
+    In the merge shape Parent -> Master.P -> Master -> Child, trace(Child & key)
+    reaches Master, then the master's part rows by re-expansion, and the Parent
+    rows those part rows reference. With part_integrity="enforce", the trace
+    follows foreign keys only: it holds Master without its part rows and raises."""
 
     @schema_by_backend
     class Parent(dj.Manual):
@@ -435,15 +435,14 @@ def test_trace_stops_at_master_no_part_down_collection(schema_by_backend):
     Master.P.insert([(10, 5)])
     Child.insert([(10, 1000)])
 
-    trace = dj.Diagram.trace(Child & {"master_id": 10, "child_id": 1000})
+    trace = (Child & {"master_id": 10, "child_id": 1000}).trace()
 
     # The Master is a true ancestor — reachable and correctly restricted.
     assert len(trace[Master]) == 1
     assert trace[Master].fetch1("master_id") == 10
 
-    # The Master's Part and the Part's parent are NOT in the trace: the Part
-    # is a descendant of Master, not on an ancestor path from Child.
-    with pytest.raises(DataJointError, match="not in this trace"):
-        trace[Master.P]
-    with pytest.raises(DataJointError, match="not in this trace"):
-        trace[Parent]
+    # The master's part rows and the rows they reference are in the trace.
+    assert trace[Master.P].fetch1("parent_id") == 5
+    assert trace[Parent].fetch1("parent_id") == 5
+    with pytest.raises(DataJointError, match="without all of their part rows"):
+        (Child & {"master_id": 10, "child_id": 1000}).trace(part_integrity="enforce")

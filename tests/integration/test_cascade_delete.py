@@ -191,7 +191,7 @@ def test_cascade_delete_with_renamed_attrs(schema_by_backend):
 
 
 def test_delete_preview_with_counts(schema_by_backend):
-    """Diagram.cascade().counts() previews affected rows without deleting."""
+    """Table.cascade().counts() previews affected rows without deleting."""
 
     @schema_by_backend
     class Parent(dj.Manual):
@@ -217,7 +217,7 @@ def test_delete_preview_with_counts(schema_by_backend):
     Child.insert1((2, 1, "C2-1"))
 
     # Preview restricted cascade via Diagram
-    counts = dj.Diagram.cascade(Parent & {"parent_id": 1}).counts()
+    counts = (Parent & {"parent_id": 1}).cascade(part_integrity="enforce").counts()
 
     assert isinstance(counts, dict)
     assert counts[Parent.full_table_name] == 1
@@ -276,7 +276,7 @@ def test_cascade_discovers_downstream_schema(connection_by_backend, db_creds_by_
     Child.insert1(dict(parent_id=1, child_id=2, data="row2"))
 
     # Verify cascade preview discovers the downstream schema
-    counts = dj.Diagram.cascade(Parent & "parent_id=1").counts()
+    counts = (Parent & "parent_id=1").cascade(part_integrity="enforce").counts()
     assert Parent.full_table_name in counts
     assert Child.full_table_name in counts
     assert counts[Child.full_table_name] == 2
@@ -332,10 +332,7 @@ def test_cascade_part_of_part_no_master_reference(schema_by_backend):
     Master.PartB.insert([(1, 10, 100), (1, 10, 101), (1, 11, 110), (2, 20, 200)])
 
     # Cascade preview: deleting one PartB row must propagate up to PartA and Master.
-    counts = dj.Diagram.cascade(
-        Master.PartB & {"master_id": 1, "part_a_id": 10, "part_b_id": 100},
-        part_integrity="cascade",
-    ).counts()
+    counts = (Master.PartB & {"master_id": 1, "part_a_id": 10, "part_b_id": 100}).cascade(part_integrity="cascade").counts()
 
     # Master row (1,) is the originating Part's master — must appear with count 1
     assert counts.get(Master.full_table_name, 0) == 1, (
@@ -379,10 +376,7 @@ def test_cascade_part_of_part_renamed_fk(schema_by_backend):
     Master.PartB.insert([(1, 10, 100), (2, 20, 200)])
 
     # PartB has columns: src_master, src_part, part_b_id — NOT master_id.
-    counts = dj.Diagram.cascade(
-        Master.PartB & {"src_master": 1, "src_part": 10, "part_b_id": 100},
-        part_integrity="cascade",
-    ).counts()
+    counts = (Master.PartB & {"src_master": 1, "src_part": 10, "part_b_id": 100}).cascade(part_integrity="cascade").counts()
 
     assert counts.get(Master.full_table_name, 0) == 1, (
         f"Master restricted by 1 row; got {counts.get(Master.full_table_name)}. "
@@ -428,10 +422,11 @@ def test_cascade_three_level_part_chain(schema_by_backend):
     Master.PartB.insert([(1, 10, 100), (1, 11, 110), (2, 20, 200)])
     Master.PartC.insert([(1, 10, 100, 1000), (1, 11, 110, 1100), (2, 20, 200, 2000)])
 
-    counts = dj.Diagram.cascade(
-        Master.PartC & {"master_id": 1, "part_a_id": 10, "part_b_id": 100, "part_c_id": 1000},
-        part_integrity="cascade",
-    ).counts()
+    counts = (
+        (Master.PartC & {"master_id": 1, "part_a_id": 10, "part_b_id": 100, "part_c_id": 1000})
+        .cascade(part_integrity="cascade")
+        .counts()
+    )
 
     # Master pulled in via the 3-hop upward walk
     assert counts.get(Master.full_table_name, 0) == 1, (
@@ -524,7 +519,7 @@ def test_cascade_two_parts_same_master_both_restrict(schema_by_backend):
     Master.PartA.insert([(1, 1), (3, 2)])  # ext 1 under master 1; control under master 3
     Master.PartB.insert([(2, 1), (3, 2)])  # ext 1 under master 2; control under master 3
 
-    counts = dj.Diagram.cascade(Ext & {"ext_id": 1}, part_integrity="cascade").counts()
+    counts = (Ext & {"ext_id": 1}).cascade(part_integrity="cascade").counts()
 
     # Both masters must be in the cascade — master 1 (via PartA) AND master 2
     # (via PartB). The old once-per-master dedup returned 1 here.
@@ -545,7 +540,7 @@ def test_cascade_two_parts_same_master_both_restrict(schema_by_backend):
 
 
 def test_diagram_cascade_rejects_invalid_part_integrity(schema_by_backend):
-    """Diagram.cascade validates part_integrity eagerly (mirrors Table.delete)
+    """Table.cascade validates part_integrity eagerly (mirrors Table.delete)
     — a typo must raise, not silently degrade to enforce/ignore behavior."""
 
     @schema_by_backend
@@ -557,7 +552,7 @@ def test_diagram_cascade_rejects_invalid_part_integrity(schema_by_backend):
     Simple.insert([(1,)])
 
     with pytest.raises(ValueError, match="part_integrity must be"):
-        dj.Diagram.cascade(Simple & {"sid": 1}, part_integrity="casade")
+        (Simple & {"sid": 1}).cascade(part_integrity="casade")
 
 
 def test_drop_takes_no_part_integrity(schema_by_backend):
