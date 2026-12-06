@@ -1662,7 +1662,10 @@ class U:
         # Verify U's primary key attributes exist in group
         missing = [attr for attr in self.primary_key if attr not in group.heading.names]
         if missing:
-            raise DataJointError(f"Attributes {missing} not found in the group expression.")
+            raise DataJointError(
+                f"Cannot aggregate dj.U({', '.join(map(repr, self.primary_key))}) over the group expression: "
+                f"attributes {missing} are not in its heading."
+            )
 
         # The aggregation below is built from the group's tables, joins and WHERE conditions.
         # Those describe a table, a join, or a restriction of these completely. Any other group

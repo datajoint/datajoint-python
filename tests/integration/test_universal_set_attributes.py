@@ -42,7 +42,7 @@ def tables(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         ---
@@ -50,7 +50,7 @@ def tables(schema_by_backend):
         """
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         -> Subject
         session : int32
@@ -120,5 +120,5 @@ def test_known_attributes_are_accepted(tables):
 def test_aggr_unknown_attribute_is_refused(tables):
     """dj.U(...).aggr(group) refuses attributes that are not in the heading of the group."""
     _, Session = tables
-    with pytest.raises(dj.DataJointError, match=r"\['nope'\] not found"):
+    with pytest.raises(dj.DataJointError, match=r"Cannot aggregate dj.U\('nope'\) .*\['nope'\] are not in its heading"):
         dj.U("nope").aggr(Session, n="count(*)")
