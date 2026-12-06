@@ -168,9 +168,9 @@ class TestHiddenJobMetadataPopulation:
         table = schema_job_metadata["ComputedWithMetadata"]
         table.populate()
 
-        # Fetch hidden attributes using raw SQL since fetch() filters them
-        conn = table.connection
-        result = conn.query(f"SELECT _job_start_time, _job_duration, _job_version FROM {table.full_table_name}").fetchall()
+        # Hidden attributes are read through unhide(); default fetches leave them out
+        result = table.unhide().to_arrays("_job_start_time", "_job_duration", "_job_version")
+        result = list(zip(*result))
         assert len(result) == 3
 
         for row in result:
@@ -343,9 +343,9 @@ def test_job_start_time_uses_server_clock(schema_by_backend, host_time_zone):
         before = server_now()
         Timed.populate({"source_id": source_id})
         after = server_now()
-        start_time, duration = connection.query(
-            f"SELECT _job_start_time, _job_duration FROM {Timed.full_table_name} WHERE source_id = {source_id}"
-        ).fetchone()
+        start_time, duration = (Timed.unhide("_job_start_time", "_job_duration") & {"source_id": source_id}).fetch1(
+            "_job_start_time", "_job_duration"
+        )
         assert before - tolerance <= start_time <= after, f"host zone {zone}: {start_time} is not within [{before}, {after}]"
         assert duration >= 0.2
         assert start_time + datetime.timedelta(seconds=duration) <= after + tolerance

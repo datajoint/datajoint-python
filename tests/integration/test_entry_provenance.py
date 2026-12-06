@@ -6,12 +6,11 @@ heading and out of query composition, and that a fan-out write from inside a
 `make()` records the ingesting table and key.
 """
 
-import json
-
 import pytest
 
 import datajoint as dj
 from datajoint import provenance
+from datajoint.errors import DataJointError
 from datajoint.deploy import add_prov_column
 
 
@@ -101,12 +100,9 @@ def schema_prov(connection_test, prefix):
     dj.config.provenance.source = original_source
 
 
-def _raw_prov(table):
-    """Read the hidden attribute directly; it is not reachable through a heading."""
-    rows = table.connection.query(
-        f"SELECT {table.adapter.quote_identifier(provenance.PROV_ATTRIBUTE)} FROM {table.full_table_name}"
-    ).fetchall()
-    return [json.loads(r[0]) if isinstance(r[0], (str, bytes)) else r[0] for r in rows]
+def _read_prov(table):
+    """Read the hidden attribute through unhide(), decoded to a dict."""
+    return [row[provenance.PROV_ATTRIBUTE] for row in table.unhide(provenance.PROV_ATTRIBUTE).to_dicts()]
 
 
 def test_only_entry_tables_get_the_column(schema_prov):
@@ -130,7 +126,7 @@ def test_insert_records_provenance_without_the_author(schema_prov):
     _, t = schema_prov
     t["Subject"].insert1({"subject_id": 1, "species": "mouse"})
 
-    (record,) = _raw_prov(t["Subject"]())
+    (record,) = _read_prov(t["Subject"]())
     assert record["source"] == {"system": "PyRat", "endpoint": "https://pyrat.example.org"}
     assert "time" in record
     assert record["agent"]["user"]
@@ -152,9 +148,9 @@ def test_prov_stays_out_of_the_heading_and_of_queries(schema_prov):
 
 
 def test_author_cannot_write_prov(schema_prov):
-    """The slot is framework-owned: passing it is an unknown attribute."""
+    """The slot is framework-owned: insert refuses it as a hidden attribute."""
     _, t = schema_prov
-    with pytest.raises(Exception):
+    with pytest.raises(DataJointError, match="hidden attribute"):
         t["Subject"].insert1({"subject_id": 3, "species": "mouse", "_prov": {"forged": True}})
 
 
@@ -164,11 +160,11 @@ def test_fan_out_write_records_the_ingesting_make(schema_prov):
     t["RecordingFile"].insert1({"file_id": 7, "path": "/data/a.tif"})
     t["Ingest"].populate()
 
-    (record,) = _raw_prov(t["Session"]())
+    (record,) = _read_prov(t["Session"]())
     assert record["context"]["key"] == {"file_id": 7}
     assert "_ingest" in record["context"]["table"]
     # and the file row itself, inserted outside any make(), carries no context
-    (file_record,) = _raw_prov(t["RecordingFile"]())
+    (file_record,) = _read_prov(t["RecordingFile"]())
     assert "context" not in file_record
 
 
@@ -213,12 +209,7 @@ def test_capture_off_declares_no_column_and_migration_adds_it(connection_test, p
 
         # the pre-existing row keeps NULL; a new row carries a record
         Legacy.insert1({"legacy_id": 2, "note": "after"})
-        values = [
-            r[0]
-            for r in Legacy()
-            .connection.query(f"SELECT `{provenance.PROV_ATTRIBUTE}` FROM {Legacy().full_table_name} ORDER BY legacy_id")
-            .fetchall()
-        ]
+        values = Legacy.unhide(provenance.PROV_ATTRIBUTE).to_arrays(provenance.PROV_ATTRIBUTE, order_by="legacy_id")
         assert values[0] is None
         assert values[1] is not None
     finally:
@@ -262,7 +253,7 @@ def test_insert_from_query_carries_provenance_across(schema_prov):
     """
     schema, t = schema_prov
     t["Subject"].insert1({"subject_id": 40, "species": "mouse"})
-    (original,) = _raw_prov(t["Subject"]() & "subject_id = 40")
+    (original,) = _read_prov(t["Subject"]() & "subject_id = 40")
     assert original is not None
 
     class SubjectCopy(dj.Manual):
@@ -271,6 +262,6 @@ def test_insert_from_query_carries_provenance_across(schema_prov):
     schema(SubjectCopy)
     SubjectCopy.insert(t["Subject"]() & "subject_id = 40")
 
-    (copied,) = _raw_prov(SubjectCopy())
+    (copied,) = _read_prov(SubjectCopy())
     assert copied is not None, "copied row lost its provenance"
     assert copied == original, "copied row was re-stamped instead of carrying its origin"
