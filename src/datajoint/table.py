@@ -2,7 +2,6 @@ import collections
 import contextlib
 import copy
 import csv
-import datetime
 import inspect
 import itertools
 import json
@@ -154,8 +153,6 @@ class Table(QueryExpression):
         """
         if self.connection.in_transaction:
             raise DataJointError("Cannot declare new tables inside a transaction, e.g. from inside a populate/make call")
-        if self.connection.adapter.records_foreign_keys:
-            foreign_key_catalog.clear_cache(self.connection)
         # Validate class name #1150
         class_name = self.class_name
         if "_" in class_name:
@@ -182,6 +179,9 @@ class Table(QueryExpression):
         if self.connection.adapter.records_foreign_keys:
             # The engine does not enforce these foreign keys; DataJoint records and checks them
             sql, recorded_foreign_keys = self.connection.adapter.split_foreign_keys(sql)
+            if self.is_declared:
+                # CREATE TABLE IF NOT EXISTS leaves the table as it is, and so its records
+                recorded_foreign_keys = None
         try:
             # Execute pre-DDL statements (e.g., CREATE TYPE for PostgreSQL enums)
             for ddl in pre_ddl:
@@ -1289,7 +1289,8 @@ class Table(QueryExpression):
                         # have committed, and the connection may be out of step with it
                         logger.warning(
                             f"Committing the deletes failed or was interrupted ({error!r}); "
-                            "the server may or may not have committed them. Closing the connection."
+                            "the server may or may not have committed them. "
+                            + ("Closing the connection." if conn.adapter.connects_to_server else "Rolling back.")
                         )
                         _discard_transaction(conn)
                         raise
@@ -1646,6 +1647,8 @@ class Table(QueryExpression):
             placeholder, value = "DEFAULT", None
         else:
             placeholder = "%s"
+            # What the database would store differently from the servers, or accept silently
+            value = self.adapter.adapt_insert_value(attr, value)
             # UUID - convert to bytes
             if attr.uuid:
                 if not isinstance(value, uuid.UUID):
@@ -1654,9 +1657,6 @@ class Table(QueryExpression):
                     except (AttributeError, TypeError, ValueError):
                         raise DataJointError(f"badly formed UUID value {value} for attribute `{name}`")
                 value = value.bytes
-            # datetime(n) on a backend that would truncate extra digits: round to n, as the servers do
-            elif isinstance(value, datetime.datetime) and self.adapter.backend == "duckdb":
-                value = _round_datetime(value, attr.original_type)
             # JSON - serialize to string
             elif attr.json:
                 value = json.dumps(value)
@@ -1783,23 +1783,6 @@ class Table(QueryExpression):
         return row_to_insert
 
 
-def _round_datetime(value, declared_type):
-    """
-    Round a datetime to the fractional digits of a ``datetime(n)`` attribute.
-
-    MySQL and PostgreSQL round a value with more digits than the column keeps;
-    DuckDB's TIMESTAMP keeps six and would truncate. A bare ``datetime`` keeps
-    microseconds, as on PostgreSQL.
-    """
-    digits = re.fullmatch(r"datetime\s*\(\s*(\d)\s*\)", declared_type or "")
-    if digits is None or int(digits[1]) >= 6:
-        return value
-    unit = 10 ** (6 - int(digits[1]))
-    remainder = value.microsecond % unit
-    value = value - datetime.timedelta(microseconds=remainder)
-    return value + datetime.timedelta(microseconds=unit) if 2 * remainder >= unit else value
-
-
 def _cancel_interrupted_transaction(conn):
     """
     Roll back the transaction that ``delete()`` opened, after an interruption.
@@ -1812,7 +1795,10 @@ def _cancel_interrupted_transaction(conn):
     try:
         conn.cancel_transaction()
     except BaseException as error:
-        logger.warning(f"Could not roll back the delete transaction ({error!r}); closing the connection.")
+        logger.warning(
+            f"Could not roll back the delete transaction ({error!r}); "
+            + ("closing the connection." if conn.adapter.connects_to_server else "rolling back again.")
+        )
         _discard_transaction(conn)
 
 

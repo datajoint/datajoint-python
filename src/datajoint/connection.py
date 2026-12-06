@@ -122,13 +122,14 @@ def _refuse_server_arguments(**arguments) -> None:
     """
     Raise if a server argument is passed for the in-memory backend.
 
-    spec decision 2, not final: server settings from the configuration are
-    ignored, but an argument passed explicitly has no effect and is a mistake.
+    Server settings from the configuration are ignored, but an argument passed
+    explicitly has no effect and is a mistake.
     """
     given = [name for name, value in arguments.items() if value is not None]
     if given:
         raise errors.DataJointError(
-            f"The in-memory backend (database.backend = 'duckdb') takes no {', '.join(given)}: "
+            f"The in-memory backend (database.backend = 'duckdb') does not take the argument"
+            f"{'s' if len(given) > 1 else ''} {', '.join(given)}: "
             "its database lives in this process and needs no server or credentials."
         )
 
@@ -263,7 +264,7 @@ class Connection:
         self._in_transaction = False
 
         if not self.adapter.connects_to_server:
-            # spec decisions 2 and 3, not final: an in-memory database takes no server
+            # An in-memory database takes no server
             # arguments, and ignores the server settings in the configuration.
             _refuse_server_arguments(host=host, user=user, password=password, port=port, use_tls=use_tls)
             # The object identifies the database, so two in-memory connections never compare equal
@@ -384,7 +385,7 @@ class Connection:
     def connect(self) -> None:
         """Establish or re-establish connection to the database server."""
         if not self.adapter.connects_to_server and self._conn is not None:
-            # spec decision 4, not final: reconnecting would open a new, empty database
+            # Reconnecting would open a new, empty database
             raise errors.DataJointError("An in-memory database cannot be reopened; its contents are gone once closed.")
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", ".*deprecated.*")
@@ -573,7 +574,7 @@ class Connection:
         try:
             if self._is_closed:
                 if not self.adapter.connects_to_server:
-                    # spec decision 4, not final: no reconnection
+                    # An in-memory database is not reopened
                     raise errors.DataJointError("The in-memory database was closed; its contents are gone.")
                 # Closed by close(), or found dead by is_connected. The PostgreSQL
                 # client refuses even to open a cursor on a closed connection.

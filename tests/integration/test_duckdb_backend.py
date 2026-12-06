@@ -149,6 +149,12 @@ def test_more_than_one_statement_is_refused(conn):
     assert conn.query("SELECT count(*) FROM main.t").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("sql", ["ATTACH ':memory:' AS other", "DETACH memory", "USE temp"])
+def test_other_databases_are_refused(conn, sql):
+    with pytest.raises(DataJointError, match="one database"):
+        conn.query(sql)
+
+
 def test_file_access_and_settings_are_locked(conn, tmp_path):
     path = tmp_path / "data.csv"
     path.write_text("a\n1\n")
@@ -274,6 +280,29 @@ def test_drop_cascades_across_schemas(lab):
     assert not Session().is_declared and not Subject().is_declared
 
 
+def test_rolled_back_drop_keeps_its_foreign_keys_checked(lab):
+    Subject, Session, *_ = lab
+    Subject.insert([dict(subject_id=1, species="mouse"), dict(subject_id=2, species="rat")])
+    Session.insert1(dict(subject_id=1, session=1))
+    with pytest.raises(RuntimeError):
+        with Session.connection.transaction:
+            Session.drop_quick()
+            # A foreign-key read after the drop, inside the transaction
+            (Subject & "subject_id=2").delete_quick()
+            raise RuntimeError("roll back")
+    assert len(Session()) == 1
+    with pytest.raises(IntegrityError):
+        (Subject & "subject_id=1").delete_quick()
+
+
+def test_aggregation_keeps_renamed_attributes(lab):
+    Subject, Session, *_ = lab
+    Subject.insert([dict(subject_id=1, species="mouse"), dict(subject_id=2, species="rat")])
+    Session.insert([dict(subject_id=1, session=1), dict(subject_id=1, session=2)])
+    result = Subject.proj(kind="species").aggr(Session, ..., n="count(*)").to_dicts(order_by="subject_id")
+    assert result == [dict(subject_id=1, kind="mouse", n=2), dict(subject_id=2, kind="rat", n=0)]
+
+
 def test_unloaded_schema_blocks_delete(lab):
     Subject, Session, *_ = lab
     Subject.insert1(dict(subject_id=1, species="mouse"))
@@ -345,6 +374,84 @@ def test_datetime_is_rounded_to_its_precision(typed):
     row = typed.fetch1()
     assert row["precise"] == datetime.datetime(2026, 1, 2, 3, 4, 5, 124_000)
     assert row["exact"] == moment
+    # A string is rounded as a datetime is, as the servers do
+    typed.insert1(dict(id=2, code="a", name="b", amount=1, precise="2026-01-01 00:00:00.9999"))
+    assert (typed & "id=2").fetch1("precise") == datetime.datetime(2026, 1, 1, 0, 0, 1)
+
+
+def test_float32_out_of_range_is_refused(conn, safemode_off):
+    schema = dj.Schema("floats", connection=conn)
+
+    @schema
+    class Single(dj.Lookup):
+        definition = """
+        id : int32
+        ---
+        value : float32
+        """
+
+    with pytest.raises(DataJointError, match="out of range"):
+        Single.insert1(dict(id=1, value=1e39))
+    Single.insert1(dict(id=2, value=3e38))
+    assert Single.fetch1("value") == pytest.approx(3e38)
+
+
+def test_current_timestamp_default_reads_back_and_alters(conn, safemode_off):
+    schema = dj.Schema("stamps", connection=conn)
+
+    @schema
+    class Stamped(dj.Entry):
+        definition = """
+        id : int32
+        ---
+        stamp = null : datetime(3)
+        """
+
+    Stamped.definition = """
+    id : int32
+    ---
+    stamp = CURRENT_TIMESTAMP : datetime(3)
+    """
+    Stamped.alter(prompt=False)
+    assert Stamped.heading.attributes["stamp"].default == "CURRENT_TIMESTAMP(3)"
+    assert "stamp=CURRENT_TIMESTAMP(3)" in Stamped.describe(printout=False).replace(" ", "")
+    Stamped.insert1(dict(id=1))
+    assert Stamped.fetch1("stamp").microsecond % 1000 == 0
+
+
+def test_replace_overwrites_a_row(lab):
+    Subject, *_ = lab
+    Subject.insert1(dict(subject_id=1, species="mouse"))
+    Subject.insert1(dict(subject_id=1, species="rat"), replace=True)
+    assert Subject.fetch1("species") == "rat"
+
+
+def test_percent_signs_in_declared_text_are_kept(conn, safemode_off):
+    schema = dj.Schema("percent", connection=conn)
+
+    @schema
+    class Ratio(dj.Lookup):
+        definition = """
+        # 50%s done, 10% left
+        id : int32
+        ---
+        note = "a%sb" : varchar(8)   # 20%s ratio
+        level = "100%" : enum('100%', 'a%sb')
+        """
+
+    Ratio.insert1(dict(id=1))
+    Ratio.insert1(dict(id=2, level="a%sb"))
+    assert Ratio.heading.attributes["note"].comment == "20%s ratio"
+    assert Ratio.heading.table_status["comment"] == "50%s done, 10% left"
+    assert (Ratio & "id=1").fetch1("note", "level") == ("a%sb", "100%")
+    assert len(Ratio & {"level": "a%sb"}) == 1
+    assert len(Ratio & "note LIKE 'a%'") == 2
+
+
+def test_placeholders_must_match_the_arguments(conn):
+    with pytest.raises(DataJointError, match="placeholders"):
+        conn.query("SELECT %s")
+    assert conn.query("SELECT %s, '%s'", args=(1,)).fetchone() == (1, "%s")
 
 
 def test_types_beyond_duckdb_are_refused(conn):
@@ -374,7 +481,7 @@ def test_auto_increment_uses_a_sequence(conn, safemode_off):
     schema = dj.Schema("counter", connection=conn)
 
     @schema
-    class Counter(dj.Manual):
+    class Counter(dj.Entry):
         definition = """
         id : int auto_increment
         ---
@@ -402,7 +509,7 @@ def test_populate_with_several_processes_is_refused(conn, safemode_off):
         contents = [(1,), (2,)]
 
     @schema
-    class Square(dj.Computed):
+    class Square(dj.Compute):
         definition = """
         -> Source
         ---
@@ -412,7 +519,8 @@ def test_populate_with_several_processes_is_refused(conn, safemode_off):
         def make(self, key):
             self.insert1(dict(key, sq=key["n"] ** 2))
 
-    with pytest.raises(DataJointError, match="process"):
-        Square.populate(processes=2)
+    for processes in (2, 0, None):  # 0 and None mean one process per CPU
+        with pytest.raises(DataJointError, match="process"):
+            Square.populate(processes=processes)
     Square.populate(reserve_jobs=True)
     assert sorted(Square.to_arrays("sq").tolist()) == [1, 4]

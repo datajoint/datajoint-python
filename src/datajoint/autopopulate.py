@@ -423,11 +423,12 @@ class AutoPopulate:
         """
         if self.connection.in_transaction:
             raise DataJointError("Populate cannot be called during a transaction.")
-        if (processes is None or processes > 1) and not self.connection.adapter.connects_to_server:
-            # spec decision 10, not final: worker processes cannot reach a database that lives in this process
+        if processes != 1 and not self.connection.adapter.connects_to_server:
+            # Worker processes cannot reach a database that lives in this process.
+            # processes=None or 0 means one process per CPU.
             raise DataJointError(
-                "populate(processes=...) with more than one process is not available with the in-memory "
-                "backend: worker processes cannot reach a database that lives in this process."
+                "populate() with the in-memory backend runs in one process only (processes=1): "
+                "worker processes cannot reach a database that lives in this process."
             )
 
         if reserve_jobs:

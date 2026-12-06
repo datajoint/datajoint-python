@@ -1428,6 +1428,7 @@ class Aggregation(QueryExpression):
     """
 
     _left_restrict = None  # the pre-GROUP BY conditions for the WHERE clause
+    _grouped_expressions: frozenset = frozenset()  # computed attributes of the input, not aggregates
     _subquery_alias_count = count()
 
     @classmethod
@@ -1477,6 +1478,9 @@ class Aggregation(QueryExpression):
         result._keyed = join._built_from_keyed_tables()
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
+        result._grouped_expressions = frozenset(
+            attr.attribute_expression for attr in join.heading.attributes.values() if attr.attribute_expression
+        )
 
         return result
 
@@ -1512,12 +1516,22 @@ class Aggregation(QueryExpression):
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
         grouping = list(self._grouping_attributes)
+        group_by_terms = [adapter.quote_identifier(col) for col in grouping]
         if grouping and adapter.backend == "duckdb":
             # MySQL and PostgreSQL accept the other attributes of the grouped table, which
             # depend on its primary key; DuckDB needs every selected column in GROUP BY.
-            grouping += [name for name in names if name not in grouping and self.heading[name].attribute_expression is None]
+            # A renamed or computed attribute of the input is grouped by its expression;
+            # the aggregates computed by aggr() are not grouped.
+            for name in names:
+                expression = self.heading[name].attribute_expression
+                if name in grouping:
+                    continue
+                if expression is None:
+                    group_by_terms.append(adapter.quote_identifier(name))
+                elif expression in self._grouped_expressions:
+                    group_by_terms.append(expression)
         # Without grouping attributes (``dj.U().aggr(...)``), the whole input is one group.
-        group_by = " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in grouping)) if grouping else ""
+        group_by = " GROUP BY {}".format(", ".join(group_by_terms)) if grouping else ""
         conditions = ")AND(".join(str(s) for s in self.restriction)
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).

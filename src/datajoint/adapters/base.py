@@ -322,6 +322,30 @@ class DatabaseAdapter(ABC):
             If the name is reserved by the backend. The servers reserve none.
         """
 
+    def adapt_insert_value(self, attr: Any, value: Any) -> Any:
+        """
+        Adjust a value to insert where the backend would store it differently from
+        the servers, or accept a value they refuse.
+
+        Parameters
+        ----------
+        attr : Attribute
+            The attribute inserted into.
+        value : Any
+            The value, not None.
+
+        Returns
+        -------
+        Any
+            The value to insert. The servers take every value as given.
+
+        Raises
+        ------
+        DataJointError
+            If the value is refused.
+        """
+        return value
+
     @abstractmethod
     def get_cursor(self, connection: Any, as_dict: bool = False) -> Any:
         """
@@ -895,7 +919,9 @@ class DatabaseAdapter(ABC):
         clearing the pending list as it reads.
 
         Backends that spell column types inline (MySQL) have none. PostgreSQL
-        overrides this to emit CREATE TYPE for enums registered while parsing.
+        overrides this to emit CREATE TYPE for enums registered while parsing,
+        and DuckDB to emit CREATE SEQUENCE for ``auto_increment`` columns: the
+        name is historical, and the hook covers any object a column needs.
 
         Parameters
         ----------

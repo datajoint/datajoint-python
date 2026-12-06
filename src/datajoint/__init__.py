@@ -174,10 +174,10 @@ def conn(
         (existing is None or reset) and _global_config.database.backend == "duckdb"
     ):
         _refuse_server_arguments(host=host, user=user, password=password, use_tls=use_tls)
-        if reset and existing is not None and not existing.adapter.connects_to_server:
-            existing.close()  # spec decision 4, not final: reset opens a new, empty database
-        if reset or existing is None:
-            instance_module._singleton_connection = Connection(backend="duckdb", config_override=_global_config)
+        if reset:
+            if existing is not None and not existing.adapter.connects_to_server:
+                existing.close()  # reset opens a new, empty database
+            instance_module._singleton_connection = None
         return _get_singleton_connection()
 
     # If reset requested, always recreate

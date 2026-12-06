@@ -45,15 +45,18 @@ from .base import (
 from .postgres import PostgreSQLAdapter
 
 #: Hidden table, in DuckDB's ``main`` schema, that records every foreign key of
-#: the database: one row per column pair. spec decision 7, not final.
+#: the database: one row per column pair.
 FOREIGN_KEY_CATALOG = '"main"."~foreign_keys"'
 
-# spec decision 7, not final: DuckDB's own catalogs and the schema that holds
-# the foreign-key records cannot be used as schema names (case ignored).
+# DuckDB's own catalogs and the schema that holds the foreign-key records
+# cannot be used as schema names (case ignored).
 RESERVED_SCHEMA_NAMES = frozenset(("main", "temp", "memory", "system", "information_schema", "pg_catalog"))
 
-# spec decision 5, not final: DuckDB's DECIMAL holds at most 38 digits.
+# DuckDB's DECIMAL holds at most 38 digits.
 MAX_DECIMAL_PRECISION = 38
+
+# The largest finite single-precision float
+_FLOAT32_MAX = float(numpy.finfo(numpy.float32).max)
 
 # Core types without parameters → DuckDB types
 CORE_TYPE_MAP = {
@@ -100,7 +103,9 @@ _REPORTED_TYPES = {
 # so the local time without time zone is used, cut to n fractional digits.
 _CURRENT_TIMESTAMP = re.compile(r"CURRENT_TIMESTAMP(?:\s*\(\s*(\d)\s*\))?", re.I)
 _LOCAL_NOW = "current_localtimestamp()"
-_LOCAL_NOW_TRUNCATED = re.compile(r"make_timestamp\(\(epoch_us\(current_localtimestamp\(\)\) // (\d+)\) \* \1\)")
+# That default as DuckDB reports it, with spaces and parentheses removed: DuckDB adds
+# parentheses of its own to the expression it stores.
+_LOCAL_NOW_TRUNCATED = re.compile(r"make_timestampepoch_uscurrent_localtimestamp//(\d+)\*\1")
 
 # One ``FOREIGN KEY`` clause of a CREATE TABLE statement, as ``declare`` writes it
 _FOREIGN_KEY_CLAUSE = re.compile(
@@ -109,9 +114,13 @@ _FOREIGN_KEY_CLAUSE = re.compile(
 )
 _QUOTED_NAME = re.compile(r'"((?:[^"]|"")*)"')
 
-# Python DB-API placeholders as the PyMySQL and psycopg2 drivers read them: %s is
-# a parameter and %% a percent sign, wherever they occur in the SQL text.
-_PLACEHOLDER = re.compile(r"%([s%])")
+# The parts of SQL text the placeholder conversion tells apart: a quoted string or
+# identifier, an escaped percent sign, a %s placeholder, or any other run of text.
+_SQL_PART = re.compile(r"'(?:[^']|'')*'?|\"(?:[^\"]|\"\")*\"?|%%|%s|[^'\"%]+|%")
+
+# Statements that would make another database the default one, which DataJoint
+# would then read as an empty database.
+_SWITCH_DATABASE = re.compile(r"\s*USE\b", re.I)
 
 
 def _import_duckdb():
@@ -126,6 +135,40 @@ def _import_duckdb():
     return duckdb
 
 
+def _convert_placeholders(query: str, n_args: int) -> str:
+    """
+    Convert the DB-API placeholders of SQL text to DuckDB's.
+
+    Outside quotes, ``%s`` is a parameter, written as ``?``, and ``%%`` a percent
+    sign, as the server drivers read them. Inside a quoted string or identifier,
+    ``%%`` is a percent sign, as DataJoint escapes restriction literals, and any
+    other ``%`` is kept as written, so a declared comment, default, or enum value
+    holding ``%s`` is stored as written.
+
+    Raises
+    ------
+    DataJointError
+        If the number of placeholders differs from the number of arguments.
+    """
+    parts = []
+    placeholders = 0
+    for part in _SQL_PART.findall(query):
+        if part == "%s":
+            placeholders += 1
+            parts.append("?")
+        elif part == "%%":
+            parts.append("%")
+        elif part[:1] in ("'", '"'):
+            parts.append(part.replace("%%", "%"))
+        else:
+            parts.append(part)
+    if placeholders != n_args:
+        raise errors.DataJointError(
+            f"The query has {placeholders} placeholders but {n_args} arguments were given: {query[:200]}"
+        )
+    return "".join(parts)
+
+
 def _convert_parameter(value: Any) -> Any:
     """Convert a query parameter to a type DuckDB's Python client accepts."""
     if isinstance(value, (bytearray, memoryview)):
@@ -134,6 +177,23 @@ def _convert_parameter(value: Any) -> Any:
     if item is not None and type(value).__module__ == "numpy":
         return item()  # numpy scalar → Python scalar
     return value
+
+
+def _round_datetime(value: datetime.datetime, declared_type: str | None) -> datetime.datetime:
+    """
+    Round a datetime to the fractional digits of a ``datetime(n)`` attribute.
+
+    MySQL and PostgreSQL round a value with more digits than the column keeps;
+    DuckDB's TIMESTAMP keeps six and would truncate. A bare ``datetime`` keeps
+    microseconds, as on PostgreSQL.
+    """
+    digits = re.fullmatch(r"datetime\s*\(\s*(\d)\s*\)", declared_type or "")
+    if digits is None or int(digits[1]) >= 6:
+        return value
+    unit = 10 ** (6 - int(digits[1]))
+    remainder = value.microsecond % unit
+    value = value - datetime.timedelta(microseconds=remainder)
+    return value + datetime.timedelta(microseconds=unit) if 2 * remainder >= unit else value
 
 
 def _single(value: Any) -> Any:
@@ -179,18 +239,24 @@ class DuckDBCursor:
     def execute(self, query: str, args: Any = ()) -> None:
         duckdb = _import_duckdb()
         con = self._connection.connection
-        sql = _PLACEHOLDER.sub(lambda m: "%" if m.group(1) == "%" else "?", query)
+        sql = _convert_placeholders(query, len(args or ()))
+        # MySQL's REPLACE, which Table.insert(replace=True) writes; DuckDB parses only
+        # its own spelling, so the statement is rewritten before it is parsed
+        sql = re.sub(r"^\s*REPLACE\s+INTO\b", "INSERT OR REPLACE INTO", sql, count=1, flags=re.I)
         statements = con.extract_statements(sql)
-        # spec decision 13, not final: SQL text holding more than one statement is
-        # refused, so a restriction string cannot carry a second statement.
+        # SQL text holding more than one statement is refused, so a restriction
+        # string cannot carry a second statement.
         if len(statements) > 1:
             raise errors.DataJointError(
                 "SQL text holding more than one statement is refused by the in-memory backend: " + query[:200]
             )
         statement_type = statements[0].type if statements else None
-        if statement_type == duckdb.StatementType.INSERT:
-            # MySQL's REPLACE, which Table.insert(replace=True) writes
-            sql = re.sub(r"^\s*REPLACE\s+INTO\b", "INSERT OR REPLACE INTO", sql, count=1, flags=re.I)
+        if statement_type in (duckdb.StatementType.ATTACH, duckdb.StatementType.DETACH) or (
+            statement_type == duckdb.StatementType.SET and _SWITCH_DATABASE.match(sql)
+        ):
+            raise errors.DataJointError(
+                "The in-memory backend keeps one database per connection: ATTACH, DETACH, and USE are refused."
+            )
         params = [_convert_parameter(v) for v in (args or ())]
         result = con.execute(sql, params) if params else con.execute(sql)
         self.description = result.description
@@ -245,6 +311,9 @@ class DuckDBCursor:
 
 class DuckDBAdapter(DatabaseAdapter):
     """DuckDB adapter: the in-memory backend."""
+
+    #: Quoted name of the table that records the foreign keys (``datajoint.foreign_key_catalog``)
+    foreign_key_catalog = FOREIGN_KEY_CATALOG
 
     def __init__(self) -> None:
         # Raises the missing-package error when the first in-memory connection opens
@@ -304,9 +373,9 @@ class DuckDBAdapter(DatabaseAdapter):
         """
         con = self._duckdb.connect(":memory:")
         try:
-            # spec decision 13, not final. The settings are applied with SET after
-            # connecting: the order of a config dict passed to connect() is not kept,
-            # and lock_configuration must come last.
+            # The settings are applied with SET after connecting: the order of a
+            # config dict passed to connect() is not kept, and lock_configuration
+            # must come last.
             for setting in (
                 "SET enable_external_access = false",
                 "SET autoinstall_known_extensions = false",
@@ -336,7 +405,7 @@ class DuckDBAdapter(DatabaseAdapter):
         return connection is not None and not connection.closed
 
     def get_connection_id(self, connection: Any) -> int:
-        """spec decision 15, not final: an in-memory database has no connection ID."""
+        """An in-memory database has no connection ID: 0."""
         return 0
 
     def get_cursor(self, connection: Any, as_dict: bool = False) -> Any:
@@ -371,9 +440,7 @@ class DuckDBAdapter(DatabaseAdapter):
 
     def validate_schema_name(self, schema_name: str) -> None:
         """
-        Refuse schema names that DuckDB reserves.
-
-        spec decision 7, not final.
+        Refuse schema names that DuckDB reserves (case ignored).
         """
         if schema_name.lower() in RESERVED_SCHEMA_NAMES:
             raise errors.DataJointError(
@@ -389,7 +456,7 @@ class DuckDBAdapter(DatabaseAdapter):
         """
         Convert a DataJoint core type to a DuckDB type.
 
-        spec decision 5, not final: ``char(n)`` and ``varchar(n)`` are reported as
+        ``char(n)`` and ``varchar(n)`` are reported as
         ``varchar(n)``, to which ``format_column_definition`` adds a length check;
         ``decimal`` precision above 38 and ``datetime`` precision above 6 are
         refused; ``datetime(n)`` is a TIMESTAMP, whose values DataJoint rounds to
@@ -444,8 +511,6 @@ class DuckDBAdapter(DatabaseAdapter):
     def validate_native_type(self, type_str: str) -> bool:
         """
         Native types are passed to DuckDB as written; DuckDB refuses a type it lacks.
-
-        spec decision 5, not final.
         """
         return True
 
@@ -454,8 +519,7 @@ class DuckDBAdapter(DatabaseAdapter):
     # =========================================================================
 
     def create_schema_sql(self, schema_name: str) -> str:
-        """CREATE SCHEMA statement."""
-        self.validate_schema_name(schema_name)
+        """CREATE SCHEMA statement. Reserved names are refused when the schema is activated."""
         return f"CREATE SCHEMA {self.quote_identifier(schema_name)}"
 
     def drop_schema_sql(self, schema_name: str, if_exists: bool = True) -> str:
@@ -492,7 +556,18 @@ class DuckDBAdapter(DatabaseAdapter):
 
     alter_table_sql = PostgreSQLAdapter.alter_table_sql
     _order_renames = staticmethod(PostgreSQLAdapter._order_renames)
-    _alter_column_clauses = PostgreSQLAdapter._alter_column_clauses
+
+    def _alter_column_clauses(self, old: dict[str, Any], new: dict[str, Any]) -> list[str]:
+        """
+        ALTER COLUMN clauses as on PostgreSQL, with a ``CURRENT_TIMESTAMP`` default
+        written as the local time cut to the declared precision, as on declare.
+        """
+        clauses = PostgreSQLAdapter._alter_column_clauses(self, old, new)  # type: ignore[arg-type]
+        for i, clause in enumerate(clauses):
+            head, sep, default = clause.partition(" SET DEFAULT ")
+            if sep:
+                clauses[i] = head + sep + self._default_expression(default, new.get("comment"))
+        return clauses
 
     def alter_table_ddl(
         self,
@@ -506,8 +581,7 @@ class DuckDBAdapter(DatabaseAdapter):
 
         DuckDB applies one change per ALTER TABLE statement. It refuses to drop,
         rename, or change the type of a column of a table that has a secondary
-        index; that refusal is reported as a DataJointError (spec decision 12, not
-        final).
+        index; that refusal is reported as a DataJointError.
         """
         statements = PostgreSQLAdapter.alter_table_ddl(self, full_table_name, drop, changes, table_comment)  # type: ignore[arg-type]
         # PostgreSQL combines clauses in one ALTER TABLE; DuckDB takes one per statement
@@ -528,7 +602,7 @@ class DuckDBAdapter(DatabaseAdapter):
         ADD COLUMN without the length check.
 
         DuckDB cannot add a column with a CHECK constraint, so an attribute added to
-        an existing table by ``alter()`` has no length check. spec decision 5, not final.
+        an existing table by ``alter()`` has no length check.
         """
         return "ADD COLUMN " + re.sub(r" CHECK \(length\(.+\) <= \d+\)$", "", column_sql)
 
@@ -571,8 +645,8 @@ class DuckDBAdapter(DatabaseAdapter):
         """
         Remove the FOREIGN KEY clauses from a CREATE TABLE statement.
 
-        spec decision 6, not final: DataJoint records the foreign keys in
-        ``FOREIGN_KEY_CATALOG`` and checks them itself.
+        DataJoint records the foreign keys in
+        ``foreign_key_catalog`` and checks them itself.
 
         Returns
         -------
@@ -681,7 +755,7 @@ class DuckDBAdapter(DatabaseAdapter):
         """
         Foreign keys to or from the schemas, from the records DataJoint keeps.
 
-        spec decision 6, not final: the dependency graph is read from these records,
+        The dependency graph is read from these records,
         where the servers read it from the engine's catalog.
         """
         return (
@@ -797,7 +871,7 @@ class DuckDBAdapter(DatabaseAdapter):
                 extra, default = "auto_increment", None
             elif default == _LOCAL_NOW:
                 default = "CURRENT_TIMESTAMP"
-            elif truncated := _LOCAL_NOW_TRUNCATED.fullmatch(default):
+            elif truncated := _LOCAL_NOW_TRUNCATED.fullmatch(re.sub(r"[()\s]", "", default)):
                 digits = 7 - len(truncated[1])  # the unit is 10 ** (6 - digits)
                 default = f"CURRENT_TIMESTAMP({digits})"
             else:
@@ -845,6 +919,38 @@ class DuckDBAdapter(DatabaseAdapter):
         unit = 10 ** (6 - precision)
         return f"make_timestamp((epoch_us({_LOCAL_NOW}) // {unit}) * {unit})"
 
+    def adapt_insert_value(self, attr: Any, value: Any) -> Any:
+        """
+        Round ``datetime(n)`` values and refuse ``float`` values out of range, as the servers do.
+
+        - A ``datetime(n)`` value, given as a datetime or an ISO string, is rounded
+          to ``n`` fractional digits: DuckDB's TIMESTAMP keeps six and would
+          truncate the rest.
+        - A finite value beyond the range of a single-precision ``float`` raises:
+          DuckDB would store it as infinity.
+        """
+        if attr.type == "datetime":
+            if isinstance(value, str):
+                try:
+                    parsed = datetime.datetime.fromisoformat(value)
+                except ValueError:
+                    return value  # left for DuckDB to read, or to refuse
+                if parsed.tzinfo is not None:
+                    return value
+                value = parsed
+            if isinstance(value, datetime.datetime):
+                return _round_datetime(value, attr.original_type)
+        elif attr.type == "float" and not isinstance(value, (bool, numpy.bool_)):
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return value
+            if numpy.isfinite(number) and abs(number) > _FLOAT32_MAX:
+                raise errors.DataJointError(
+                    f"Value {value!r} is out of range for the single-precision attribute `{attr.name}`."
+                )
+        return value
+
     def statement_timestamp_expr(self, precision: int | None = None) -> str:
         """
         The local time when the statement is written, as a timestamp literal.
@@ -862,7 +968,7 @@ class DuckDBAdapter(DatabaseAdapter):
     interval_expr = PostgreSQLAdapter.interval_expr
 
     def current_user_expr(self) -> str:
-        """spec decision 15, not final: an in-memory database has no user."""
+        """An in-memory database has no user: the empty string."""
         return "''"
 
     def _json_path(self, path: str) -> str:
@@ -932,7 +1038,8 @@ class DuckDBAdapter(DatabaseAdapter):
         """
         quoted_col, json_path = self.quote_identifier(column), self._json_path(path)
         extracted = f"json_extract({quoted_col}, {json_path})"
-        literal = self.quote_string(value)
+        # % is doubled for the placeholder conversion, as in other restriction literals
+        literal = self.quote_string(value).replace("%", "%%")
         number = re.fullmatch(r"-?\d+(?:\.(\d+))?", value)
         if number:
             # Compared as exact numbers (TRY_CAST: the conditions are not evaluated in
@@ -975,18 +1082,12 @@ class DuckDBAdapter(DatabaseAdapter):
         Format a column definition.
 
         - ``varchar(n)`` and ``char(n)`` get a CHECK on the length, which DuckDB
-          does not enforce on its own (spec decision 5, not final).
+          does not enforce on its own.
         - ``auto_increment`` draws its default from a sequence of its own, created
           before the table (``get_pending_enum_ddl``).
         - A ``CURRENT_TIMESTAMP`` default is the local time without time zone.
         """
         quoted = self.quote_identifier(name)
-        if default and comment:
-            # A CURRENT_TIMESTAMP default is cut to the declared datetime(n), whose
-            # precision only the core-type marker of the comment records
-            precision = re.match(r":datetime\s*\(\s*(\d)\s*\):", comment)
-            if precision:
-                default = re.sub(r"\bCURRENT_TIMESTAMP\b(?!\s*\()", f"CURRENT_TIMESTAMP({precision[1]})", default, flags=re.I)
         auto_increment = re.search(r"\s+auto_increment\b", sql_type, re.I)
         if auto_increment:
             sql_type = sql_type[: auto_increment.start()] + sql_type[auto_increment.end() :]
@@ -996,12 +1097,23 @@ class DuckDBAdapter(DatabaseAdapter):
         length = re.fullmatch(r"(?:var)?char\s*\(\s*(\d+)\s*\)", sql_type.strip(), re.I)
         parts = [quoted, f"VARCHAR({length[1]})" if length else sql_type]
         if default:
-            parts.append(_CURRENT_TIMESTAMP.sub(lambda m: self.current_timestamp_expr(int(m[1]) if m[1] else None), default))
+            parts.append(self._default_expression(default, comment))
         elif not nullable:
             parts.append("NOT NULL")
         if length:
             parts.append(f"CHECK (length({quoted}) <= {length[1]})")
         return " ".join(parts)
+
+    def _default_expression(self, default: str, comment: str | None) -> str:
+        """
+        A column default with ``CURRENT_TIMESTAMP`` written as the local time, cut
+        to the declared ``datetime(n)``, whose precision only the core-type marker
+        of the comment records.
+        """
+        precision = re.match(r":datetime\s*\(\s*(\d)\s*\):", comment or "")
+        if precision:
+            default = re.sub(r"\bCURRENT_TIMESTAMP\b(?!\s*\()", f"CURRENT_TIMESTAMP({precision[1]})", default, flags=re.I)
+        return _CURRENT_TIMESTAMP.sub(lambda m: self.current_timestamp_expr(int(m[1]) if m[1] else None), default)
 
     def table_options_clause(self, comment: str | None = None) -> str:
         """No table options: the comment is set with COMMENT ON."""
@@ -1022,7 +1134,7 @@ class DuckDBAdapter(DatabaseAdapter):
         """
         Translate a DuckDB exception into DataJoint's error classes.
 
-        spec decision 16, not final. AccessError and LostConnectionError are
+        AccessError and LostConnectionError are
         never raised: an in-memory database has no privileges and no network.
         """
         if isinstance(error, errors.DataJointError):

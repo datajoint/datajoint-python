@@ -8,7 +8,7 @@ referenced row even after the rows that refer to it were deleted earlier in the
 same transaction, which a cascading delete does.
 
 Each foreign key is recorded, one row per column pair, in a hidden table of the
-database (``adapter.FOREIGN_KEY_CATALOG``) when its table is declared. The
+database (``adapter.foreign_key_catalog``) when its table is declared. The
 dependency graph is read from these records. The checks below run before the
 write they guard, so a refused write leaves an open transaction usable:
 
@@ -20,8 +20,6 @@ write they guard, so a refused write leaves an open transaction usable:
   cascade passes the check.
 - ``drop_quick`` and ``Schema.drop`` raise ``IntegrityError`` when a table
   elsewhere refers to what they would remove.
-
-spec decision 6, not final.
 """
 
 from __future__ import annotations
@@ -37,13 +35,19 @@ _BATCH = 1000
 
 
 def _catalog(connection) -> str:
-    from .adapters.duckdb import FOREIGN_KEY_CATALOG
-
-    return FOREIGN_KEY_CATALOG
+    return connection.adapter.foreign_key_catalog
 
 
 def _cache(connection) -> dict:
-    """Recorded foreign keys already read, per query; cleared whenever the records change."""
+    """
+    Recorded foreign keys already read, per query; cleared whenever the records change.
+
+    Inside a transaction an empty dict is returned and nothing is kept: the records
+    may change there and be restored by a rollback, which would leave the cache
+    out of step with them.
+    """
+    if connection.in_transaction:
+        return {}
     cache = getattr(connection, "_foreign_key_cache", None)
     if cache is None:
         cache = connection._foreign_key_cache = {}
