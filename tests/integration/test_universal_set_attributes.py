@@ -4,7 +4,11 @@ dj.U(*attrs) & expr requires every attribute in attrs to be in the heading of ex
 An attribute missing from the heading raises a DataJointError that names it, whatever
 the form of expr: a table class or instance, a restriction, a projection, a join, an
 aggregation, a union, or a dj.Top-limited query. dj.U(...).aggr(group) checks its
-attributes against the group the same way. All tests run on MySQL and PostgreSQL.
+attributes against the group the same way.
+
+The reverse, restricting a query by a universal set (expr & dj.U(...), expr - dj.U(...),
+or dj.U inside a list, an AndList, or dj.Not), raises a DataJointError.
+All tests run on MySQL and PostgreSQL.
 """
 
 import time
@@ -122,3 +126,57 @@ def test_aggr_unknown_attribute_is_refused(tables):
     _, Session = tables
     with pytest.raises(dj.DataJointError, match=r"Cannot aggregate dj.U\('nope'\) .*\['nope'\] are not in its heading"):
         dj.U("nope").aggr(Session, n="count(*)")
+
+
+def _instance(query):
+    """restrict() is a method of query instances; a table class is instantiated first."""
+    return query() if isinstance(query, type) else query
+
+
+RESTRICTIONS_BY_U = {
+    "and": lambda q: q & dj.U("rig"),
+    "sub": lambda q: q - dj.U("rig"),
+    "no_attributes": lambda q: q & dj.U(),
+    "unknown_attribute": lambda q: q & dj.U("nope"),
+    "class": lambda q: q & dj.U,
+    "class_sub": lambda q: q - dj.U,
+    "restrict": lambda q: _instance(q).restrict(dj.U("rig")),
+    "restrict_no_semantic_check": lambda q: _instance(q).restrict(dj.U("rig"), semantic_check=False),
+    "list": lambda q: q & [dj.U("rig")],
+    "list_with_condition": lambda q: q & ["session = 1", dj.U("rig")],
+    "tuple": lambda q: q & (dj.U("rig"),),
+    "list_sub": lambda q: q - [dj.U("rig")],
+    "and_list": lambda q: q & dj.AndList(["session = 1", dj.U("rig")]),
+    "and_list_sub": lambda q: q - dj.AndList([dj.U("rig")]),
+    "not": lambda q: q & dj.Not(dj.U("rig")),
+    "not_sub": lambda q: q - dj.Not(dj.U("rig")),
+    "double_not": lambda q: q & dj.Not(dj.Not(dj.U("rig"))),
+    "nested": lambda q: q & dj.AndList([[dj.Not(dj.U("rig"))]]),
+}
+
+
+@pytest.mark.parametrize("form", RESTRICTIONS_BY_U)
+def test_restriction_by_universal_set_is_refused(tables, form):
+    """Restricting a query by dj.U is refused in every form; the error points to dj.U(...) & query."""
+    _, Session = tables
+    for query in (Session, Session(), Session & "session = 1", Session.proj("rig")):
+        with pytest.raises(dj.DataJointError, match=r"Cannot restrict a query by dj\.U.*& query"):
+            RESTRICTIONS_BY_U[form](query)
+
+
+def test_restriction_by_universal_set_names_attributes(tables):
+    _, Session = tables
+    with pytest.raises(dj.DataJointError, match=r"dj\.U\('subject_id', 'rig'\)"):
+        Session & dj.U("subject_id", "rig")
+
+
+def test_universal_set_restricted_by_query_still_works(tables):
+    """dj.U(...) & query enumerates distinct values, and its result can restrict other queries."""
+    Subject, Session = tables
+    rigs = dj.U("rig") & Session
+    assert sorted(row["rig"] for row in rigs.to_dicts()) == ["A", "B"]
+    assert list(rigs.primary_key) == ["rig"]
+    assert len(dj.U("subject_id") & (Session & "rig = 'B'")) == 1
+    # the result of dj.U(...) & query is an ordinary query expression and may restrict others
+    assert len(Subject & (dj.U("subject_id") & (Session & "rig = 'B'"))) == 1
+    assert len(Subject - (dj.U("subject_id") & (Session & "rig = 'B'"))) == 1

@@ -452,6 +452,14 @@ def make_condition(
             "use dj.Top(None, order_by=..., offset=n)."
         )
 
+    # A universal set is not a restriction condition, whether negated or nested in a list or AndList
+    if isinstance(condition, U) or (inspect.isclass(condition) and issubclass(condition, U)):
+        attrs = ", ".join(map(repr, condition.primary_key)) if isinstance(condition, U) else "..."
+        raise DataJointError(
+            f"Cannot restrict a query by dj.U({attrs}): restricting by a universal set is not supported. "
+            f"To get the distinct values of these attributes in the query, write dj.U({attrs}) & query."
+        )
+
     # restrict by string
     if isinstance(condition, str):
         columns.update(extract_column_names(condition, adapter.backend))
@@ -472,10 +480,6 @@ def make_condition(
         if not items:
             return not negate  # and empty AndList is True
         return combine_conditions(negate, conditions=items)
-
-    # restriction by dj.U evaluates to True
-    if isinstance(condition, U):
-        return not negate
 
     # restrict by boolean
     if isinstance(condition, bool):

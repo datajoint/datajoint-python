@@ -22,9 +22,10 @@ def test_invalid_restriction(schema_any):
         dj.U("color") & dict(color="red")
 
 
-def test_ineffective_restriction(lang):
-    rel = lang & dj.U("language")
-    assert rel.make_sql() == lang.make_sql()
+def test_restriction_by_universal_set_is_refused(lang):
+    """A universal set is not a restriction condition."""
+    with raises(dj.DataJointError, match="Cannot restrict a query by dj.U"):
+        lang & dj.U("language")
 
 
 def test_join_with_u_removed(experiment):

@@ -250,6 +250,8 @@ class QueryExpression:
         common attributes.
         All shared attributes must be in the primary key of either rel or arg or both or an error
         will be raised.
+        A universal set is not a restriction condition: ``rel & dj.U(...)`` raises an error.
+        Write ``dj.U(...) & rel`` to get the distinct values of attributes in rel.
 
         QueryExpression.restrict is the only access point that modifies restrictions. All other
         operators must ultimately call restrict().
@@ -1573,15 +1575,15 @@ class U:
 
     >>> dj.U('attr1', 'attr2').aggr(expr, n='count(*)')  # Count per group
 
-    **Joins** - Promote attributes to primary key:
+    **Not supported** - A universal set cannot be a restriction condition or join operand:
 
-    If ``expr`` has attributes ``attr1`` and ``attr2``, then
-    ``expr * dj.U('attr1', 'attr2')`` yields the same result as ``expr``
-    but with ``attr1`` and ``attr2`` promoted to the primary key.
-
-    .. note::
-        The ``*`` operator with ``dj.U`` has been removed in DataJoint 2.0.
-        This pattern is no longer necessary with the new semantic matching system.
+    - ``expr & dj.U(...)`` and ``expr - dj.U(...)``, including ``dj.U`` inside a list, an
+      ``AndList``, ``dj.Not``, or ``expr.restrict(...)``, raise ``DataJointError``.
+      Write ``dj.U(...) & expr`` to restrict the universal set by ``expr``.
+    - ``expr * dj.U(...)`` and ``dj.U(...) * expr`` raise ``DataJointError``. The join that
+      promoted attributes to the primary key was removed in DataJoint 2.0;
+      ``dj.U(...) & expr`` makes the named attributes the primary key of its result.
+    - ``dj.U(...) - expr`` raises ``DataJointError``: it would be an infinite set.
     """
 
     def __init__(self, *primary_key):
