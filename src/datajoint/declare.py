@@ -658,7 +658,7 @@ PROV_DEFINITION = "_prov = null : json # extrinsic provenance for a row that ent
 
 
 def _tier_attributes(table_name: str | None, config) -> tuple[str, ...]:
-    """The platform-managed attributes a tier receives, in DataJoint notation."""
+    """The hidden attributes DataJoint maintains for a tier, in DataJoint notation."""
     from .user_tables import Computed, Imported, Manual, is_tier
 
     if table_name is None:  # `alter` compares two definitions; neither declares these
@@ -676,7 +676,7 @@ def prepare_declare(
     """
     Parse a table definition into its components.
 
-    The platform-managed attributes are added here too, once the user's lines are
+    The hidden attributes DataJoint maintains are added here too, once the user's lines are
     parsed and by the same ``add_attribute``.  That is what lets ``_singleton``
     be decided from the primary key the parse produced, and leaves the loop
     iterating user lines only, where a user-declared hidden one is refused.
@@ -691,7 +691,7 @@ def prepare_declare(
         Database adapter for backend-specific SQL generation.
     table_name : str, optional
         Stripped table name, which carries the tier.  Given one, the tier's
-        platform attributes are added and ``config`` is required; ``alter``
+        hidden attributes are added and ``config`` is required; ``alter``
         passes neither, since it compares two definitions and neither side
         declares them.
     config : Config, optional
@@ -769,15 +769,15 @@ def prepare_declare(
         elif re.match(r"^(unique\s+)?index\s*\(.*\)\s*(#.*)?$", line, re.I):  # index
             compile_index(re.sub(r"\s*#.*$", "", line), index_sql, adapter)
         elif line.startswith("_"):
-            # Policy, not grammar: the parser accepts the name so that the
-            # framework can declare its own columns in the same notation. Only
-            # user lines reach here -- the platform's are added after the loop.
+            # Policy, not grammar: the parser accepts the name so that
+            # DataJoint can declare its own columns in the same notation. Only
+            # user lines reach here -- DataJoint's are added after the loop.
             raise DataJointError(
                 f'Attribute name in line "{line}" starts with an underscore. '
-                "Names with leading underscore are reserved for platform-managed "
-                "columns (e.g. _job_start_time, _singleton). Use a regular "
-                "attribute name; if you need to control visibility at the call "
-                "site, use proj()."
+                "Names with a leading underscore are reserved for hidden attributes "
+                "that DataJoint maintains (e.g. _job_start_time, _singleton). Use a "
+                "name without a leading underscore. To read a hidden attribute, use "
+                "Table.unhide()."
             )
         else:
             add_attribute(line, in_key)
