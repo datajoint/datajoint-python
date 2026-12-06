@@ -57,7 +57,9 @@ def _expected(schema, rows, nodes):
 def test_engine_agrees_with_the_model(connection_by_backend, db_creds_by_backend, data):
     drawn = data.draw(schemas(max_tables=4))
     schema = drawn.schema
-    db = data.draw(databases(schema))
+    # "enforce" and "ignore" follow foreign keys alone, whatever master rows a part row names
+    consistent = data.draw(st.booleans())
+    db = data.draw(databases(schema, consistent=consistent))
     backend = db_creds_by_backend["backend"]
     name = f"djtest_expand_{backend}_{str(int(time.time() * 1000))[-7:]}_{next(_counter)}"
     schema_obj = dj.Schema(name, connection=connection_by_backend)
@@ -69,7 +71,7 @@ def test_engine_agrees_with_the_model(connection_by_backend, db_creds_by_backend
             table = data.draw(st.sampled_from(schema.tables))
             condition = data.draw(conditions(table))
             direction = data.draw(st.sampled_from(["down", "up"]))
-            mode = data.draw(st.sampled_from(["cascade", "enforce", "ignore"]))
+            mode = data.draw(st.sampled_from(["cascade", "enforce", "ignore"] if consistent else ["enforce", "ignore"]))
             bound = data.draw(st.one_of(st.none(), st.integers(0, 2)))
             seed = condition.restrict(classes[table.name])
             seed_set = seed_rows(schema, db, table.name, condition)
@@ -85,7 +87,7 @@ def test_engine_agrees_with_the_model(connection_by_backend, db_creds_by_backend
             assert _rows(diagram, classes, schema) == _expected(schema, rows, nodes)
 
             # a nested expansion, from the expanded diagram as the seed
-            if bound is None and mode != "enforce":
+            if bound is None and mode != "enforce" and consistent:
                 outer = data.draw(st.sampled_from(["down", "up"]))
                 nested = dj.Diagram.expand(diagram, outer)
                 nested_rows = graph.expand(rows, outer)

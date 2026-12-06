@@ -179,6 +179,10 @@ class TraversalSchema:
         For each member of a group whose anchor is the master, the attribute
         that carries each attribute of the master's primary key. The master
         maps its key onto itself.
+    off_route : tuple[ForeignKey, ...]
+        Foreign keys between two members of one group that do not give the
+        child's anchor: they are off the child's route to its master. Each is a
+        step, like a foreign key to a table outside the group.
     stray : tuple[ForeignKey, ...]
         Foreign keys between two members of one group that reach the master by
         another route than the child's anchor, such as a second, renamed
@@ -186,8 +190,9 @@ class TraversalSchema:
         instances of the group. Parts declared before DataJoint 2.4 may have
         them; later declarations are refused. A reference to another part,
         under that part's attribute names, from a part that also references
-        its master directly is not stray: the part is declared to stay inside
-        one entity instance, and its master is the one it names directly.
+        its master directly is not stray: the part's master is the one it
+        names directly, and that reference is off its route, a step like a
+        foreign key to a table outside the group.
     """
 
     def __init__(self, tables: Iterable[TableInfo], foreign_keys: Iterable[ForeignKey]) -> None:
@@ -210,8 +215,9 @@ class TraversalSchema:
         self._direct: set[str] = set()  # parts that reference their master directly, unrenamed
         for master, members in self.parts.items():
             self._find_chains(master, members)
-        self.stray = tuple(fk for fk in self.foreign_keys if self._is_stray(fk))
-        self._stray_set = frozenset(self.stray)
+        self.off_route = tuple(fk for fk in self.foreign_keys if self._is_off_route(fk))
+        self._off_route = frozenset(self.off_route)
+        self.stray = tuple(fk for fk in self.off_route if not self._is_beside_direct(fk))
 
     @classmethod
     def from_graph(cls, graph: nx.MultiDiGraph, names: Iterable[str] | None = None) -> TraversalSchema:
@@ -295,18 +301,32 @@ class TraversalSchema:
         """True if any attribute of the foreign key can be NULL in the child."""
         return bool(set(fk.attributes) & self.tables[fk.child].nullable)
 
-    def _is_stray(self, fk: ForeignKey) -> bool:
+    def _is_off_route(self, fk: ForeignKey) -> bool:
+        """True if the foreign key lies inside one group but does not give its child's anchor."""
         group = self.group_of.get(fk.child)
         if group is None or self.group_of.get(fk.parent) != group:
             return False
-        if fk.child in self._direct and fk.parent != group and not fk.renamed:
-            return False  # a part that names its master directly may also reference a sibling part
         return anchor_through(fk.parent, fk.attr_map, self.anchor, self.primary_key) != self.anchor[fk.child]
 
+    def _is_beside_direct(self, fk: ForeignKey) -> bool:
+        """
+        True for a foreign key off the route that a part may declare beside a direct reference to its master.
+
+        It references a sibling part under its attribute names.
+        """
+        group = self.group_of[fk.child]
+        return fk.child in self._direct and fk.parent != group and not fk.renamed
+
     def is_free(self, fk: ForeignKey) -> bool:
-        """True if the foreign key lies inside one group and stays inside one entity instance: it costs no step."""
+        """
+        True if the foreign key lies inside one group, on its child's route to the master: it costs no step.
+
+        A foreign key inside a group that is off the child's route, such as a
+        part's reference to a sibling part beside its direct reference to the
+        master, is a step like a foreign key to a table outside the group.
+        """
         group = self.group_of.get(fk.child)
-        return group is not None and self.group_of.get(fk.parent) == group and fk not in self._stray_set
+        return group is not None and self.group_of.get(fk.parent) == group and fk not in self._off_route
 
     def check_no_stray(self, tables: Iterable[str]) -> None:
         """

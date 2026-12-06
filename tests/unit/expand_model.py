@@ -31,8 +31,10 @@ Model
   master's key in the primary key of every part along it, or the referenced part
   when that part holds its anchor's key among its secondary attributes. A part
   row's master row is its anchor row's master row. A part that references its
-  master directly may also reference another part; a valid database names the
-  same master row through both. The master and its parts form a group, and
+  master directly may also reference another part whose route gives a part as
+  the anchor. That reference is off the part's route: it is a step like a
+  foreign key to a table outside the group, and a database may name another
+  master row through it than through the direct reference. The master and its parts form a group, and
   an entity instance is a master row with the part rows that reach it.
 - A database is ``{table: {pk_tuple: row_dict}}``, where ``pk_tuple`` lists the
   primary-key values in the order of ``TableSpec.pk``.
@@ -142,8 +144,20 @@ class Schema:
         return bool(set(fk.attr_map) & self.nullable[fk.child])
 
     def is_free(self, fk: FK) -> bool:
+        """A foreign key inside a group is free when it gives its child's anchor: it lies on the child's route."""
         g = self.group.get(fk.child)
-        return g is not None and self.group.get(fk.parent) == g
+        if g is None or self.group.get(fk.parent) != g:
+            return False
+        return self.anchor_through(fk, self.anchor) == self.anchor[fk.child]
+
+    def anchor_through(self, fk: FK, anchors: Mapping):
+        """The anchor and anchor attributes that ``fk`` gives its child, given the anchor of its parent."""
+        by_parent = {p: c for c, p in fk.attr_map.items()}
+        anchor, held = anchors[fk.parent]
+        if set(held.values()) <= set(self.table(fk.parent).pk):
+            return (anchor, {a: by_parent[q] for a, q in held.items()})
+        # the parent holds its anchor's key among its secondary attributes
+        return (fk.parent, {p: by_parent[p] for p in self.table(fk.parent).pk})
 
     def members(self, master: str) -> tuple:
         return tuple(t.name for t in self.tables if self.group.get(t.name) == master)
@@ -177,12 +191,7 @@ class Schema:
             for fk in self.fks_of(part.name):
                 if fk.parent not in anchors or self.is_nullable(fk):
                     continue
-                by_parent = {p: c for c, p in fk.attr_map.items()}
-                anchor, held = anchors[fk.parent]
-                if set(held.values()) <= set(self.table(fk.parent).pk):
-                    anchors[part.name] = (anchor, {a: by_parent[q] for a, q in held.items()})
-                else:  # the parent holds its anchor's key among its secondary attributes
-                    anchors[part.name] = (fk.parent, {p: by_parent[p] for p in self.table(fk.parent).pk})
+                anchors[part.name] = self.anchor_through(fk, anchors)
                 break
         if len(anchors) > 1:
             self.anchor.update(anchors)

@@ -370,6 +370,57 @@ def test_part_referencing_master_and_sibling_is_accepted(schema_by_backend):
     assert len(Session()) == 0 and len(Session.Segment()) == 0 and len(Session.Score()) == 0
 
 
+def test_part_naming_two_master_rows(schema_by_backend):
+    """
+    A score whose segment belongs to another session than the one it references directly.
+
+    The database accepts such rows: no check is made at run time. The
+    reference to the segment is off the score's route, so "enforce" reaches the
+    score through it as a step and refuses to keep the score's own session;
+    "ignore" deletes the score alone; "cascade" follows the route only, and the
+    database's foreign key then blocks the delete, with a message that names
+    the reference off the route.
+    """
+    schema = schema_by_backend
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Score(dj.Part):
+            definition = """
+            -> master.Segment
+            -> master
+            ---
+            score : float64
+            """
+
+    Session.insert([(1,), (2,)])
+    Session.Segment.insert([(10, 1), (20, 2)])
+    Session.Score.insert([dict(segment_id=20, session_id=1, score=1.0), dict(segment_id=10, session_id=1, score=1.0)])
+    tables = [Session, Session.Segment, Session.Score]
+    seed = Session & {"session_id": 2}
+
+    with pytest.raises(DataJointError, match=r"1 master row\(s\) would be kept"):
+        seed.cascade(part_integrity="enforce")
+    assert _counts(seed.cascade(part_integrity="cascade"), tables) == {"Session": 1, "Segment": 1, "Score": 0}
+    with pytest.raises(DataJointError, match="Delete blocked") as excinfo:
+        seed.delete(prompt=False)
+    assert "session__score" in str(excinfo.value) and "off its route" in str(excinfo.value)
+    assert len(Session()) == 2 and len(Session.Segment()) == 2 and len(Session.Score()) == 2
+    assert _deleted(seed, tables, "ignore") == {"Session": 1, "Segment": 1, "Score": 1}
+    assert Session.Score.keys() == [{"segment_id": 10, "session_id": 1}]
+
+
 def test_part_referencing_master_and_sibling_in_either_order_is_accepted(schema_by_backend):
     """The direct reference to the master may come first or second in the definition."""
     schema = schema_by_backend

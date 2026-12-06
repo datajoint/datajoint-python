@@ -233,6 +233,32 @@ def _blocked_delete_outcome(transaction: bool) -> str:
     )
 
 
+def _off_route_note(connection, diagram) -> str:
+    """
+    A note for a blocked delete whose diagram holds a part that references a sibling part off its route.
+
+    ``"cascade"`` follows each part's route to its master only. A row whose
+    reference to a sibling part names a row of another entity instance than its
+    route does is not held, and blocks the delete of that sibling row. The note
+    comes from the schema alone; no rows are read.
+    """
+    if diagram is None:
+        return ""
+    from .diagram import _traversal_schema
+
+    nodes = set(diagram._restrictions)
+    pairs = sorted({(fk.child, fk.parent) for fk in _traversal_schema(connection).off_route if fk.child in nodes})
+    if not pairs:
+        return ""
+    listed = "; ".join(f"{child} references {parent}" for child, parent in pairs)
+    return (
+        f" A part in this delete also references another part of its master by a foreign key off its route to "
+        f"the master ({listed}). A row whose referenced part row belongs to another entity instance than the "
+        'master row it reaches by its route blocks the delete too: "cascade" follows each part\'s route only. '
+        "Keeping the two consistent is a matter of schema design."
+    )
+
+
 def run_delete(connection, build, transaction: bool, prompt: bool | None, expected: dict | None) -> dict:
     """
     Delete the rows of a diagram in one transaction.
@@ -272,6 +298,7 @@ def run_delete(connection, build, transaction: bool, prompt: bool | None, expect
             )
 
     keys = KeyLists(connection)
+    diagram = None
     try:
         diagram = build()
         steps = diagram._delete_steps(keys)
@@ -295,7 +322,7 @@ def run_delete(connection, build, transaction: bool, prompt: bool | None, expect
             + _blocked_delete_outcome(transaction)
             + "The likely causes are a row that another session inserted during the delete, or a table "
             "that references these rows in a schema that is not loaded or that this connection cannot "
-            "see. Activate every dependent schema before deleting."
+            "see. Activate every dependent schema before deleting." + _off_route_note(connection, diagram)
         ) from None
     except Exception:
         if transaction:

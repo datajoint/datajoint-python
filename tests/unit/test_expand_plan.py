@@ -130,10 +130,11 @@ SETTINGS = settings(
 def test_plan_selects_the_rows_of_the_definitions(data):
     drawn = data.draw(schemas())
     schema = drawn.schema
-    db = data.draw(databases(schema))
+    direction, mode, bound = data.draw(DIRECTIONS), data.draw(MODES), data.draw(BOUNDS)
+    # "enforce" and "ignore" follow foreign keys alone, whatever master rows a part row names
+    db = data.draw(databases(schema, consistent=mode == "cascade" or data.draw(st.booleans())))
     table = data.draw(st.sampled_from(schema.tables))
     condition = data.draw(conditions(table))
-    direction, mode, bound = data.draw(DIRECTIONS), data.draw(MODES), data.draw(BOUNDS)
 
     ts = traversal_schema(schema)
     seeds = {t: False for t in schema.by_name_group(table.name)}
@@ -357,14 +358,17 @@ def g9_both_schema() -> Schema:
 
 
 def test_part_referencing_its_master_and_a_sibling():
-    """A part that references its master directly is anchored on the master; its reference to a sibling is free."""
+    """A part that references its master directly is anchored on the master; its reference to a sibling is a step."""
     schema = g9_both_schema()
     ts = traversal_schema(schema)
     assert schema.anchor["session__score"] == ("session", {"session_id": "session_id"})
     assert ts.anchor["session__score"] == ("session", (("session_id", "session_id"),))
     assert ts.carry["session__score"] == {"session_id": "session_id"}
     assert not ts.stray
-    assert all(ts.is_free(fk) for fk in ts.fks_of("session__score"))
+    # the reference to the master is on the route; the reference to the sibling is off it
+    free = {fk.parent: ts.is_free(fk) for fk in ts.fks_of("session__score")}
+    assert free == {"session": True, "session__segment": False}
+    assert {fk.parent: schema.is_free(fk) for fk in schema.fks_of("session__score")} == free
     db = make_db(
         schema,
         {
@@ -398,6 +402,43 @@ def test_part_referencing_its_master_and_a_sibling():
                     restrictions = plan(ts, seeds, direction, mode, None, origins=[table])
                     expected = graph.expand(seed_rows(schema, db, table, condition), direction, mode, None)
                     assert evaluate.rows(restrictions) == set(expected), (table, value, direction, mode)
+
+
+def test_part_naming_two_master_rows():
+    """
+    A score whose segment belongs to another session than the one it names directly.
+
+    The reference to the segment is off the score's route, so "enforce" and
+    "ignore" reach the score through it as a step, not inside the instance, and
+    the score's own session is not held: the expansion splits session 1.
+    """
+    schema = g9_both_schema()
+    ts = traversal_schema(schema)
+    db = make_db(
+        schema,
+        {
+            "session": [(1,), (2,)],
+            "session__segment": [(10, 1), (20, 2)],
+            "session__score": [(20, 1, 0, 0), (10, 1, 0, 0)],
+            "rater": [],
+            "rating": [],
+        },
+    )
+    evaluate = Evaluator(schema, db)
+    graph = RowGraph(schema, db)
+    assert graph.master(("session__score", (20, 1, 0))) == ("session", (1,))
+    seed = Cond("session", (repr(Condition("dict", "session_id", 2)),), frozenset({"session_id"}), True)
+    for mode in ("enforce", "ignore"):
+        rows = rows_by_table(evaluate.rows(plan(ts, {"session": seed}, "down", mode)))
+        assert rows == {"session": {(2,)}, "session__segment": {(20,)}, "session__score": {(20, 1, 0)}}
+        assert graph.splits(evaluate.rows(plan(ts, {"session": seed}, "down", mode)), "down")
+        # one step reaches the segment's score; none reaches only the session's own instance
+        for bound, expected in ((0, {"session": {(2,)}, "session__segment": {(20,)}}), (1, rows)):
+            got = rows_by_table(evaluate.rows(plan(ts, {"session": seed}, "down", mode, bound)))
+            assert got == expected
+            assert evaluate.rows(plan(ts, {"session": seed}, "down", mode, bound)) == graph.expand(
+                seed_rows(schema, db, "session", Condition("dict", "session_id", 2)), "down", mode, bound
+            )
 
 
 def test_enforce_and_ignore_follow_foreign_keys_only():

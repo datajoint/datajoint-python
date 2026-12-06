@@ -7,8 +7,9 @@ follows the declaration rules: each part belongs to its master through a chain
 of required foreign keys, every foreign key inside a group gives the part the
 same route to its master unless the part also references its master directly,
 and the graph of groups is acyclic (a part references only its master, an
-earlier sibling, or tables declared before its master). A drawn database
-names one master row through both routes of such a part. The same schema can be declared in a database (``declare``), so that
+earlier sibling, or tables declared before its master). A consistent drawn
+database names one master row through both references of such a part; other
+drawn databases may name two. The same schema can be declared in a database (``declare``), so that
 the engine and the model can be compared on it.
 """
 
@@ -167,8 +168,13 @@ def schemas(draw, max_tables: int = 5) -> Drawn:
 
 
 @st.composite
-def databases(draw, schema: Schema, max_rows: int = 4) -> DB:
-    """A database that satisfies referential integrity, over small integer values."""
+def databases(draw, schema: Schema, max_rows: int = 4, consistent: bool = True) -> DB:
+    """
+    A database that satisfies referential integrity, over small integer values.
+
+    With ``consistent``, a part that references its master directly and a sibling
+    part names one master row through both; otherwise it may name two.
+    """
     db = {t.name: {} for t in schema.tables}
     for table in schema.tables:
         for _ in range(draw(st.integers(0, max_rows))):
@@ -181,7 +187,7 @@ def databases(draw, schema: Schema, max_rows: int = 4) -> DB:
                 unassigned = [c for c in fk.attr_map if c not in row]
                 can_be_null = any(c in schema.nullable[table.name] for c in unassigned)
                 parents = [p for p in db[fk.parent].values() if all(p[fk.attr_map[c]] == v for c, v in assigned.items())]
-                if fk.parent == schema.group.get(table.name) != table.name:
+                if consistent and fk.parent == schema.group.get(table.name) != table.name:
                     # a direct reference to the master: the master row of the sibling rows already named
                     named = _sibling_masters(schema, db, table.name, row)
                     parents = [p for p in parents if all(tuple(p[a] for a in schema.table(fk.parent).pk) == m for m in named)]
@@ -204,7 +210,7 @@ def databases(draw, schema: Schema, max_rows: int = 4) -> DB:
                 (v := fk_value(schema, fk, row)) is not None and v not in db[fk.parent] for fk in schema.fks_of(table.name)
             ):
                 continue
-            if not _one_master(schema, db, table.name, row):
+            if consistent and not _one_master(schema, db, table.name, row):
                 continue
             key = tuple(row[a] for a in table.pk)
             if key not in db[table.name]:
