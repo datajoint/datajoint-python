@@ -45,6 +45,7 @@ supported_class_attrs = {
     "insert1",
     "insert_dataframe",
     "update1",
+    "unhide",
     "validate",
     "drop",
     "drop_quick",

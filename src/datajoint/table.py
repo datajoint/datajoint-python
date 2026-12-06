@@ -417,7 +417,138 @@ class Table(QueryExpression):
         result._top = self._top
         result._distinct = self._distinct
         result._keyed = self._keyed
+        result._hidden_columns = self._hidden_columns
         return result
+
+    # The heading the table was declared with, set only on a table returned by
+    # ``unhide()``, whose own heading shows some hidden attributes.
+    _declared_heading = None
+
+    def unhide(self, *names):
+        """
+        Return this table with hidden attributes made visible.
+
+        A hidden attribute is a column whose name starts with an underscore, such
+        as ``_job_start_time``, ``_job_duration`` and ``_job_version`` (job
+        metadata), ``_prov`` (Entry provenance) and ``_singleton`` (the key of a
+        table that declares none). DataJoint maintains them. They are left out of
+        the heading, of every fetch and of every operator, and ``unhide`` is the
+        one way to read them or to restrict by them.
+
+        ``unhide`` is not a projection. The result is an instance of the same
+        table class that names the same database table and selects the same rows,
+        with its restriction kept; only its heading changes. It is a restricted
+        table wherever one is accepted: a diagram seed, ``delete()``, and a
+        restriction of ``populate()``. An unhidden attribute keeps its name,
+        underscore included, and is an ordinary visible attribute: it is fetched,
+        shown, restricted by mapping or by string, and kept or renamed by
+        ``proj``. Joins match on it like any other attribute, so joining two
+        tables that both unhide the same name (two unrelated ``_job_start_time``
+        columns) is refused; unhide only the names needed, or rename one side.
+
+        A condition string that names a hidden column of a table that is not
+        unhidden is not supported: it is passed to the database as written and
+        its result is not specified. Write it on the unhidden table, as in
+        ``Subject.unhide("_prov") & "_prov IS NULL"``.
+
+        ``insert``, ``insert1`` and ``update1`` never write a hidden column, also
+        when called on an unhidden table, and ``describe()`` returns the table's
+        definition.
+
+        Parameters
+        ----------
+        *names : str
+            The hidden attributes to make visible. With no names, every hidden
+            attribute of the table is made visible.
+
+        Returns
+        -------
+        Table
+            An instance of this table's class, restricted like this one.
+
+        Raises
+        ------
+        DataJointError
+            If a name is not a hidden attribute of this table: a visible
+            attribute, an attribute the table does not have, one already
+            unhidden, or a name given twice.
+
+        Examples
+        --------
+        >>> Analysis.unhide().to_dicts()  # with _job_start_time, _job_duration, _job_version
+        >>> Analysis.unhide("_job_version") & {"_job_version": "a1b2c3d"}
+        >>> Subject.unhide("_prov") & {"_prov.source.system": "PyRat"}
+        """
+        heading = self.heading
+        heading.attributes  # load a lazily loaded heading
+        hidden = [name for name, attr in heading._attributes.items() if attr.is_hidden]
+        if not names:
+            names = hidden
+        else:
+            seen = set()
+            for name in names:
+                if not isinstance(name, str):
+                    raise DataJointError(f"unhide() takes attribute names, not {name!r}.")
+                if name in seen:
+                    raise DataJointError(f"Attribute `{name}` is named twice in unhide().")
+                seen.add(name)
+                if name not in hidden:
+                    if name in heading.names and name.startswith("_"):
+                        reason = "it is already unhidden"
+                    elif name in heading.names:
+                        reason = "it is a visible attribute"
+                    else:
+                        reason = "the table has no such attribute"
+                    raise DataJointError(
+                        f"Cannot unhide `{name}` in {self.class_name}: {reason}. "
+                        f"Hidden attributes: {', '.join(hidden) if hidden else 'none'}."
+                    )
+        unhidden = copy.copy(heading)
+        unhidden._attributes = {
+            name: attr._replace(is_hidden=False) if name in names else attr for name, attr in heading._attributes.items()
+        }
+        result = copy.copy(self)
+        result._heading = unhidden
+        result._declared_heading = self._declared_heading if self._declared_heading is not None else heading
+        return result
+
+    def _plain(self):
+        """
+        This table with its declared heading: the attributes that ``unhide()``
+        made visible are hidden again. The restriction is kept.
+        """
+        if self._declared_heading is None:
+            return self
+        result = copy.copy(self)
+        result._heading = self._declared_heading
+        result._declared_heading = None
+        return result
+
+    @property
+    def _hidden_columns(self):
+        """The names of this table's columns that its heading hides."""
+        heading = self.heading
+        if heading is None:
+            return frozenset()
+        if heading._attributes is None:
+            heading.attributes  # load a lazily loaded heading
+        return frozenset(name for name, attr in heading._attributes.items() if attr.is_hidden)
+
+    def _is_hidden_column(self, name):
+        """Whether ``name`` is a column of this table that its declared heading hides."""
+        heading = self.heading if self._declared_heading is None else self._declared_heading
+        if heading._attributes is None:
+            heading.attributes  # load a lazily loaded heading
+        attr = heading._attributes.get(name)
+        return attr is not None and attr.is_hidden
+
+    def _hidden_attribute_error(self, name, operation):
+        """The error for a hidden attribute of this table passed to ``operation``."""
+        return DataJointError(
+            f"`{name}` is a hidden attribute of {self.class_name}. DataJoint maintains hidden "
+            f"attributes, and {operation} never writes them. To leave it out of an insert, set "
+            f"ignore_extra_fields=True."
+        )
 
     def from_clause(self, fields=None):
         """
@@ -624,11 +755,20 @@ class Table(QueryExpression):
         >>> table.update1({'id': 1, 'value': 3})  # update value in record with id=1
         >>> table.update1({'id': 1, 'value': None})  # reset value to default
         """
+        if self._declared_heading is not None:
+            # an unhidden table updates as the table: hidden columns stay unwritable
+            return self._plain().update1(row)
         # argument validations
         if not isinstance(row, collections.abc.Mapping):
             raise DataJointError("The argument of update1 must be dict-like.")
         if not set(row).issuperset(self.primary_key):
             raise DataJointError("The argument of update1 must supply all primary key values.")
+        hidden = next((k for k in row if self._is_hidden_column(k)), None)
+        if hidden is not None:
+            raise DataJointError(
+                f"`{hidden}` is a hidden attribute of {self.class_name}. DataJoint maintains hidden "
+                "attributes, and update1 never writes them."
+            )
         try:
             raise DataJointError("Attribute `%s` not found." % next(k for k in row if k not in self.heading.names))
         except StopIteration:
@@ -686,6 +826,8 @@ class Table(QueryExpression):
         ... else:
         ...     print(result.summary())
         """
+        if self._declared_heading is not None:
+            return self._plain().validate(rows, ignore_extra_fields=ignore_extra_fields)
         errors = []
 
         # Convert DataFrame to records
@@ -729,7 +871,11 @@ class Table(QueryExpression):
             # Check for unknown fields
             if not ignore_extra_fields:
                 for field_name in fields:
-                    if field_name not in self.heading:
+                    if self._is_hidden_column(field_name):
+                        errors.append(
+                            (row_idx, field_name, f"Field '{field_name}' is a hidden attribute, which insert never writes")
+                        )
+                    elif field_name not in self.heading:
                         errors.append((row_idx, field_name, f"Field '{field_name}' not in table heading"))
 
             # Validate each field value
@@ -840,7 +986,7 @@ class Table(QueryExpression):
         Yields:
             StagedInsert: Context for setting record values and getting storage handles
         """
-        return _staged_insert1(self)
+        return _staged_insert1(self._plain())
 
     def insert(
         self,
@@ -890,7 +1036,23 @@ class Table(QueryExpression):
         Large insert with chunking:
 
         >>> Table.insert(large_dataset, chunk_size=10000)
+
+        Insert never writes a hidden attribute of the table (a name starting with an
+        underscore, such as ``_prov``), also when called on an unhidden table: a row
+        or source column that names one raises, or is skipped with
+        ``ignore_extra_fields=True``. An insert from a table, a restriction of one or
+        an unhidden table carries the source rows' ``_prov`` when both tables have it.
         """
+        if self._declared_heading is not None:
+            # an unhidden table inserts as the table: hidden columns stay unwritable
+            return self._plain().insert(
+                rows,
+                replace=replace,
+                skip_duplicates=skip_duplicates,
+                ignore_extra_fields=ignore_extra_fields,
+                allow_direct_insert=allow_direct_insert,
+                chunk_size=chunk_size,
+            )
         if isinstance(rows, pandas.DataFrame):
             # drop 'extra' synthetic index for 1-field index case -
             # frames with more advanced indices should be prepared by user.
@@ -923,19 +1085,25 @@ class Table(QueryExpression):
             if chunk_size is not None:
                 raise DataJointError("chunk_size is not supported for QueryExpression inserts")
             if not ignore_extra_fields:
-                try:
+                extra = next((name for name in rows.heading if name not in self.heading), None)
+                if extra is not None and self._is_hidden_column(extra):
+                    raise self._hidden_attribute_error(extra, "insert")
+                if extra is not None:
                     raise DataJointError(
-                        "Attribute %s not found. To ignore extra attributes in insert, "
-                        "set ignore_extra_fields=True." % next(name for name in rows.heading if name not in self.heading)
+                        f"Attribute {extra} not found. To ignore extra attributes in insert, " "set ignore_extra_fields=True."
                     )
-                except StopIteration:
-                    pass
             fields = list(name for name in rows.heading if name in self.heading)
             # Carry provenance across rather than leaving the copies NULL. A row
             # copied from another table did not originate here, so the source's
             # record is the true one; re-stamping it with this moment would claim
-            # an origin that is not where the data came from.
-            if self._has_prov_attribute() and provenance.PROV_ATTRIBUTE in (rows.heading._attributes or {}):
+            # an origin that is not where the data came from. The source must be a
+            # table, a restriction of one or an unhidden table: those select the
+            # source's own rows. A projection, join or other query does not carry it.
+            if (
+                isinstance(rows, Table)
+                and self._has_prov_attribute()
+                and provenance.PROV_ATTRIBUTE in (rows.heading._attributes or {})
+            ):
                 fields.append(provenance.PROV_ATTRIBUTE)
             quoted_fields = ",".join(self.adapter.quote_identifier(f) for f in fields)
 
@@ -1085,6 +1253,8 @@ class Table(QueryExpression):
         >>> table.insert_dataframe(df, index_as_pk=True)   # Use index
         >>> table.insert_dataframe(df, index_as_pk=False)  # Ignore index
         """
+        if self._declared_heading is not None:
+            return self._plain().insert_dataframe(df, index_as_pk=index_as_pk, **insert_kwargs)
         if not isinstance(df, pandas.DataFrame):
             raise DataJointError("insert_dataframe requires a pandas DataFrame")
 
@@ -1460,6 +1630,9 @@ class Table(QueryExpression):
         raises for such a name rather than parse a different definition;
         ``describe()`` warns.
         """
+        if self._declared_heading is not None:
+            # an unhidden table describes as the table it is
+            return self._plain()._describe(context, strict=strict)
         if self.full_table_name not in self.connection.dependencies:
             self.connection.dependencies.load()
         parents = self.parents(foreign_key_info=True)
@@ -1706,6 +1879,10 @@ class Table(QueryExpression):
             fields : list
                 Field names of a tuple.
             """
+            if not ignore_extra_fields:
+                hidden = next((f for f in fields if self._is_hidden_column(f)), None)
+                if hidden is not None:
+                    raise self._hidden_attribute_error(hidden, "insert")
             if not field_list:
                 if not ignore_extra_fields:
                     for field in fields:

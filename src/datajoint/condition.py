@@ -377,6 +377,31 @@ def _not_exists(adapter, operand: QueryExpression, attributes: list[str]) -> str
     )
 
 
+def _refuse_hidden_keys(query_expression: QueryExpression, names) -> None:
+    """
+    Raise if a mapping restriction names a hidden attribute of the table it restricts.
+
+    A hidden attribute (``_job_version``, ``_prov``, ...) is a column of the table
+    but not of its heading, so the key would otherwise be ignored and the
+    restriction would select every row. The table's ``unhide()`` makes it visible.
+    Other query expressions carry no hidden attributes, so for them such a key is
+    absent and ignored, like any absent key.
+    """
+    from .table import Table
+
+    if not isinstance(query_expression, Table):
+        return
+    hidden = query_expression._hidden_columns
+    if not hidden:
+        return
+    name = next((n for n in names if n in hidden), None)
+    if name is not None:
+        raise DataJointError(
+            f"Restriction names hidden attribute `{name}`. "
+            f'Restrict {query_expression.class_name}.unhide("{name}") instead.'
+        )
+
+
 def make_condition(
     query_expression: QueryExpression,
     condition: Any,
@@ -550,6 +575,7 @@ def make_condition(
 
     # restrict by a mapping/dict -- convert to an AndList of string equality conditions
     if isinstance(condition, collections.abc.Mapping):
+        _refuse_hidden_keys(query_expression, (c.split(".", 1)[0] for c in condition))
         common_attributes = set(c.split(".", 1)[0] for c in condition).intersection(query_expression.heading.names)
         if not common_attributes:
             return not negate  # no matching attributes -> evaluates to True
@@ -565,6 +591,7 @@ def make_condition(
 
     # restrict by a numpy record -- convert to an AndList of string equality conditions
     if isinstance(condition, numpy.void):
+        _refuse_hidden_keys(query_expression, condition.dtype.fields)
         common_attributes = set(condition.dtype.fields).intersection(query_expression.heading.names)
         if not common_attributes:
             return not negate  # no matching attributes -> evaluate to True

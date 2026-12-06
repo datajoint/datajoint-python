@@ -66,6 +66,11 @@ class QueryExpression:
     # _built_from_keyed_tables. None: derived from the heading and the support.
     _keyed = None
 
+    # Hidden columns of the tables in this query's FROM clause, outside its
+    # subqueries. A join wraps an operand in a subquery when another operand
+    # shows one of these names, so that the name refers to one column only.
+    _hidden_columns = frozenset()
+
     @property
     def connection(self):
         """a dj.Connection object"""
@@ -235,6 +240,20 @@ class QueryExpression:
         )
 
     # --------- query operators -----------
+    def unhide(self, *names):
+        """
+        Raise: only a table, or a restriction of one, can unhide hidden attributes.
+
+        A projection, join, aggregation or union is a query, not a table. Unhide the
+        table first, then build the query: ``Table.unhide().proj(...)``,
+        ``A.unhide() * B``.
+        """
+        raise DataJointError(
+            "unhide() applies to a table or a restriction of one, not to a projection, join, "
+            "aggregation or other query. Unhide the table first, then build the query, as in "
+            "`Table.unhide().proj(...)`."
+        )
+
     def _copy_for_projection(self):
         """
         Return the copy of self that ``proj()`` modifies when it needs no subquery.
@@ -299,6 +318,12 @@ class QueryExpression:
         QueryExpression.restrict is the only access point that modifies restrictions. All other
         operators must ultimately call restrict().
 
+        A mapping (or numpy record, or DataFrame) key that names an attribute absent from
+        the expression is ignored, except a hidden attribute of the table being restricted
+        (``_job_version``, ``_prov``, ...), which raises: restrict the table's ``unhide()``
+        instead. A condition string that names a hidden column of a table that is not
+        unhidden is not supported; it is passed to the database as written.
+
         Parameters
         ----------
         restriction : QueryExpression, AndList, str, dict, list, or array-like
@@ -332,10 +357,14 @@ class QueryExpression:
         new_condition = make_condition(self, restriction, attributes, semantic_check=semantic_check)
         if new_condition is True:
             return self  # restriction has no effect, return the same object
-        # check that all attributes in condition are present in the query
+        # check that all attributes in condition are present in the query. A hidden
+        # column of the table named in a condition string is passed to the database
+        # as written: such a condition is not supported, and it is not refused here.
+        hidden = self._hidden_columns
         try:
             raise DataJointError(
-                "Attribute `%s` is not found in query." % next(attr for attr in attributes if attr not in self.heading.names)
+                "Attribute `%s` is not found in query."
+                % next(attr for attr in attributes if attr not in self.heading.names and attr not in hidden)
             )
         except StopIteration:
             pass  # all ok
@@ -508,6 +537,14 @@ class QueryExpression:
         # remove the rows of self that have no match. An unrestricted other needs no subquery.
         if left and (other.restriction or other._top):
             need_subquery2 = True
+        # A hidden column of one operand's table may be shown by the other operand
+        # (unhidden, as `_job_start_time` in `A.unhide() * B` when B has it too).
+        # The operand that hides it is wrapped in a subquery, which does not select
+        # it, so the name refers to the other operand's column only.
+        shown1 = set(self.heading.names) | set(self.original_heading.names)
+        shown2 = set(other.heading.names) | set(other.original_heading.names)
+        need_subquery1 = need_subquery1 or bool(self._hidden_columns & shown2)
+        need_subquery2 = need_subquery2 or bool(other._hidden_columns & shown1)
         if need_subquery1:
             self = self.make_subquery()
         if need_subquery2:
@@ -524,6 +561,7 @@ class QueryExpression:
         result._original_heading = self.original_heading.join(other.original_heading, nullable_pk=nullable_pk)
         # The joined primary key does not show a table without one: record it.
         result._keyed = self._built_from_keyed_tables() and other._built_from_keyed_tables()
+        result._hidden_columns = self._hidden_columns | other._hidden_columns
         assert len(result.support) == len(result._joins) + 1
         return result
 
@@ -606,7 +644,10 @@ class QueryExpression:
         - ``self.proj(k='abs(attr1)')`` adds the new attribute k with the value computed as an
           expression (SQL syntax) from other attributes available before the projection.
 
-        Each attribute name can only be used once.
+        Each attribute name can only be used once. A new name cannot start with an
+        underscore: such names are reserved for hidden attributes, which only
+        ``Table.unhide()`` makes visible. Keeping an unhidden attribute, or renaming it
+        to a name without a leading underscore, is allowed.
 
         Parameters
         ----------
@@ -624,6 +665,13 @@ class QueryExpression:
             rows chosen through a projection, restrict the table and act on that.
             The projection of an aggregation is still an aggregation.
         """
+        hidden_name = next((k for k in named_attributes if k.startswith("_")), None)
+        if hidden_name is not None:
+            raise DataJointError(
+                f"Cannot create attribute `{hidden_name}`: names starting with an underscore are "
+                "reserved for hidden attributes, which DataJoint maintains. Choose a name without "
+                "a leading underscore."
+            )
         adapter = self.connection.adapter if hasattr(self, "connection") and self.connection else None
         named_attributes = {k: translate_attribute(v, adapter)[1] for k, v in named_attributes.items()}
         # new attributes in parentheses are included again with the new name without removing original
@@ -754,6 +802,7 @@ class QueryExpression:
             (INNER JOIN). Default False keeps all rows (LEFT JOIN).
         **named_attributes : str
             Computations of the form ``new_attribute="sql expression on attributes of group"``.
+            A new name cannot start with an underscore.
 
         Returns
         -------
@@ -1488,6 +1537,7 @@ class Aggregation(QueryExpression):
         result._support = join.support
         result._joins = join._joins
         result._keyed = join._built_from_keyed_tables()
+        result._hidden_columns = join._hidden_columns
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
 
@@ -1797,6 +1847,7 @@ class U:
         result._support = group.support
         result._joins = group._joins
         result._keyed = group._built_from_keyed_tables()
+        result._hidden_columns = group._hidden_columns
         result._left_restrict = group.restriction
         result._grouping_attributes = list(self.primary_key)
 
