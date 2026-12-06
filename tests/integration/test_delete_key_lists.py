@@ -163,6 +163,63 @@ def test_native_keys_round_trip(schema_by_backend, db_creds_by_backend, monkeypa
     _check_key_type(schema_by_backend, key_type, values)
 
 
+# (type, the selected values, the unselected values) as PostgreSQL literals. psycopg2
+# reads infinity as the largest datetime or date, -infinity as the smallest, 24:00 as
+# midnight, and cannot read years outside 1..9999; each pair below would collide.
+POSTGRES_DATE_TIME_EDGES = [
+    (
+        "datetime(6)",
+        ["'infinity'", "'-infinity'", "'0044-03-15 12:00 BC'", "'12000-01-01'"],
+        ["'9999-12-31 23:59:59.999999'", "'0001-01-01 00:00:00'", "'2020-01-01'"],
+    ),
+    ("date", ["'infinity'", "'-infinity'", "'0044-03-15 BC'", "'12000-01-01'"], ["'9999-12-31'", "'0001-01-01'"]),
+    ("time", ["'24:00:00'"], ["'00:00:00'"]),
+]
+
+
+@pytest.mark.parametrize("key_type,selected,unselected", POSTGRES_DATE_TIME_EDGES)
+def test_postgres_date_time_values_python_cannot_hold(
+    schema_by_backend, db_creds_by_backend, monkeypatch, key_type, selected, unselected
+):
+    """Dates and times outside Python's range, or that Python reads as other values, delete exactly."""
+    if db_creds_by_backend["backend"] != "postgresql":
+        pytest.skip("PostgreSQL date and time values")
+    monkeypatch.setattr(delete, "KEY_BATCH_SIZE", 2)
+    schema = schema_by_backend
+
+    @schema
+    class Item(dj.Entry):
+        definition = f"""
+        k : {key_type}
+        """
+
+    @schema
+    class Mark(dj.Entry):
+        definition = """
+        -> Item
+        ---
+        flag : int32
+        """
+
+    query = schema.connection.query
+    for flag, literals in ((1, selected), (0, unselected)):
+        for v in literals:
+            query(f"INSERT INTO {Item.full_table_name} (k) VALUES ({v})")
+            query(f"INSERT INTO {Mark.full_table_name} (k, flag) VALUES ({v}, {flag})")
+
+    def keys(table):
+        return sorted(k for (k,) in query(f"SELECT CAST(k AS text) FROM {table.full_table_name}").fetchall())
+
+    kept = sorted(k for (k,) in query(f"SELECT CAST(k AS text) FROM {Mark.full_table_name} WHERE flag = 0").fetchall())
+    seed = Item & (Mark & "flag = 1")  # read into a key list
+    counts = seed.cascade().counts()
+    deleted = seed.delete(prompt=False)
+    assert deleted == counts
+    assert counts[Item.full_table_name] == len(selected) == counts[Mark.full_table_name]
+    assert keys(Item) == kept
+    assert keys(Mark) == kept
+
+
 def test_composite_keys_with_strings_and_floats(schema_by_backend, monkeypatch):
     """A key of several attributes is sent as row values, each attribute in its place."""
     monkeypatch.setattr(delete, "KEY_BATCH_SIZE", 3)

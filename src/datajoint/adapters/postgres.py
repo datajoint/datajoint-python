@@ -37,6 +37,9 @@ from .base import (
 
 logger = logging.getLogger(__name__.split(".")[0])
 
+# date, time, timetz, timestamp and timestamptz, with or without a precision or time zone
+_DATE_OR_TIME = re.compile(r"\s*(date|time)", re.IGNORECASE)
+
 # use_tls dict keys (PyMySQL ssl names, as for MySQL) → libpq connection parameters
 _LIBPQ_TLS_KEYS = {"ca": "sslrootcert", "cert": "sslcert", "key": "sslkey", "password": "sslpassword"}
 
@@ -1463,6 +1466,33 @@ class PostgreSQLAdapter(DatabaseAdapter):
     def rollback_sql(self) -> str:
         """Generate ROLLBACK statement."""
         return "ROLLBACK"
+
+    # =========================================================================
+    # Key lists
+    # =========================================================================
+
+    def exact_key_column(self, column: str, sql_type: str) -> str:
+        """
+        The expression that reads a key column so that its value compares equal when sent back.
+
+        Besides single-precision floats (see the base class), a date or time
+        column is read as text. psycopg2 reads some of their values as other
+        values: ``'infinity'`` and ``'-infinity'`` as the largest and smallest
+        Python datetime or date, ``'24:00:00'`` as midnight, and it cannot read a
+        year before 1 or after 9999. The text form is the server's own and is
+        sent back as an untyped literal, which the server reads as the column's
+        type.
+
+        Parameters
+        ----------
+        column : str
+            The quoted column name.
+        sql_type : str
+            The column's database type.
+        """
+        if _DATE_OR_TIME.match(sql_type):
+            return f"CAST({column} AS text)"
+        return super().exact_key_column(column, sql_type)
 
     # =========================================================================
     # Functions and Expressions
