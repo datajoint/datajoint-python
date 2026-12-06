@@ -110,3 +110,37 @@ class TestSubset:
         schema_priv.activate(f"{prefix}_schema_privileges", create_schema=True, create_tables=False)
         schema_privileges.Child.populate()
         assert schema_privileges.Child.progress(display=False)[0] == 0
+
+
+def test_replace_from_query_with_data_privileges_only(connection_root, db_creds_root, prefix):
+    """A user granted only reading and writing rows can replace rows from a query on MySQL."""
+    user = "djreplace"
+    database = f"{prefix}_replace_privileges"
+    owner = dj.Schema(database, connection=connection_root)
+
+    @owner
+    class Counter(dj.Manual):
+        definition = """
+        counter_id : int32
+        ---
+        count : int32
+        """
+
+    Counter.insert([dict(counter_id=1, count=1), dict(counter_id=2, count=5)])
+    connection_root.query(f"CREATE USER IF NOT EXISTS '{user}'@'%%' IDENTIFIED BY '{user}'")
+    connection_root.query(f"GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON `{database}`.* TO '{user}'@'%%'")
+    try:
+        conn = dj.Connection(host=db_creds_root["host"], user=user, password=user)
+        writer = dj.Schema(database, connection=conn, create_schema=False, create_tables=False)
+        context = {}
+        writer.make_classes(into=context)
+        counter = context["Counter"]()
+        counter.insert(counter.proj(count="count + 1"), replace=True)
+        assert counter.to_dicts(order_by="counter_id") == [
+            dict(counter_id=1, count=2),
+            dict(counter_id=2, count=6),
+        ]
+        conn.close()
+    finally:
+        connection_root.query(f"DROP USER '{user}'@'%%'")
+        owner.drop(prompt=False)

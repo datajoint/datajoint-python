@@ -1109,6 +1109,9 @@ class Table(QueryExpression):
         """
         key = self._replace_key(fields)
         adapter = self.adapter
+        if not adapter.copies_replace_source:
+            self._replace_from_fetched_rows(key, fields, select_sql)
+            return
         source = adapter.replace_source_table(self.database)
         quoted_fields = ",".join(adapter.quote_identifier(f) for f in fields)
         source_sql = f"SELECT {quoted_fields} FROM {source}"
@@ -1128,6 +1131,30 @@ class Table(QueryExpression):
                     self.connection.query(f"DELETE FROM {self.full_table_name}")
                 self.connection.query(f"INSERT INTO {self.full_table_name} ({quoted_fields}) {source_sql}")
                 self.connection.query(adapter.drop_temporary_table_sql(source))
+        except DuplicateError as err:
+            raise err.suggest("insert(replace=True) overwrites only the row with the same primary key")
+
+    def _replace_from_fetched_rows(self, key, fields, select_sql):
+        """
+        Overwrite rows from the rows of a query fetched to the client, for a backend that does not copy them.
+
+        The rows are read inside the same transaction as the delete and insert,
+        and written back unchanged. A primary key given twice is refused by the
+        insert itself, with DuplicateError.
+        """
+        quoted_fields = ",".join(self.adapter.quote_identifier(f) for f in fields)
+        positions = [fields.index(name) for name in key]
+        try:
+            with self._replacing():
+                rows = self.connection.query(select_sql).fetchall()
+                if not rows:
+                    return
+                self._delete_keys((key, self._stored_keys(key, [tuple(row[i] for i in positions) for row in rows])))
+                row_sql = "(" + ",".join(["%s"] * len(fields)) + ")"
+                self.connection.query(
+                    f"INSERT INTO {self.full_table_name} ({quoted_fields}) VALUES {','.join([row_sql] * len(rows))}",
+                    args=list(itertools.chain.from_iterable(rows)),
+                )
         except DuplicateError as err:
             raise err.suggest("insert(replace=True) overwrites only the row with the same primary key")
 

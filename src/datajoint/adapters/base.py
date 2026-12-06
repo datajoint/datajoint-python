@@ -908,6 +908,16 @@ class DatabaseAdapter(ABC):
         """
         return True
 
+    @property
+    def copies_replace_source(self) -> bool:
+        """
+        Whether ``insert(query, replace=True)`` copies the query's rows to a session-private table.
+
+        Otherwise the rows are fetched to the client and written back, which
+        needs no privilege beyond reading and writing the table.
+        """
+        return True
+
     def replace_source_table(self, schema_name: str) -> str:
         """
         Quoted name of the session-private table holding the rows of ``insert(query, replace=True)``.
