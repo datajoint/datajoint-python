@@ -100,8 +100,8 @@ class AutoPopulate:
         Job table (``~~table_name``) for distributed processing.
     upstream : Diagram
         The tables upstream of this table and of its parts (property), each
-        without restriction, with keyed reads that follow foreign-key paths.
-        See the property docstring for details.
+        without restriction, with keyed reads from the upward expansion of the
+        rows a key names. See the property docstring for details.
 
     Notes
     -----
@@ -127,21 +127,36 @@ class AutoPopulate:
 
         ``self.upstream[X]`` returns the table ``X`` without restriction.
 
-        ``self.upstream[X, key]`` returns ``X`` restricted to the rows that
-        ``key`` reaches along the foreign-key paths from this table or one of
-        its parts to ``X``. ``key`` is a dict, typically the ``make()`` key,
-        optionally extended with values of this table's secondary foreign-key
-        attributes or of a part's attributes. A plain ``Animal & key`` matches
-        on shared attribute names only: when ``key`` holds the session alone
-        and the session references its animal through a secondary attribute,
-        it returns every animal. ``self.upstream[Animal, key]`` follows the
-        foreign keys and returns the session's animal.
+        ``self.upstream[X, key]`` returns ``X`` restricted to its rows among
+        those that the rows ``key`` names depend on. ``key`` names rows through
+        the foreign keys of this table and of its parts, primary or secondary:
+        each foreign key whose attributes ``key`` gives, with values other than
+        None, names the row it references, and the read is the upward expansion
+        from those rows::
 
-        When ``key`` reaches ``X`` along several distinct paths, such as two
-        references to the same table under different attribute names,
-        ``self.upstream[X, key, via]`` chooses one: ``via`` is a table that the
-        path passes through, an attribute of this table or of a part that the
-        path's first foreign key holds, or a tuple of them.
+            self.upstream[X, key] == (
+                dj.Diagram.expand(P1 & k1, "up") + dj.Diagram.expand(P2 & k2, "up") + ...
+            )[X]
+
+        where ``Pi`` is a referenced table and ``ki`` is ``key`` mapped onto
+        ``Pi`` through that foreign key, renamed attributes included. ``key`` is
+        a dict, typically the ``make()`` key, optionally extended with values of
+        this table's secondary foreign-key attributes or of a part's attributes.
+        A foreign key that ``key`` does not give in full is left out.
+
+        A plain ``Animal & key`` matches on shared attribute names only: when
+        ``key`` holds the session alone and the session references its animal
+        through a secondary attribute, it returns every animal.
+        ``self.upstream[Animal, key]`` returns the session's animal.
+
+        Two foreign keys to the same table, such as ``pre_session`` and
+        ``post_session`` both referencing ``Session``, give the union of both
+        rows when ``key`` holds both. To read one, pass a key with only the
+        attributes of that reference, as in
+        ``self.upstream[Session, {"pre_session": key["pre_session"]}]``. This is
+        the only case where "the rows for this key" can mean two different
+        things in practice: any other route to a table adds only rows that the
+        row's lineage really depends on.
 
         ``X`` is a table class, a table without restriction, or the name of an
         attribute, which stands for the one table of the cone that declares it
@@ -155,19 +170,23 @@ class AutoPopulate:
         ------
         DataJointError
             For this table and its parts, which ``make()`` writes; for a table
-            outside the cone; and for a key that reaches ``X`` along no
-            foreign-key path, or along several without ``via``.
+            outside the cone; for a key that gives no foreign key of this table
+            or of its parts in full; and for a table that no foreign key the key
+            gives leads to.
 
         Examples
         --------
         ::
 
+            # Comparison's primary key: -> Session.proj(pre_session="session_id"),
+            #                          -> Session.proj(post_session="session_id")
             def make(self, key):
-                date = self.upstream[Session, key].fetch1("session_date")
-                species = self.upstream[Animal, key].fetch1("species")  # through Session's reference
-                before = self.upstream[Session, key, "pre_session"].fetch1("session_date")
-                rig = self.upstream["rig_name", key].fetch1("rig_name")  # the table that declares rig_name
-                self.insert1({**key, "summary": summarize(date, species, before, rig)})
+                both = self.upstream[Session, key].to_dicts()  # the two sessions
+                pre = {"pre_session": key["pre_session"]}
+                date = self.upstream[Session, pre].fetch1("session_date")
+                species = self.upstream[Animal, pre].fetch1("species")  # through Session's reference
+                rig = self.upstream["rig_name", pre].fetch1("rig_name")  # the table that declares rig_name
+                self.insert1({**key, "summary": summarize(both, date, species, rig)})
         """
         if self._upstream is None:
             from .upstream import Upstream

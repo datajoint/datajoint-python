@@ -4,24 +4,34 @@
 The upstream cone of a table ``T`` holds every table upstream of ``T`` or of any
 of its parts through any foreign key, primary or secondary, followed
 transitively, together with the whole group (master and parts) of every master
-in it and what is upstream of those. ``T`` and its parts are not in the cone.
+in it and what is upstream of those: the tables of the upward expansion from
+``T``'s group, without ``T`` and its parts.
 
 ``self.upstream[X]`` is the table ``X`` of the cone, without restriction.
-``self.upstream[X, key]`` is ``X`` restricted to the rows that ``key`` reaches
-along the foreign-key paths from ``T`` or one of its parts to ``X``.
+``self.upstream[X, key]`` is ``X`` restricted to its rows in the upward
+expansion from the rows that ``key`` names through the foreign keys of ``T`` and
+of its parts::
+
+    self.upstream[X, key] == (
+        dj.Diagram.expand(P1 & k1, "up") + dj.Diagram.expand(P2 & k2, "up") + ...
+    )[X]
+
+where ``P1, P2, ...`` are the tables those foreign keys reference and ``ki`` is
+``key`` mapped onto ``Pi`` through the foreign key's attributes. A foreign key
+for which ``key`` lacks a value, or gives None, contributes nothing.
 """
 
 from __future__ import annotations
 
 import collections.abc
+import functools
 import inspect
+import operator
 import re
 
-import networkx as nx
-
-from .diagram import Diagram, _load_graph, _schema_of, _seed_term, _traversal_schema
+from .diagram import Diagram, _load_graph, _schema_of, _traversal_schema
 from .errors import DataJointError
-from .expand import step_up
+from .expand import node_set
 from .table import lookup_class_name
 from .utils import to_camel_case
 
@@ -46,11 +56,11 @@ class Upstream(Diagram):
     outside ``make()`` alike.
 
     ``self.upstream[X]`` returns ``X`` without restriction.
-    ``self.upstream[X, key]`` returns ``X`` restricted to the rows that ``key``
-    reaches along the foreign-key paths from the table or one of its parts to
-    ``X``; ``self.upstream[X, key, via]`` chooses among several such paths.
-    ``X`` is a table class, a table without restriction, or the name of an
-    attribute, which stands for the one table of the cone that declares it.
+    ``self.upstream[X, key]`` returns ``X`` restricted to its rows in the upward
+    expansion from the rows that ``key`` names through the foreign keys of the
+    table and of its parts. ``X`` is a table class, a table without
+    restriction, or the name of an attribute, which stands for the one table of
+    the cone that declares it.
     """
 
     def __init__(self, table) -> None:
@@ -67,13 +77,11 @@ class Upstream(Diagram):
         self._schema = schema
         own = schema.whole_group(self._target) if self._target in schema.tables else (self._target,)
         self._own = frozenset(own)
-        cone, frontier = set(), list(own)
-        while frontier:
-            for fk in schema.fks_of(frontier.pop()):
-                for member in schema.whole_group(fk.parent):
-                    if member not in cone and member not in self._own:
-                        cone.add(member)
-                        frontier.append(member)
+        self._reach_cache: dict[str, set] = {}  # the tables of the upward expansion from each referenced table
+        # the foreign keys of the table and of its parts to tables outside its group
+        self._references = [fk for member in own for fk in schema.fks_of(member) if fk.parent not in self._own]
+        # the cone: the tables of the upward expansion from the table's group, without the group
+        cone = node_set(schema, [t for t in own if t in schema.tables], "up", "cascade", None) - self._own
         self._restrictions = {name: True for name in sorted(cone)}
         self._expanded_nodes = set(cone)
         self._closed_up = True
@@ -148,199 +156,84 @@ class Upstream(Diagram):
             )
         return found[0]
 
-    def _describe(self, route) -> str:
-        """A path of foreign keys, as ``T -> Session [pre_session -> session_id] -> Animal``."""
-        steps = [self._label(route[0].child)]
-        for fk in route:
-            renamed = ", ".join(f"{c} -> {p}" for c, p in fk.attr_map if c != p)
-            steps.append(f"{self._label(fk.parent)}" + (f" [{renamed}]" if renamed else ""))
-        return " -> ".join(steps)
+    def _reference(self, fk) -> str:
+        """A foreign key of the table or of a part, as ``Analysis -> Session (pre_session -> session_id)``."""
+        attributes = ", ".join(c if c == p else f"{c} -> {p}" for c, p in fk.attr_map)
+        return f"{self._label(fk.child)} -> {self._label(fk.parent)} ({attributes})"
 
     # --- reading -------------------------------------------------------------------
 
     def __getitem__(self, item):
         """
-        Return a table of the cone, or its rows that a key reaches.
+        Return a table of the cone, or its rows in the upward expansion from the rows a key names.
 
         Parameters
         ----------
-        item : X, (X, key), or (X, key, via)
+        item : X or (X, key)
             ``X`` is a table class, a table without restriction, or an
             attribute name, which stands for the one table of the cone that
             declares that attribute itself. ``key`` is a dict, such as the
             ``make()`` key, optionally extended with values of the table's
             secondary foreign-key attributes or of a part's attributes.
-            ``via`` is a table of the cone that the path must pass through, an
-            attribute of the table or of a part that the path's first foreign
-            key must hold, or a tuple of them.
 
         Returns
         -------
         QueryExpression
-            ``X`` without restriction, or restricted to the rows that ``key``
-            reaches. It is evaluated lazily; an empty result raises nothing.
+            ``X`` without restriction, or restricted to its rows in
+            ``(dj.Diagram.expand(P1 & k1, "up") + dj.Diagram.expand(P2 & k2, "up") + ...)``,
+            where ``Pi`` is a table that the table or one of its parts references
+            and ``ki`` is ``key`` mapped onto ``Pi`` through that foreign key. A
+            foreign key contributes only when ``key`` gives a value other than
+            None for each of its attributes. The result is evaluated lazily; an
+            empty result raises nothing.
 
         Raises
         ------
         DataJointError
-            For the table and its parts, for a table outside the cone, and for
-            a key that reaches ``X`` along no foreign-key path or along several.
+            For the table and its parts, for a table outside the cone, for a key
+            that gives no foreign key of the table or its parts in full, and for
+            a table that no foreign key the key gives leads to.
         """
         if not isinstance(item, tuple):
             return self._table(item)[1]
-        if len(item) not in (2, 3):
-            raise DataJointError(
-                "self.upstream takes a table X, or X and a key, self.upstream[X, key], "
-                "or X, a key and a path choice, self.upstream[X, key, via]."
-            )
+        if len(item) != 2:
+            raise DataJointError("self.upstream takes a table X, self.upstream[X], or X and a key, self.upstream[X, key].")
         return self._read(*item)
 
-    def _read(self, item, key, via=()):
-        """``self.upstream[X, key, via]``: the rows of ``X`` that ``key`` reaches."""
+    def _read(self, item, key):
+        """``self.upstream[X, key]``: the rows of ``X`` in the upward expansion from the rows ``key`` names."""
+        from .table import FreeTable
+
         name, table = self._table(item)
-        vias = via if isinstance(via, tuple) else (via,)
-        operation = f"self.upstream[{self._label(name)}, key" + (f", {self._via_text(vias)}]" if vias else "]")
+        operation = f"self.upstream[{self._label(name)}, key]"
         if not isinstance(key, collections.abc.Mapping):
             raise DataJointError(f"{operation}: key must be a dict of attribute values, not {type(key).__name__}.")
-        via_attributes, via_tables = set(), set()
-        for v in vias:
-            if isinstance(v, str) and _ATTRIBUTE.fullmatch(v):
-                via_attributes.add(v)
-            else:
-                via_tables.add(self._table(v)[0])
-        schema = self._schema
-        # the tables of the cone from which X is upstream, X included
-        reach = ({name} | nx.descendants(self._connection.dependencies, name)) & set(self._restrictions)
-        # the foreign keys of the table and its parts that lead toward X
-        leading = [fk for start in sorted(self._own) for fk in schema.fks_of(start) if fk.parent in reach]
-        # A path is identified by its state where it reaches a table: the rows of that table it selects,
-        # written as a dict of values or as a mapping onto the columns of an earlier table's selected rows.
-        # paths[t] maps each state at t to (a route, for messages; the sets of via tables its routes pass).
-        paths: dict = collections.defaultdict(dict)
-        missing = []
-        for fk in leading:
-            if not via_attributes <= set(fk.attributes):
-                continue
-            lacking = [c for c in fk.attributes if key.get(c) is None]
-            if lacking:
-                missing.append((fk, lacking))
-                continue
-            state = ("dict", fk.parent, frozenset((p, key[c]) for c, p in fk.attr_map))
-            _add(paths[fk.parent], state, (fk,), {frozenset({fk.parent} & via_tables)})
-        # children before parents, so each table's paths are complete before they extend
-        for t in reversed(list(nx.topological_sort(self._connection.dependencies.subgraph(reach)))):
-            if t == name:
-                break
-            for state, (route, passes) in paths[t].items():
-                for fk in schema.fks_of(t):
-                    if fk.parent in reach:
-                        passed = {s | ({fk.parent} & via_tables) for s in passes}
-                        _add(paths[fk.parent], _step(state, fk), route + (fk,), passed)
-        found = [(state, route) for state, (route, passes) in paths[name].items() if frozenset(via_tables) in passes]
-        if not found:
-            raise DataJointError(self._no_path(operation, name, missing, leading, via_attributes, bool(vias)))
-        if len(found) > 1:
-            shown = 5
-            listed = "; ".join(f"({i}) {self._describe(route)}" for i, (_, route) in enumerate(found[:shown], 1))
-            if len(found) > shown:
-                listed += f"; and {len(found) - shown} more"
-            first = [set(route[0].attributes) for _, route in found]
-            example = sorted(first[0] - set.intersection(*first))
+        given = [fk for fk in self._references if all(key.get(c) is not None for c in fk.attributes)]
+        target = self._label(self._target)
+        if not given:
+            listed = "; ".join(self._reference(fk) for fk in self._references)
             raise DataJointError(
-                f"{operation}: key reaches {self._label(name)} along {len(found)} foreign-key paths, which "
-                f"may select different rows: {listed}. Choose one with self.upstream[X, key, via], where via is a "
-                f"table the path passes through, or the attribute of {self._label(self._target)} or of its part "
-                f"that the path's first foreign key holds" + (f", such as {example[0]!r}." if example else ".")
+                f"{operation}: key gives no foreign key of {target} or of its parts in full. Each reference "
+                f"needs a value other than None for each of its attributes: {listed}."
             )
-        state = found[0][0]
-        if state[0] == "dict":
-            return table & dict(state[2])
-        return self._restricted(name, table, restriction=self._term(state))
-
-    def _term(self, state):
-        """The restriction that names the rows a path state selects."""
-        if state[0] == "dict":
-            from .table import FreeTable
-
-            return _seed_term(FreeTable(self._connection, state[1]) & dict(state[2]))
-        _, base, table, mapping = state
-        child = _table_of(base)
-        pairs = tuple((c, p) for p, c in sorted(mapping))
-        nullable = bool({c for c, _ in pairs} & self._schema.tables[child].nullable)
-        return step_up(self._schema, child, pairs, table, self._term(base), nullable)
-
-    def _via_text(self, vias) -> str:
-        """The via argument, as the caller wrote it."""
-        text = [repr(v) if isinstance(v, str) and _ATTRIBUTE.fullmatch(v) else self._label(self._table(v)[0]) for v in vias]
-        return text[0] if len(text) == 1 else f"({', '.join(text)})"
-
-    def _no_path(self, operation, name, missing, leading, via_attributes, via_given) -> str:
-        """The message for a key that reaches ``name`` along no foreign-key path."""
-        target, label = self._label(self._target), self._label(name)
+        leading = [fk for fk in given if name in self._reach(fk.parent)]
         if not leading:
-            master = self._schema.whole_group(name)[0]
-            hint = (
-                f" Read the rows of {self._label(master)} that key reaches and restrict by them, as in "
-                f"self.upstream[{label}] & self.upstream[{self._label(master)}, key].proj()."
-                if master != name
-                else ""
-            )
-            return (
-                f"{operation}: no foreign-key path leads from {target} or its parts to {label}, which is "
-                f"upstream only through the group of an upstream master.{hint}"
-            )
-        if via_attributes and not any(via_attributes <= set(fk.attributes) for fk in leading):
-            held = sorted({a for fk in leading for a in fk.attributes})
-            return (
-                f"{operation}: no foreign key of {target} or of its parts that leads to {label} holds "
-                f"{', '.join(repr(a) for a in sorted(via_attributes))}. The attributes via may name here are: "
-                f"{', '.join(repr(a) for a in held)}."
-            )
-        message = f"{operation}: key reaches {label} along no foreign-key path"
-        if via_given:
-            message += " that the via argument allows"
-        if not missing:
-            return message + "."
-        needs = "; ".join(
-            f"{', '.join(lacking)} (for {self._label(fk.child)} -> {self._label(fk.parent)})" for fk, lacking in missing
-        )
-        return (
-            f"{message}. A path starts with a foreign key of {target} or of one of its parts whose attributes "
-            f"key gives in full; key would have to give one of: {needs}."
-        )
+            would = [self._reference(fk) for fk in self._references if fk not in given and name in self._reach(fk.parent)]
+            message = f"{operation}: none of the references key gives leads to {self._label(name)}"
+            message += f"; key would have to give the attributes of one of: {'; '.join(would)}." if would else "."
+            raise DataJointError(message)
+        # One upward expansion from the union of the seeds, since expansion distributes over union.
+        # The seeds whose expansion cannot reach X add nothing to X's rows, so they are left out.
+        seeds = [
+            Diagram(FreeTable(self._connection, fk.parent) & {p: key[c] for c, p in fk.attr_map}, context=self.context)
+            for fk in leading
+        ]
+        expanded = Diagram.expand(functools.reduce(operator.add, seeds), "up")
+        return expanded._restricted(name, table, restriction=expanded._restrictions.get(name, False))
 
-
-def _table_of(state: tuple) -> str:
-    """The table whose rows a path state selects."""
-    return state[1] if state[0] == "dict" else state[2]
-
-
-def _step(state: tuple, fk) -> tuple:
-    """
-    The state of a path after it crosses ``fk`` from its child to its parent.
-
-    A state is ``("dict", table, values)``, the rows of ``table`` with these
-    primary-key values, or ``("rows", base, table, mapping)``, the rows of
-    ``table`` whose primary key, through ``mapping``, equals the matching columns
-    of the rows that the state ``base`` selects. A foreign key whose attributes
-    the state gives keeps the same form; any other foreign key starts from the
-    rows the state selects. So two paths that give the parent's primary key from
-    the same values, or from the same columns of the same rows, are one path.
-    """
-    if state[0] == "dict":
-        values = dict(state[2])
-        if all(c in values for c in fk.attributes):
-            return ("dict", fk.parent, frozenset((p, values[c]) for c, p in fk.attr_map))
-    else:
-        mapping = dict(state[3])
-        if all(c in mapping for c in fk.attributes):
-            return ("rows", state[1], fk.parent, frozenset((p, mapping[c]) for c, p in fk.attr_map))
-    return ("rows", state, fk.parent, frozenset((p, c) for c, p in fk.attr_map))
-
-
-def _add(paths: dict, sig: tuple, route: tuple, passes: set) -> None:
-    """Record a path under its identity; paths that share it are one path."""
-    if sig in paths:
-        paths[sig][1].update(passes)
-    else:
-        paths[sig] = (route, set(passes))
+    def _reach(self, parent: str) -> set:
+        """The tables of the upward expansion from a table: those its rows can bring in."""
+        if parent not in self._reach_cache:
+            known = parent in self._schema.tables
+            self._reach_cache[parent] = node_set(self._schema, {parent}, "up", "cascade", None) if known else {parent}
+        return self._reach_cache[parent]
