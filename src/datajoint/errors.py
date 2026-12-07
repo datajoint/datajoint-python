@@ -76,12 +76,3 @@ class BucketInaccessible(DataJointError):
 
 class ThreadSafetyError(DataJointError):
     """Global DataJoint state is disabled in thread-safe mode."""
-
-
-class UpstreamKeyError(DataJointError):
-    """
-    ``self.upstream[X, key]`` with a key that gives a declared key of ``X`` selects no row.
-
-    Raised inside ``make()``. A nullable made reference whose fetch raised it may
-    store NULL, which records the miss.
-    """

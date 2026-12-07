@@ -355,12 +355,12 @@ def test_make_kwargs_tripartite(prefix, connection_test):
 
 
 # =========================================================================
-# #1424: self.upstream pre-restricted ancestor access in make()
+# #1424: self.upstream, the upstream cone, read from make()
 # =========================================================================
 
 
-def test_upstream_provides_pre_restricted_ancestor(prefix, connection_test):
-    """make() can read self.upstream[Ancestor] and get pre-restricted data."""
+def test_upstream_reads_the_key_rows_of_an_ancestor(prefix, connection_test):
+    """make() reads the rows of an ancestor that its key reaches with self.upstream[Ancestor, key]."""
     schema = dj.Schema(f"{prefix}_upstream_basic", connection=connection_test)
 
     @schema
@@ -381,8 +381,8 @@ def test_upstream_provides_pre_restricted_ancestor(prefix, connection_test):
         """
 
         def make(self, key):
-            # Upstream read: self.upstream pre-restricted to current key
-            name = self.upstream[Subject].fetch1("name")
+            assert len(self.upstream[Subject]) == 2  # without a key: the whole table
+            name = self.upstream[Subject, key].fetch1("name")
             self.insert1({**key, "greeting": f"Hello, {name}!"})
 
     Greeting.populate()
@@ -391,7 +391,7 @@ def test_upstream_provides_pre_restricted_ancestor(prefix, connection_test):
 
 
 def test_upstream_rejects_non_ancestor(prefix, connection_test):
-    """self.upstream[T] for a non-ancestor table raises inside make()."""
+    """self.upstream[T] for a table outside the upstream cone raises."""
     schema = dj.Schema(f"{prefix}_upstream_non_ancestor", connection=connection_test)
 
     @schema
@@ -408,8 +408,6 @@ def test_upstream_rejects_non_ancestor(prefix, connection_test):
         """
         contents = [(99,)]
 
-    captured_errors: list[Exception] = []
-
     @schema
     class Bad(dj.Computed):
         definition = """
@@ -419,29 +417,15 @@ def test_upstream_rejects_non_ancestor(prefix, connection_test):
         """
 
         def make(self, key):
-            # class-form lookup (Diagram.__getitem__ class branch)
-            try:
-                self.upstream[Unrelated]
-            except DataJointError as exc:
-                captured_errors.append(("class", exc))
-            # string-form lookup (the separate FreeTable/string branch)
-            try:
-                self.upstream[Unrelated.full_table_name]
-            except DataJointError as exc:
-                captured_errors.append(("string", exc))
-            # Insert anyway so populate doesn't fail
             self.insert1({**key, "ok": 1})
 
-    Bad.populate()
-    # Both the class-form and string-form lookups must reject the non-ancestor.
-    forms = {form for form, _ in captured_errors}
-    assert forms == {"class", "string"}, f"expected both branches to raise, got {forms}"
-    class_err = next(exc for form, exc in captured_errors if form == "class")
-    assert "not upstream" in str(class_err).lower()
+    for form in (Unrelated, Unrelated.full_table_name):
+        with pytest.raises(DataJointError, match="not upstream"):
+            Bad().upstream[form]
 
 
-def test_upstream_unset_outside_make(prefix, connection_test):
-    """Accessing self.upstream outside of make() raises a clear error."""
+def test_upstream_outside_make_is_built_once(prefix, connection_test):
+    """self.upstream does not depend on a make() key: it works outside make() and is built once per instance."""
     schema = dj.Schema(f"{prefix}_upstream_outside_make", connection=connection_test)
 
     @schema
@@ -449,36 +433,7 @@ def test_upstream_unset_outside_make(prefix, connection_test):
         definition = """
         source_id : int32
         """
-        contents = [(1,)]
-
-    @schema
-    class Derived(dj.Computed):
-        definition = """
-        -> Source
-        ---
-        val : int32
-        """
-
-        def make(self, key):
-            self.insert1({**key, "val": 0})
-
-    with pytest.raises(DataJointError, match="only available inside make"):
-        Derived().upstream
-
-
-def test_upstream_cleared_after_make(prefix, connection_test):
-    """After make() completes, the SAME instance that ran make() has its
-    self.upstream cleared. Capturing the populate instance is what gives this
-    test teeth: it would FAIL if the `finally: self._upstream = None` line were
-    removed (a fresh-instance probe would pass regardless)."""
-    schema = dj.Schema(f"{prefix}_upstream_cleared", connection=connection_test)
-
-    @schema
-    class Source(dj.Lookup):
-        definition = """
-        source_id : int32
-        """
-        contents = [(1,)]
+        contents = [(1,), (2,)]
 
     captured = []
 
@@ -491,66 +446,20 @@ def test_upstream_cleared_after_make(prefix, connection_test):
         """
 
         def make(self, key):
-            captured.append(self)  # the actual populate instance
-            # Lazy: the trace is NOT built here because this make() never reads
-            # self.upstream — but we ARE inside make() (the key is recorded).
-            assert self._upstream is None
-            assert self._upstream_key is not None
-            self.insert1({**key, "val": 0})
+            captured.append(id(self.upstream))
+            self.insert1({**key, "val": len(self.upstream[Source, key])})
 
-    Derived.populate()
-    assert captured, "make() did not run"
-    inst = captured[0]
-    # The finally block must have cleared the make() key on this very instance —
-    # that is what makes self.upstream raise afterward.
-    assert inst._upstream_key is None
-    with pytest.raises(DataJointError, match="only available inside make"):
-        inst.upstream
-
-
-def test_upstream_cleared_after_make_raises(prefix, connection_test):
-    """The reset lives in `finally` specifically so it survives an exception in
-    make(). Force make() to raise and assert the populate instance's
-    self.upstream is still cleared."""
-    schema = dj.Schema(f"{prefix}_upstream_exc", connection=connection_test)
-
-    @schema
-    class Source(dj.Lookup):
-        definition = """
-        source_id : int32
-        """
-        contents = [(1,)]
-
-    captured = []
-
-    @schema
-    class Boom(dj.Computed):
-        definition = """
-        -> Source
-        ---
-        val : int32
-        """
-
-        def make(self, key):
-            captured.append(self)
-            assert self._upstream_key is not None  # inside make()
-            raise RuntimeError("make failed on purpose")
-
-    with pytest.raises(RuntimeError, match="make failed on purpose"):
-        Boom.populate(suppress_errors=False)
-    assert captured, "make() did not run"
-    inst = captured[0]
-    # Cleared by the finally block even though make() raised.
-    assert inst._upstream_key is None
-    with pytest.raises(DataJointError, match="only available inside make"):
-        inst.upstream
+    derived = Derived()
+    assert len(derived.upstream[Source]) == 2
+    assert derived.upstream[Source, {"source_id": 2}].fetch1("source_id") == 2
+    assert derived.upstream is derived.upstream
+    derived.populate()
+    assert set(Derived.to_arrays("val")) == {1}
+    assert len(set(captured)) == 1
 
 
 def test_upstream_seen_across_tripartite_make(prefix, connection_test):
-    """The tripartite make() sees the SAME self.upstream object in its fetch and
-    insert phases for a given key — constructed once, shared. Asserted via
-    object identity, not just a correct result. make_compute reads nothing
-    from the database: self.upstream raises there."""
+    """The tripartite make() sees the same self.upstream object in every phase, make_compute included."""
     schema = dj.Schema(f"{prefix}_upstream_tripartite", connection=connection_test)
 
     @schema
@@ -574,12 +483,10 @@ def test_upstream_seen_across_tripartite_make(prefix, connection_test):
 
         def make_fetch(self, key):
             seen.append((key["source_id"], "fetch", id(self.upstream)))
-            return (self.upstream[Source].fetch1("value"),)
+            return (self.upstream[Source, key].fetch1("value"),)
 
         def make_compute(self, key, value):
-            with pytest.raises(DataJointError, match="make_compute"):
-                self.upstream
-            seen.append((key["source_id"], "compute", None))
+            seen.append((key["source_id"], "compute", id(self.upstream)))
             return (value * 2,)
 
         def make_insert(self, key, doubled):
@@ -589,17 +496,8 @@ def test_upstream_seen_across_tripartite_make(prefix, connection_test):
     TriComputed.populate()
     assert (TriComputed & {"source_id": 1}).fetch1("result") == 200
     assert (TriComputed & {"source_id": 2}).fetch1("result") == 400
-
-    # Every phase that ran for a given key must have observed one and the same
-    # self.upstream object (not None, not rebuilt per phase).
-    ids_by_key = {}
-    for sid, phase, uid in seen:
-        if phase != "compute":
-            ids_by_key.setdefault(sid, set()).add(uid)
     assert [phase for sid, phase, _ in seen if sid == 1] == ["fetch", "compute", "fetch", "insert"]
-    assert ids_by_key, "tripartite make did not run"
-    for sid, ids in ids_by_key.items():
-        assert len(ids) == 1, f"source_id={sid}: self.upstream differed across phases: {ids}"
+    assert len({uid for _, _, uid in seen}) == 1
 
 
 def test_populate_reserve_jobs_respects_restrictions(clean_autopopulate, subject, experiment):

@@ -1,12 +1,12 @@
 """
-``self.upstream`` reads from the upstream cone of the whole row ``make()`` inserts.
+``self.upstream``: the upstream cone of a table, and keyed reads that follow foreign-key paths.
 
-It starts from ``U(S_k)``, the rows the key references through the primary key
-and everything they depend on, built as one upward plan with several seeds. It
-serves the parts of ancestor masters and the tables reached only through them
-(#1481). A made reference (a foreign key outside the primary key, of the table or
-of one of its parts) is fixed with ``self.upstream[X, key]`` and a key that gives
-a declared key of ``X``; the rows above it are served only after that, with a key.
+The cone holds every table upstream of the table or of its parts through any
+foreign key, primary or secondary, with the whole group of every master in it.
+``self.upstream[X]`` is ``X`` without restriction; ``self.upstream[X, key]`` is
+``X`` restricted to the rows ``key`` reaches along the foreign-key paths from
+the table or a part to ``X``. Each keyed read is compared with a hand-written
+query on the same data.
 """
 
 import time
@@ -16,8 +16,7 @@ from unittest import mock
 import pytest
 
 import datajoint as dj
-import datajoint.diagram
-from datajoint.errors import DataJointError, UpstreamKeyError
+from datajoint.errors import DataJointError
 
 
 @pytest.fixture(scope="function")
@@ -30,248 +29,405 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
     schema.drop(prompt=False)
 
 
-def _run(table_class, *restrictions):
-    """Populate and raise the first make() error, if any."""
-    table_class.populate(*restrictions, suppress_errors=False)
+def _rows(query):
+    """The rows of a query, in a comparable order."""
+    return sorted(query.to_dicts(), key=lambda row: sorted(row.items()))
 
 
-# --- U(S_k) ------------------------------------------------------------------------
+def _pipeline(schema):
+    """
+    Species <- Animal <- Session -> Rig; Protocol(.Step -> Device); Stimulus; Unrelated.
 
-
-def test_several_parents_one_plan(schema_by_backend):
-    """Each parent in the primary key seeds the one upward plan; their ancestors are served."""
-    schema = schema_by_backend
+    Analysis (-> Session) references Protocol, Rig and a second Session
+    (pre_session) through secondary attributes; its part Trial references Stimulus.
+    """
 
     @schema
-    class Lab(dj.Lookup):
+    class Species(dj.Lookup):
         definition = """
-        lab_id : int32
+        species : varchar(16)
         ---
-        lab_name : varchar(16)
+        latin : varchar(32)
         """
-        contents = [(1, "north"), (2, "south")]
+        contents = [("mouse", "Mus musculus"), ("rat", "Rattus norvegicus")]
 
     @schema
-    class Subject(dj.Lookup):
+    class Animal(dj.Lookup):
         definition = """
-        subject_id : int32
+        animal_id : int32
         ---
-        -> Lab
+        -> Species
         """
-        contents = [(10, 1), (20, 2)]
+        contents = [(1, "mouse"), (2, "rat"), (3, "mouse")]
 
     @schema
-    class Method(dj.Lookup):
+    class Rig(dj.Lookup):
         definition = """
-        method : varchar(8)
-        """
-        contents = [("a",), ("b",)]
-
-    seen = {}
-    plans = []
-
-    @schema
-    class Result(dj.Compute):
-        definition = """
-        -> Subject
-        -> Method
+        rig_id : int32
         ---
-        lab_name : varchar(16)
+        rig_name : varchar(16)
         """
+        contents = [(1, "alpha"), (2, "beta")]
 
-        def make(self, key):
-            real_plan = datajoint.diagram.plan
-
-            def counting(*args, **kwargs):
-                plans.append(args[1])
-                return real_plan(*args, **kwargs)
-
-            with mock.patch.object(datajoint.diagram, "plan", counting):
-                upstream = self.upstream
-            seen[(key["subject_id"], key["method"])] = (
-                upstream[Subject].keys(),
-                upstream[Method].keys(),
-                upstream[Lab].fetch1("lab_name"),
-            )
-            self.insert1({**key, "lab_name": upstream[Lab].fetch1("lab_name")})
-
-    _run(Result)
-    assert len(seen) == 4
-    assert seen[(20, "b")] == ([{"subject_id": 20}], [{"method": "b"}], "south")
-    # one plan per make() call, seeded by both parents
-    assert len(plans) == 4
-    assert all({Subject.full_table_name, Method.full_table_name} <= set(seeds) for seeds in plans)
-
-
-def test_parts_of_ancestor_masters(schema_by_backend):
-    """#1481: the parts of an ancestor master and the tables reached only through them are served."""
-    schema = schema_by_backend
+    @schema
+    class Session(dj.Lookup):
+        definition = """
+        session_id : int32
+        ---
+        -> Animal
+        -> Rig
+        session_note : varchar(16)
+        """
+        contents = [(10, 2, 1, "first"), (11, 1, 2, "second"), (12, 3, 2, "third")]
 
     @schema
     class Device(dj.Lookup):
         definition = """
         device_id : int32
         ---
-        device_name : varchar(16)
+        label : varchar(16)
         """
-        contents = [(1, "probe"), (2, "camera"), (3, "unused")]
+        contents = [(1, "probe"), (2, "camera")]
 
     @schema
-    class Recording(dj.Entry):
+    class Stimulus(dj.Lookup):
         definition = """
-        recording_id : int32
+        stim_id : int32
+        ---
+        label : varchar(16)
         """
+        contents = [(1, "grating"), (2, "noise")]
 
-        class Source(dj.Part):
+    @schema
+    class Protocol(dj.Lookup):
+        definition = """
+        protocol_id : int32
+        ---
+        protocol_name : varchar(16)
+        """
+        contents = [(1, "p1"), (2, "p2")]
+
+        class Step(dj.Part):
             definition = """
             -> master
+            step : int32
+            ---
             -> Device
             """
 
-    Recording.insert([(1,), (2,)])
-    Recording.Source.insert([(1, 1), (1, 2), (2, 3)])
-
-    seen = {}
-
-    @schema
-    class Analysis(dj.Compute):
-        definition = """
-        -> Recording
-        ---
-        n_devices : int32
-        """
-
-        def make(self, key):
-            names = sorted(self.upstream[Device].to_dicts(), key=lambda r: r["device_id"])
-            seen[key["recording_id"]] = ([r["device_name"] for r in names], len(self.upstream[Recording.Source]))
-            self.insert1({**key, "n_devices": len(names)})
-
-    _run(Analysis)
-    assert seen == {1: (["probe", "camera"], 2), 2: (["unused"], 1)}
-
-
-def test_part_row_parent_gives_whole_instance(schema_by_backend):
-    """A parent that is a part row brings its whole entity instance."""
-    schema = schema_by_backend
-
-    @schema
-    class Segmentation(dj.Entry):
-        definition = """
-        seg_id : int32
-        """
-
-        class Cell(dj.Part):
-            definition = """
-            -> master
-            cell_id : int32
-            """
-
-    Segmentation.insert([(1,), (2,)])
-    Segmentation.Cell.insert([(1, 1), (1, 2), (1, 3), (2, 1)])
-    seen = {}
-
-    @schema
-    class CellStat(dj.Compute):
-        definition = """
-        -> Segmentation.Cell
-        ---
-        n : int32
-        """
-
-        def make(self, key):
-            seen[(key["seg_id"], key["cell_id"])] = (
-                len(self.upstream[Segmentation.Cell]),
-                len(self.upstream[Segmentation.Cell] & key),
-            )
-            self.insert1({**key, "n": 0})
-
-    _run(CellStat, {"seg_id": 1, "cell_id": 2})
-    assert seen == {(1, 2): (3, 1)}
-
-
-def test_own_table_and_parts_raise(schema_by_backend):
-    """make() writes its own table and parts and reads nothing from them."""
-    schema = schema_by_backend
-
-    @schema
-    class Source(dj.Lookup):
-        definition = """
-        source_id : int32
-        """
-        contents = [(1,)]
-
-    errors = []
-
-    @schema
-    class Fill(dj.Compute):
-        definition = """
-        -> Source
-        """
-
-        class Item(dj.Part):
-            definition = """
-            -> master
-            item : int32
-            """
-
-        def make(self, key):
-            for table in (Fill, Fill.Item):
-                with pytest.raises(DataJointError, match="make\\(\\) fills") as info:
-                    self.upstream[table]
-                errors.append(str(info.value))
-            self.insert1(key)
-
-    _run(Fill)
-    assert len(errors) == 2
-
-
-def test_outside_table_raises(schema_by_backend):
-    """A table that is not upstream at all raises, by class and by name."""
-    schema = schema_by_backend
-
-    @schema
-    class Source(dj.Lookup):
-        definition = """
-        source_id : int32
-        """
-        contents = [(1,)]
+    Protocol.Step.insert([(1, 0, 1), (1, 1, 2), (2, 0, 2)])
 
     @schema
     class Unrelated(dj.Lookup):
         definition = """
         u_id : int32
         """
-        contents = [(9,)]
+        contents = [(1,)]
 
     @schema
-    class Fill(dj.Compute):
+    class Analysis(dj.Compute):
         definition = """
-        -> Source
+        -> Session
+        ---
+        -> Protocol
+        -> Rig
+        -> Session.proj(pre_session='session_id')
+        result : int32
+        """
+
+        class Trial(dj.Part):
+            definition = """
+            -> master
+            trial : int32
+            ---
+            -> Stimulus
+            """
+
+        def make(self, key):  # pragma: no cover - these tests read self.upstream directly
+            raise NotImplementedError
+
+    return dict(
+        Species=Species,
+        Animal=Animal,
+        Rig=Rig,
+        Session=Session,
+        Device=Device,
+        Stimulus=Stimulus,
+        Protocol=Protocol,
+        Unrelated=Unrelated,
+        Analysis=Analysis,
+    )
+
+
+# --- the cone ----------------------------------------------------------------------
+
+
+def test_cone_holds_secondary_dependencies_and_ancestor_groups(schema_by_backend):
+    """The cone follows secondary foreign keys of the table and its parts, and takes whole master groups."""
+    t = _pipeline(schema_by_backend)
+    upstream = t["Analysis"]().upstream
+    assert isinstance(upstream, dj.Diagram)
+    expected = {
+        t[name].full_table_name for name in ("Species", "Animal", "Rig", "Session", "Device", "Stimulus", "Protocol")
+    } | {t["Protocol"].Step.full_table_name}
+    assert set(upstream.tables) == expected
+    # each table is held without restriction
+    for name in ("Animal", "Protocol", "Device"):
+        assert _rows(upstream[t[name]]) == _rows(t[name]())
+    assert len(upstream[t["Protocol"].Step]) == 3
+
+
+def test_own_table_parts_and_outside_tables_are_refused(schema_by_backend):
+    t = _pipeline(schema_by_backend)
+    Analysis = t["Analysis"]
+    upstream = Analysis().upstream
+    for table in (Analysis, Analysis.Trial, Analysis.full_table_name):
+        with pytest.raises(DataJointError, match=r"make\(\) writes them"):
+            upstream[table]
+    with pytest.raises(DataJointError, match=r"make\(\) writes them"):
+        upstream[Analysis.Trial, {"session_id": 10}]
+    for table in (t["Unrelated"], t["Unrelated"].full_table_name):
+        with pytest.raises(DataJointError, match="not upstream"):
+            upstream[table]
+    with pytest.raises(DataJointError, match="without restrictions"):
+        upstream[t["Session"] & {"session_id": 10}]
+    with pytest.raises(DataJointError, match="must be a dict"):
+        upstream[t["Session"], 10]
+
+
+# --- keyed reads ---------------------------------------------------------------------
+
+
+def test_keyed_read_through_a_secondary_reference(schema_by_backend):
+    """The classic mistake: Animal & key returns every animal; self.upstream[Animal, key] the session's."""
+    t = _pipeline(schema_by_backend)
+    Session, Animal, Species, Rig = t["Session"], t["Animal"], t["Species"], t["Rig"]  # noqa: F841
+    upstream = t["Analysis"]().upstream
+    key = {"session_id": 10}
+    assert len(Animal & key) == 3  # no shared attribute: the dict restricts nothing
+    assert _rows(upstream[Session, key]) == _rows(Session & key)
+    assert _rows(upstream[Animal, key]) == _rows(Animal & (Session & key).proj("animal_id"))
+    assert upstream[Animal, key].fetch1("animal_id") == 2
+    oracle = Species & (Animal & (Session & key).proj("animal_id")).proj("species")
+    assert _rows(upstream[Species, key]) == _rows(oracle)
+    assert upstream[Species, key].fetch1("species") == "rat"
+    # the result is a query expression: operators and fetch methods work on it
+    assert (upstream[Rig, key] * Session & key).fetch1("rig_name") == "alpha"
+    assert upstream[Rig, key].proj().keys() == [{"rig_id": 1}]
+
+
+def test_diamond_through_primary_keys_is_one_path(schema_by_backend):
+    schema = schema_by_backend
+
+    @schema
+    class A(dj.Lookup):
+        definition = """
+        a_id : int32
+        ---
+        a_name : varchar(8)
+        """
+        contents = [(1, "one"), (2, "two")]
+
+    @schema
+    class B(dj.Lookup):
+        definition = """
+        -> A
+        b_id : int32
+        """
+        contents = [(1, 1), (2, 1)]
+
+    @schema
+    class C(dj.Lookup):
+        definition = """
+        -> A
+        c_id : int32
+        """
+        contents = [(1, 1), (2, 1)]
+
+    @schema
+    class D(dj.Compute):
+        definition = """
+        -> B
+        -> C
+        ---
+        n : int32
         """
 
         def make(self, key):
-            with pytest.raises(DataJointError, match="not upstream"):
-                self.upstream[Unrelated]
-            with pytest.raises(DataJointError, match="not upstream"):
-                self.upstream["Unrelated"]
-            self.insert1(key)
+            self.insert1({**key, "n": len(self.upstream[A, key])})
 
-    _run(Fill)
-    assert len(Fill()) == 1
+    key = {"a_id": 2, "b_id": 1, "c_id": 1}
+    assert _rows(D().upstream[A, key]) == _rows(A & {"a_id": 2})
+    D.populate(suppress_errors=False)
+    assert set(D.to_arrays("n")) == {1}
 
 
-# --- made references ---------------------------------------------------------------
+def test_path_needing_a_missing_attribute_is_dropped(schema_by_backend):
+    """A path whose first foreign key needs attributes the key lacks is dropped; with none left, an error names them."""
+    t = _pipeline(schema_by_backend)
+    Protocol, Rig, Session = t["Protocol"], t["Rig"], t["Session"]
+    upstream = t["Analysis"]().upstream
+    with pytest.raises(DataJointError, match="protocol_id"):
+        upstream[Protocol, {"session_id": 10}]
+    # the key extended with the table's secondary attribute
+    key = {"session_id": 10, "protocol_id": 2}
+    assert _rows(upstream[Protocol, key]) == _rows(Protocol & {"protocol_id": 2})
+    # Analysis -> Rig needs rig_id, which the key lacks: only the path through Session remains
+    assert _rows(upstream[Rig, key]) == _rows(Rig & (Session & key).proj("rig_id"))
 
 
-def _model_tables(schema):
+def test_renamed_reference_needs_via(schema_by_backend):
+    """Two references to Session: the key reaches it along two paths, and via chooses one."""
+    t = _pipeline(schema_by_backend)
+    Session, Animal = t["Session"], t["Animal"]
+    upstream = t["Analysis"]().upstream
+    key = {"session_id": 10, "pre_session": 11}
+    with pytest.raises(DataJointError, match="2 foreign-key paths") as info:
+        upstream[Session, key]
+    assert "pre_session" in str(info.value) and "via" in str(info.value)
+    assert _rows(upstream[Session, key, "pre_session"]) == _rows(Session & {"session_id": 11})
+    assert _rows(upstream[Session, key, "session_id"]) == _rows(Session & {"session_id": 10})
+    oracle = Animal & (Session & {"session_id": 11}).proj("animal_id")
+    assert _rows(upstream[Animal, key, "pre_session"]) == _rows(oracle)
+    with pytest.raises(DataJointError, match="2 foreign-key paths"):
+        upstream[Animal, key]
+    # both references name the same session: one dict state, one path
+    same = {"session_id": 10, "pre_session": 10}
+    assert _rows(upstream[Session, same]) == _rows(Session & {"session_id": 10})
+    assert _rows(upstream[Animal, same]) == _rows(Animal & {"animal_id": 2})
+
+
+def test_via_by_table_and_by_attribute(schema_by_backend):
+    """Rig is reached from the table's own rig_id and through Session: via names a table or the attribute."""
+    t = _pipeline(schema_by_backend)
+    Session, Rig = t["Session"], t["Rig"]
+    upstream = t["Analysis"]().upstream
+    key = {"session_id": 10, "rig_id": 2}
+    with pytest.raises(DataJointError, match="2 foreign-key paths"):
+        upstream[Rig, key]
+    through_session = Rig & (Session & {"session_id": 10}).proj("rig_id")
+    assert _rows(upstream[Rig, key, Session]) == _rows(through_session)
+    assert _rows(upstream[Rig, key, (Session,)]) == _rows(through_session)
+    assert _rows(upstream[Rig, key, "rig_id"]) == _rows(Rig & {"rig_id": 2})
+    with pytest.raises(DataJointError, match="no foreign-key path"):
+        upstream[Rig, key, t["Species"]]
+
+
+def test_part_path(schema_by_backend):
+    """A key extended with a part's attributes reaches what the part references."""
+    t = _pipeline(schema_by_backend)
+    Stimulus = t["Stimulus"]
+    upstream = t["Analysis"]().upstream
+    key = {"session_id": 10, "trial": 0, "stim_id": 2}
+    assert _rows(upstream[Stimulus, key]) == _rows(Stimulus & {"stim_id": 2})
+    with pytest.raises(DataJointError, match="stim_id"):
+        upstream[Stimulus, {"session_id": 10}]
+
+
+def test_member_of_an_upstream_group_without_a_path(schema_by_backend):
+    """A part of an upstream master is read unrestricted, and restricted through its master."""
+    t = _pipeline(schema_by_backend)
+    Protocol = t["Protocol"]
+    upstream = t["Analysis"]().upstream
+    key = {"session_id": 10, "protocol_id": 1}
+    with pytest.raises(DataJointError, match="no foreign-key path leads"):
+        upstream[Protocol.Step, key]
+    with pytest.raises(DataJointError, match="no foreign-key path leads"):
+        upstream[t["Device"], key]
+    steps = upstream[Protocol.Step] & upstream[Protocol, key].proj()
+    assert _rows(steps) == _rows(Protocol.Step & {"protocol_id": 1})
+
+
+def test_attribute_name_stands_for_its_table(schema_by_backend):
+    t = _pipeline(schema_by_backend)
+    Species, Animal, Session = t["Species"], t["Animal"], t["Session"]
+    upstream = t["Analysis"]().upstream
+    assert upstream["latin"].full_table_name == Species.full_table_name
+    # animal_id is declared by Animal; Session only inherits it
+    key = {"session_id": 11}
+    assert _rows(upstream["animal_id", key]) == _rows(Animal & (Session & key).proj("animal_id"))
+    assert upstream["latin", key].fetch1("latin") == "Mus musculus"
+    with pytest.raises(DataJointError, match="several tables") as info:
+        upstream["label"]
+    assert "Device" in str(info.value) and "Stimulus" in str(info.value)
+    with pytest.raises(DataJointError, match="no table"):
+        upstream["no_such_attribute"]
+    with pytest.raises(DataJointError, match="no table"):
+        upstream["result"]  # declared by Analysis itself
+
+
+def test_empty_result_does_not_raise(schema_by_backend):
+    t = _pipeline(schema_by_backend)
+    upstream = t["Analysis"]().upstream
+    empty = upstream[t["Species"], {"session_id": 999}]
+    assert len(empty) == 0
+    assert empty.to_dicts() == []
+    assert len(upstream[t["Session"], {"session_id": 999}]) == 0
+
+
+# --- inside make() ---------------------------------------------------------------------
+
+
+def test_reads_inside_make_and_outside(schema_by_backend):
+    schema = schema_by_backend
+    t = _pipeline(schema)
+    Session, Species = t["Session"], t["Species"]  # noqa: F841 - the definitions below name Session
+
     @schema
-    class Architecture(dj.Lookup):
+    class Summary(dj.Compute):
         definition = """
-        arch_id : int32
+        -> Session
         ---
-        layers : int32
+        species : varchar(16)
         """
-        contents = [(1, 3), (2, 5)]
+
+        def make(self, key):
+            self.insert1({**key, "species": self.upstream[Species, key].fetch1("species")})
+
+    Summary.populate(suppress_errors=False)
+    assert dict(zip(*Summary.to_arrays("session_id", "species"))) == {10: "rat", 11: "mouse", 12: "mouse"}
+    # outside make(), on the class's instance, the same cone serves
+    assert Summary().upstream[Species, {"session_id": 10}].fetch1("species") == "rat"
+
+
+def test_tripartite_phases(schema_by_backend):
+    """self.upstream serves every phase of a tripartite make(); the object is built once."""
+    schema = schema_by_backend
+    t = _pipeline(schema)
+    Session, Animal, Species, Rig = t["Session"], t["Animal"], t["Species"], t["Rig"]  # noqa: F841
+    seen = []
+
+    @schema
+    class Tri(dj.Compute):
+        definition = """
+        -> Session
+        ---
+        text : varchar(64)
+        """
+
+        def make_fetch(self, key):
+            seen.append(("fetch", id(self.upstream)))
+            return (self.upstream[Animal, key].fetch1("species"),)
+
+        def make_compute(self, key, species):
+            seen.append(("compute", id(self.upstream)))
+            latin = (self.upstream[Species] & {"species": species}).fetch1("latin")
+            return (f"{species}:{latin}",)
+
+        def make_insert(self, key, text):
+            seen.append(("insert", id(self.upstream)))
+            self.insert1({**key, "text": f"{text}:{self.upstream[Rig, key].fetch1('rig_name')}"})
+
+    Tri.populate({"session_id": 10}, suppress_errors=False)
+    assert Tri.fetch1("text") == "rat:Rattus norvegicus:alpha"
+    assert [phase for phase, _ in seen] == ["fetch", "compute", "fetch", "insert"]
+    assert len({uid for _, uid in seen}) == 1
+
+
+def test_tripartite_referenced_row_deleted_between_runs(schema_by_backend, db_creds_by_backend):
+    """A row read in the first make_fetch and deleted before the second makes the job fail."""
+    schema = schema_by_backend
+    other = _other_session(db_creds_by_backend)
 
     @schema
     class Model(dj.Lookup):
@@ -279,320 +435,19 @@ def _model_tables(schema):
         model_id : int32
         ---
         model_name : varchar(16)
-        -> Architecture
-        unique index (model_name)
         """
-        contents = [(1, "small", 1), (2, "large", 2)]
-
-        class Layer(dj.Part):
-            definition = """
-            -> master
-            layer : int32
-            ---
-            weights : float64
-            """
-
-    Model.Layer.insert([(1, i, 0.1 * i) for i in range(3)] + [(2, i, 1.0 * i) for i in range(5)])
+        contents = [(1, "small"), (2, "large")]
 
     @schema
     class Params(dj.Lookup):
         definition = """
         params_id : int32
         ---
-        model_id : int32      # the model these parameters are for (not a foreign key)
+        model_choice : int32      # the model these parameters are for (not a foreign key)
         """
-        contents = [(1, 1), (2, 2), (3, 7)]
+        contents = [(1, 2)]
 
-    return Architecture, Model, Params
-
-
-def test_made_reference_fixed_by_primary_key(schema_by_backend):
-    """Above a made reference is readable only once self.upstream[X, key] fixes it, and only its rows."""
-    schema = schema_by_backend
-    Architecture, Model, Params = _model_tables(schema)
-    before, after = {}, {}
-
-    @schema
-    class Fit(dj.Compute):
-        definition = """
-        -> Params
-        ---
-        -> Model
-        layers : int32
-        total : float64
-        """
-
-        def make(self, key):
-            params = self.upstream[Params].fetch1()
-            try:
-                self.upstream[Architecture, {"arch_id": 1}]
-            except DataJointError as error:
-                before[key["params_id"]] = str(error)
-            # a fetched row as the key: its params_id is not an attribute of Model and is ignored
-            model = self.upstream[Model, params].fetch1()
-            layers = self.upstream[Architecture, model].fetch1("layers")
-            weights = self.upstream[Model.Layer, model].to_arrays("weights")
-            after[key["params_id"]] = (
-                model["model_name"],
-                len(self.upstream[Model, {}]),
-                layers,
-                len(weights),
-            )
-            self.insert1({**key, "model_id": model["model_id"], "layers": layers, "total": float(sum(weights))})
-
-    _run(Fit, "params_id < 3")
-    assert after == {1: ("small", 1, 3, 3), 2: ("large", 1, 5, 5)}
-    assert set(before) == {1, 2}
-    message = before[1]
-    assert "self.upstream[Y, key]" in message and "model" in message.lower() and "declared" in message
-    assert (Fit & {"params_id": 2}).fetch1("total") == pytest.approx(10.0)
-
-
-def test_fixed_reference_is_not_in_the_key_parents_upstream(schema_by_backend):
-    """self.upstream[X] reads U(S_k) only: a table readable through a fixed reference is read with a key."""
-    schema = schema_by_backend
-    Architecture, Model, Params = _model_tables(schema)
-    messages = []
-
-    @schema
-    class Fit(dj.Compute):
-        definition = """
-        -> Params
-        ---
-        -> Model
-        """
-
-        def make(self, key):
-            model = self.upstream[Model, {"model_id": 1}].fetch1()
-            with pytest.raises(DataJointError, match="fixed") as info:
-                self.upstream[Architecture]
-            messages.append(str(info.value))
-            assert self.upstream[Architecture, {}].fetch1("arch_id") == 1  # every readable row
-            assert self.upstream[Params].fetch1("params_id") == key["params_id"]
-            self.insert1({**key, "model_id": model["model_id"]})
-
-    _run(Fit, {"params_id": 1})
-    assert len(messages) == 1 and "self.upstream[" in messages[0]
-
-
-def test_made_reference_miss_and_nullable(schema_by_backend):
-    """A fetch by declared key that finds no row raises UpstreamKeyError; a nullable reference may then store NULL."""
-    schema = schema_by_backend
-    Architecture, Model, Params = _model_tables(schema)
-    misses = []
-
-    @schema
-    class Fit(dj.Compute):
-        definition = """
-        -> Params
-        ---
-        -> [nullable] Model
-        """
-
-        def make(self, key):
-            params = self.upstream[Params].fetch1()
-            try:
-                model = self.upstream[Model, {"model_id": params["model_id"]}]
-            except UpstreamKeyError as error:
-                misses.append(error)
-                self.insert1({**key, "model_id": None})
-                return
-            self.insert1({**key, "model_id": model.fetch1("model_id")})
-
-    _run(Fit)
-    assert len(misses) == 1 and isinstance(misses[0], DataJointError) and "no row" in str(misses[0])
-    assert (Fit & {"params_id": 3}).fetch1("model_id") is None
-    assert len(Fit()) == 3
-
-
-def test_fix_by_unique_key_and_refusals(schema_by_backend):
-    """A declared unique index fixes a reference; a search does not, and other forms raise."""
-    schema = schema_by_backend
-    Architecture, Model, Params = _model_tables(schema)
-    rows = []
-
-    @schema
-    class Unrelated(dj.Lookup):
-        definition = """
-        u_id : int32
-        """
-        contents = [(9,)]
-
-    @schema
-    class Fit(dj.Compute):
-        definition = """
-        -> Params
-        ---
-        -> Model
-        """
-
-        def make(self, key):
-            with pytest.raises(DataJointError, match="has not fixed"):
-                self.upstream[Model, {"arch_id": 1}]  # a search, not a declared key
-            with pytest.raises(DataJointError, match="not fixed yet"):
-                self.upstream[Architecture, {"arch_id": 1}]  # above a made reference not fixed
-            with pytest.raises(DataJointError, match="not upstream"):
-                self.upstream[Unrelated, {"u_id": 9}]
-            with pytest.raises(DataJointError, match="must be a dict"):
-                self.upstream[Params, 1]
-            with pytest.raises(DataJointError, match="make\\(\\) fills"):
-                self.upstream[Fit, key]
-            with pytest.raises(UpstreamKeyError):
-                self.upstream[Params, {"params_id": 99}]  # a complete key outside what make() may read
-            assert len(self.upstream[Params, {"model_id": 99}]) == 0  # not complete: an empty result
-            model = self.upstream["Model", {"model_name": "large"}].fetch1()
-            rows.append(model)
-            assert self.upstream[Architecture, model].fetch1("arch_id") == 2
-            self.insert1({**key, "model_id": model["model_id"]})
-
-    _run(Fit, {"params_id": 1})
-    assert rows[0]["model_id"] == 2
-
-
-def test_many_rows_in_the_parts_of_an_upstream_master(schema_by_backend):
-    """An upstream master's parts hold many rows for one key: every fetch method reads them all."""
-    schema = schema_by_backend
-
-    @schema
-    class Recording(dj.Entry):
-        definition = """
-        recording_id : int32
-        """
-
-        class Channel(dj.Part):
-            definition = """
-            -> master
-            channel : int32
-            ---
-            gain : float64
-            """
-
-    Recording.insert([(1,), (2,)])
-    Recording.Channel.insert([(1, c, 1.0 + c) for c in range(6)] + [(2, c, 2.0) for c in range(2)])
-    seen = {}
-
-    @schema
-    class Summary(dj.Compute):
-        definition = """
-        -> Recording
-        ---
-        n : int32
-        """
-
-        def make(self, key):
-            channels = self.upstream[Recording.Channel]
-            by_key = self.upstream[Recording.Channel, key]
-            seen[key["recording_id"]] = dict(
-                n=len(channels),
-                gains=sorted(by_key.to_arrays("gain").tolist()),
-                dicts=len(by_key.to_dicts()),
-                frame=len(by_key.to_pandas()),
-                keys=len(by_key.keys()),
-                fetched=len(by_key.fetch("gain")),
-                big=len(self.upstream[Recording.Channel, {"channel": 3}] & "gain > 2"),
-                one=self.upstream[Recording.Channel, {**key, "channel": 1}].fetch1("gain"),
-            )
-            self.insert1({**key, "n": len(channels)})
-
-    _run(Summary)
-    assert seen[1] == dict(n=6, gains=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dicts=6, frame=6, keys=6, fetched=6, big=1, one=2.0)
-    assert seen[2]["n"] == 2 and seen[2]["big"] == 0 and seen[2]["one"] == 2.0
-
-
-def test_part_made_reference(schema_by_backend):
-    """A part's foreign key to a table outside the group is a made reference of the master's make()."""
-    schema = schema_by_backend
-    Architecture, Model, Params = _model_tables(schema)
-    seen = []
-
-    @schema
-    class Ensemble(dj.Compute):
-        definition = """
-        -> Params
-        """
-
-        class Member(dj.Part):
-            definition = """
-            -> master
-            -> Model
-            """
-
-        def make(self, key):
-            with pytest.raises(DataJointError, match="made references") as info:
-                self.upstream[Architecture, {"arch_id": 1}]
-            assert "ensemble__member" in str(info.value).lower()
-            self.upstream[Model, {"model_id": 1}]
-            self.upstream[Model, {"model_id": 2}]
-            seen.append(sorted(self.upstream[Architecture, {}].keys(), key=lambda k: k["arch_id"]))
-            seen.append(len(self.upstream[Model.Layer, {}]))
-            self.insert1(key)
-            self.Member.insert([{**key, "model_id": 1}, {**key, "model_id": 2}])
-
-    _run(Ensemble, {"params_id": 1})
-    assert seen == [[{"arch_id": 1}, {"arch_id": 2}], 8]
-
-
-def test_tripartite_phases(schema_by_backend):
-    """Each run of make_fetch fixes its references again; make_compute reads nothing; make_insert may fix more."""
-    schema = schema_by_backend
-    Architecture, Model, Params = _model_tables(schema)
-    events = []
-
-    @schema
-    class Fit(dj.Compute):
-        definition = """
-        -> Params
-        ---
-        -> Model
-        layers : int32
-        """
-
-        class Extra(dj.Part):
-            definition = """
-            -> master
-            -> Model
-            """
-
-        def make_fetch(self, key):
-            params = self.upstream[Params].fetch1()
-            try:
-                self.upstream[Architecture, {}]
-                events.append(("readable", id(self.upstream)))
-            except DataJointError:
-                events.append(("unfixed", id(self.upstream)))
-            model = self.upstream[Model, params].fetch1()
-            weights = self.upstream[Model.Layer, model].to_arrays("weights")
-            return model["model_id"], self.upstream[Architecture, model].fetch1("layers"), weights.tolist()
-
-        def make_compute(self, key, model_id, layers, weights):
-            with pytest.raises(DataJointError, match="make_compute"):
-                self.upstream[Params]
-            events.append(("compute", None))
-            return model_id, layers
-
-        def make_insert(self, key, model_id, layers):
-            # still readable: the second make_fetch fixed it
-            assert self.upstream[Architecture, {}].fetch1("layers") == layers
-            assert len(self.upstream[Model.Layer, {"model_id": model_id}]) > 0
-            other = self.upstream[Model, {"model_id": 2}].fetch1("model_id")  # make_insert fixes another one
-            events.append(("insert", id(self.upstream)))
-            self.insert1({**key, "model_id": model_id, "layers": layers})
-            self.Extra.insert1({**key, "model_id": other})
-
-    _run(Fit, {"params_id": 1})
-    kinds = [kind for kind, _ in events]
-    assert kinds == ["unfixed", "compute", "unfixed", "insert"]
-    assert len({uid for kind, uid in events if kind != "compute"}) == 1
-    assert (Fit & {"params_id": 1}).fetch1("layers") == 3
-    assert (Fit.Extra & {"params_id": 1}).fetch1("model_id") == 2
-
-
-def test_tripartite_referenced_row_deleted_between_runs(schema_by_backend, db_creds_by_backend):
-    """A row fixed in the first make_fetch and deleted before the second makes the second raise: an error job."""
-    schema = schema_by_backend
-    Architecture, Model, Params = _model_tables(schema)
-    other = _other_session(db_creds_by_backend)
-    layer, model = Model.Layer.full_table_name, Model.full_table_name
+    model = Model.full_table_name
 
     @schema
     class Fit(dj.Compute):
@@ -603,12 +458,11 @@ def test_tripartite_referenced_row_deleted_between_runs(schema_by_backend, db_cr
         """
 
         def make_fetch(self, key):
-            params = self.upstream[Params].fetch1()
-            return (self.upstream[Model, params].fetch1("model_id"),)
+            choice = self.upstream[Params, key].fetch1("model_choice")
+            return (self.upstream[Model, {**key, "model_id": choice}].fetch1("model_id"),)
 
         def make_compute(self, key, model_id):
             # another session deletes the model while the job computes outside the transaction
-            other.query(f"DELETE FROM {layer} WHERE model_id = %s", args=(model_id,))
             other.query(f"DELETE FROM {model} WHERE model_id = %s", args=(model_id,))
             return (model_id,)
 
@@ -616,12 +470,11 @@ def test_tripartite_referenced_row_deleted_between_runs(schema_by_backend, db_cr
             self.insert1({**key, "model_id": model_id})
 
     try:
-        Fit.populate({"params_id": 1}, reserve_jobs=True, suppress_errors=True)
+        Fit.populate(reserve_jobs=True, suppress_errors=True)
     finally:
         other.close()
     assert len(Fit()) == 0
-    errors = Fit.jobs.errors.to_dicts()
-    assert len(errors) == 1 and "UpstreamKeyError" in errors[0]["error_message"]
+    assert len(Fit.jobs.errors) == 1
 
 
 # --- a parent row that vanished --------------------------------------------------
@@ -661,7 +514,7 @@ def test_vanished_parent_skips_the_key(schema_by_backend, db_creds_by_backend, r
             if key["subject_id"] == 1:
                 other.query(f"DELETE FROM {subject} WHERE subject_id = %s", args=(1,))  # committed at once
             if reads_upstream:
-                self.upstream[Subject].to_dicts()
+                self.upstream[Subject, key].to_dicts()
             self.insert1(key)
 
     try:
@@ -733,8 +586,11 @@ def test_failed_make_with_its_parents_present_records_an_error(schema_by_backend
     assert len(Summary.jobs.errors) == 1
 
 
+# --- key values --------------------------------------------------------------------
+
+
 def test_backslash_key_is_made(schema_by_backend):
-    """A key whose value holds a backslash or a quote is made, on both backends."""
+    """A key whose value holds a backslash or a quote reads its row, on both backends."""
     schema = schema_by_backend
 
     @schema
@@ -753,8 +609,9 @@ def test_backslash_key_is_made(schema_by_backend):
         """
 
         def make(self, key):
-            self.upstream[Item]  # builds self.upstream for the key
-            self.insert1({**key, "n": len(Item())})
+            # the oracle is the dict restriction itself, which the keyed read compiles to
+            assert _rows(self.upstream[Item, key]) == _rows(Item & key)
+            self.insert1({**key, "n": len(self.upstream[Item, key])})
 
     Derived.populate(suppress_errors=False)
     assert sorted(row["name"] for row in Derived.to_dicts()) == sorted(["plain", "back\\slash", "it's"])
@@ -782,180 +639,8 @@ def test_uuid_key_is_made(schema_by_backend, db_creds_by_backend):
         """
 
         def make(self, key):
-            self.insert1({**key, "n": len(self.upstream[Topic])})
+            self.insert1({**key, "n": len(self.upstream[Topic, key])})
 
     Words.populate(suppress_errors=False)
-    assert len(Words()) == 2
+    assert set(Words.to_arrays("n")) == {1}
     assert Words.progress() == (0, 2)
-
-
-# --- keys and table forms --------------------------------------------------------
-
-
-def test_complete_key_restricts_by_its_declared_key(schema_by_backend):
-    """A fetched row as the key restricts by the declared key only, not by other attributes it shares with X."""
-    schema = schema_by_backend
-    seen = {}
-
-    @schema
-    class Arch(dj.Lookup):
-        definition = """
-        arch_id : int32
-        ---
-        label : varchar(16)
-        """
-        contents = [(1, "conv"), (2, "dense")]
-
-    @schema
-    class Model(dj.Lookup):
-        definition = """
-        model_id : int32
-        ---
-        -> Arch
-        label : varchar(16)    # the same name as Arch.label, another meaning
-        """
-        contents = [(1, 1, "small")]
-
-    @schema
-    class Params(dj.Lookup):
-        definition = """
-        params_id : int32
-        ---
-        model_id : int32
-        label : varchar(16)
-        """
-        contents = [(1, 1, "first")]
-
-    @schema
-    class Fit(dj.Compute):
-        definition = """
-        -> Params
-        ---
-        -> Model
-        """
-
-        def make(self, key):
-            params = self.upstream[Params].fetch1()
-            model = self.upstream[Model, params].fetch1()  # params.label differs from model.label
-            seen["arch"] = self.upstream[Arch, model].fetch1("label")  # model.label differs from arch.label
-            seen["search"] = len(self.upstream[Arch, {"label": "small"}])  # not complete: label restricts
-            with pytest.raises(UpstreamKeyError) as info:
-                self.upstream[Arch, {"arch_id": 2, "label": "conv"}]  # arch 2 is not readable
-            seen["message"] = str(info.value)
-            self.insert1({**key, "model_id": model["model_id"]})
-
-    _run(Fit)
-    assert seen["arch"] == "conv"
-    assert seen["search"] == 0
-    assert "'arch_id': 2" in seen["message"] and "label" not in seen["message"]
-
-
-def test_null_in_a_unique_index_is_not_a_complete_key(schema_by_backend):
-    """A unique index admits several NULL rows: a key giving None for it is a search, not a declared key."""
-    schema = schema_by_backend
-    seen = {}
-
-    @schema
-    class Model(dj.Lookup):
-        definition = """
-        model_id : int32
-        ---
-        tag = null : varchar(8)
-        unique index (tag)
-        """
-        contents = [(1, None), (2, None), (3, "big")]
-
-    @schema
-    class Params(dj.Lookup):
-        definition = """
-        params_id : int32
-        ---
-        tag = null : varchar(8)
-        unique index (tag)
-        """
-        contents = [(1, None)]
-
-    @schema
-    class Fit(dj.Compute):
-        definition = """
-        -> Params
-        ---
-        -> Model
-        """
-
-        def make(self, key):
-            with pytest.raises(DataJointError, match="has not fixed") as info:
-                self.upstream[Model, {"tag": None}]
-            seen["refusal"] = type(info.value)
-            # not a declared key of Params either: an ordinary restriction, which raises no UpstreamKeyError
-            seen["params"] = len(self.upstream[Params, {"tag": None}])
-            model = self.upstream[Model, {"tag": "big"}].fetch1()
-            self.insert1({**key, "model_id": model["model_id"]})
-
-    _run(Fit)
-    assert seen["refusal"] is DataJointError
-    assert "params" in seen
-    assert Fit.fetch1("model_id") == 3
-
-
-def test_restricted_table_is_refused(schema_by_backend):
-    """self.upstream takes a table without restrictions; restricting what it returns is the way to narrow it."""
-    schema = schema_by_backend
-    Architecture, Model, Params = _model_tables(schema)
-    seen = {}
-
-    @schema
-    class Fit(dj.Compute):
-        definition = """
-        -> Params
-        ---
-        -> Model
-        """
-
-        def make(self, key):
-            for form in (Params & "params_id > 100", Params().proj(), Params & {"params_id": key["params_id"]}):
-                with pytest.raises(DataJointError):
-                    self.upstream[form]
-            with pytest.raises(DataJointError, match="without restrictions"):
-                self.upstream[Params & "params_id > 100", {}]
-            seen["narrowed"] = len(self.upstream[Params] & "params_id > 100")
-            seen["instance"] = len(self.upstream[Params()])
-            model = self.upstream[Model, {"model_id": 1}].fetch1()
-            self.insert1({**key, "model_id": model["model_id"]})
-
-    _run(Fit, {"params_id": 1})
-    assert seen == {"narrowed": 0, "instance": 1}
-
-
-def test_stored_upstream_closes(schema_by_backend):
-    """A stored reference to self.upstream reads nothing in make_compute or after make() returns."""
-    schema = schema_by_backend
-    Architecture, Model, Params = _model_tables(schema)
-    stash, seen = [], {}
-
-    @schema
-    class Fit(dj.Compute):
-        definition = """
-        -> Params
-        ---
-        -> Model
-        """
-
-        def make_fetch(self, key):
-            stash.append(self.upstream)
-            return (self.upstream[Params].fetch1("model_id"),)
-
-        def make_compute(self, key, model_id):
-            with pytest.raises(DataJointError, match="make_compute") as info:
-                stash[0][Params].fetch1()
-            seen["compute"] = str(info.value)
-            return (model_id,)
-
-        def make_insert(self, key, model_id):
-            seen["insert"] = stash[-1][Params].fetch1("model_id")  # readable again
-            self.insert1({**key, "model_id": model_id})
-
-    _run(Fit, {"params_id": 1})
-    assert seen["insert"] == 1 and "make_compute" in seen["compute"]
-    with pytest.raises(DataJointError, match="has ended"):
-        stash[0][Params]

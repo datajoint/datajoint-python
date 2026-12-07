@@ -1,33 +1,31 @@
 """
-``self.upstream``: the rows a ``make()`` call may read.
+``self.upstream``: the tables a table's ``make()`` reads from, and keyed reads of them.
 
-``make(key)`` reads from the upstream cone of the whole row it inserts. Part of
-that cone is known before ``make()`` runs: ``U(S_k)``, the rows the new row
-references through its primary key, and everything they depend on. The rest
-comes from the *made references*, the rows the new row and its parts reference
-through other foreign keys, whose values ``make()`` chooses.
+The upstream cone of a table ``T`` holds every table upstream of ``T`` or of any
+of its parts through any foreign key, primary or secondary, followed
+transitively, together with the whole group (master and parts) of every master
+in it and what is upstream of those. ``T`` and its parts are not in the cone.
 
-At each point of a call, ``make()`` may read the *readable set*
-``R = U(S_k) ∪ U(a1) ∪ U(a2) ∪ …``, where ``a1, a2, …`` are the rows of the
-made references fixed so far. ``self.upstream[X]`` reads the rows of ``X`` in
-``U(S_k)``; ``self.upstream[X, key]`` reads the rows of ``X`` in ``R`` that
-match ``key``, and, when ``X`` is the target of a made reference and ``key``
-gives a declared key of ``X``, fixes that reference first: it reads the row from
-the whole table and adds the rows it depends on to ``R``.
+``self.upstream[X]`` is the table ``X`` of the cone, without restriction.
+``self.upstream[X, key]`` is ``X`` restricted to the rows that ``key`` reaches
+along the foreign-key paths from ``T`` or one of its parts to ``X``.
 """
 
 from __future__ import annotations
 
 import collections.abc
 import inspect
-import logging
-from dataclasses import dataclass
+import re
 
-from .diagram import Diagram, _load_graph, _schema_of, _traversal_schema
-from .errors import DataJointError, UpstreamKeyError
-from .expand import node_set
+import networkx as nx
 
-logger = logging.getLogger(__name__.split(".")[0])
+from .diagram import Diagram, _load_graph, _schema_of, _seed_term, _traversal_schema
+from .errors import DataJointError
+from .expand import step_up
+from .table import lookup_class_name
+from .utils import to_camel_case
+
+_ATTRIBUTE = re.compile(r"[a-z_][a-z0-9_]*")
 
 
 class KeyVanished(Exception):
@@ -39,306 +37,244 @@ class KeyVanished(Exception):
     """
 
 
-@dataclass(frozen=True)
-class MadeReference:
-    """
-    A foreign key of the table or of one of its parts outside the primary key's parents.
-
-    Parameters
-    ----------
-    child : str
-        The referencing table: the table itself or one of its parts.
-    parent : str
-        The referenced table.
-    attr_map : tuple of (str, str)
-        Each attribute of the child, paired with the parent attribute it references.
-    """
-
-    child: str
-    parent: str
-    attr_map: tuple
-
-    def describe(self, adapter) -> str:
-        attributes = ", ".join(c if c == p else f"{c} -> {p}" for c, p in self.attr_map)
-        return f"{_short(self.child, adapter)} -> {_short(self.parent, adapter)} ({attributes})"
-
-
-def _short(full_table_name: str, adapter) -> str:
-    """A table name without quotes, as ``schema.table``."""
-    schema, table = adapter.split_full_table_name(full_table_name)
-    return f"{schema}.{table}"
-
-
 class Upstream(Diagram):
     """
-    The rows a ``make(key)`` call may read: ``self.upstream``.
+    The upstream cone of a table: ``self.upstream``.
 
-    As a diagram, it holds the readable set ``R``: ``U(S_k)``, the rows that the
-    new row references through its primary key, one for each foreign key in the
-    primary key, and every row they depend on, including the parts of every
-    ancestor master and the tables reached through them; and the rows that each
-    made reference fixed so far depends on. It is built as one upward expansion
-    with one seed for each of those rows.
+    As a diagram, it holds every table of the cone, each without restriction.
+    The cone does not depend on any key, so ``self.upstream`` works inside and
+    outside ``make()`` alike.
 
-    ``self.upstream[X]`` returns ``X`` restricted to its rows in ``U(S_k)``,
-    which do not change during the call. ``self.upstream[X, key]`` returns
-    ``X`` restricted to its rows in ``R`` that match ``key``, a dict. Both are
-    query expressions: every fetch method and every query operator works on
-    them.
-
-    A key is *complete* for ``X`` when it gives a value other than None for
-    every attribute of a declared key of ``X``: its primary key or a declared
-    unique index. A complete key selects at most one row, and restricts ``X``
-    by the attributes of that declared key alone, so a fetched row from another
-    table can serve as the key even when it shares other attribute names with
-    ``X``. With a complete key, ``self.upstream[X, key]`` reads the database
-    when it is called, and raises :class:`~datajoint.errors.UpstreamKeyError`
-    when no row matches. Any other key restricts ``X`` by every attribute it
-    shares with ``X``, as a dict restriction does.
-    When ``X`` is the target of a made reference, a complete key fixes it: the
-    row is read from the whole table ``X``, and the rows it depends on join
-    ``R`` for the rest of the call. Store that row in the made reference.
-
-    Both forms raise ``DataJointError`` for the table ``make()`` fills and its
-    parts, for a table reachable only through made references not fixed yet,
-    and for any other table outside the rows they read.
+    ``self.upstream[X]`` returns ``X`` without restriction.
+    ``self.upstream[X, key]`` returns ``X`` restricted to the rows that ``key``
+    reaches along the foreign-key paths from the table or one of its parts to
+    ``X``; ``self.upstream[X, key, via]`` chooses among several such paths.
+    ``X`` is a table class, a table without restriction, or the name of an
+    attribute, which stands for the one table of the cone that declares it.
     """
 
-    def __init__(self, table, key) -> None:
+    def __init__(self, table) -> None:
         connection = table.connection
-        self._owner = table  # the table whose make() call this serves
-        self._target = table.full_table_name
-        self._key = dict(key)
-        self._fixed: list = []  # (table, primary key) of each row a made reference was fixed to
         module = inspect.getmodule(type(table))
-        context = dict(vars(module)) if module is not None else {}
-        self._init_empty(connection, context)
-        adapter = connection.adapter
-        # Every table the row and its parts can reference is upstream of the table's schema.
-        _load_graph(connection, {_schema_of(self._target, adapter)}, "up")
+        self._init_empty(connection, dict(vars(module)) if module is not None else {})
+        self._target = table.full_table_name
+        _load_graph(connection, {_schema_of(self._target, connection.adapter)}, "up")
         schema = _traversal_schema(connection)
-        group = schema.whole_group(self._target) if self._target in schema.tables else (self._target,)
-        self._own = frozenset(group)
-        self._parents = []  # (parent, parent key) for each foreign key in the primary key
-        made = []
-        for child in group:
-            for parent, props in connection.dependencies.parents(child):
-                if child == self._target and props["primary"]:
-                    parent_key = {p: self._key[c] for c, p in props["attr_map"].items() if c in self._key}
-                    self._parents.append((parent, parent_key))
-                elif parent not in self._own:
-                    made.append(MadeReference(child, parent, tuple(props["attr_map"].items())))
-        self._made = tuple(made)
-        self._build()
-        self._base = dict(self._restrictions)  # U(S_k): what self.upstream[X] reads
+        self._schema = schema
+        own = schema.whole_group(self._target) if self._target in schema.tables else (self._target,)
+        self._own = frozenset(own)
+        cone, frontier = set(), list(own)
+        while frontier:
+            for fk in schema.fks_of(frontier.pop()):
+                for member in schema.whole_group(fk.parent):
+                    if member not in cone and member not in self._own:
+                        cone.add(member)
+                        frontier.append(member)
+        self._restrictions = {name: True for name in sorted(cone)}
+        self._expanded_nodes = set(cone)
+        self._closed_up = True
+        self._down_reason = "it is self.upstream, which holds the tables upstream of a table"
 
-    # --- building ------------------------------------------------------------------
+    # --- naming --------------------------------------------------------------------
 
-    def _build(self) -> None:
-        """Expand upward from the primary key's parent rows and the rows fixed so far, in one plan."""
+    def _label(self, name: str) -> str:
+        """The class name of a table: from the context when it resolves, else from the table name."""
+        found = lookup_class_name(name, self.context)
+        if found:
+            return found
+        table = self._connection.adapter.split_full_table_name(name)[1]
+        return ".".join(to_camel_case(p) for p in table.lstrip("#_~").split("__"))
+
+    def _table(self, item) -> tuple:
+        """The full name of the table of the cone that ``item`` names, and an instance of it."""
+        from .table import FreeTable, Table
+
+        if isinstance(item, str) and _ATTRIBUTE.fullmatch(item):
+            name, table = self._origin(item), None
+        else:
+            if isinstance(item, Table) and (item.restriction or item._top is not None):
+                raise DataJointError(
+                    "self.upstream takes a table without restrictions: restrict what it returns instead, "
+                    "as in self.upstream[X] & condition."
+                )
+            name, table = self._resolve_table(item, self._connection.dependencies.nodes())
+        if name in self._own:
+            raise DataJointError(
+                f"self.upstream: {self._label(name)} belongs to {self._label(self._target)}, the table itself "
+                f"or one of its parts. make() writes them; self.upstream holds only the tables upstream of them."
+            )
+        if name not in self._restrictions:
+            raise DataJointError(
+                f"self.upstream: {self._label(name)} is not upstream of {self._label(self._target)}: "
+                f"no foreign key of {self._label(self._target)} or of its parts leads to it."
+            )
+        return name, table if table is not None else FreeTable(self._connection, name)
+
+    def _origin(self, attribute: str) -> str:
+        """The one table of the cone that declares ``attribute`` itself, not through a foreign key."""
         from .table import FreeTable
 
-        seeds = [(parent, parent_key) for parent, parent_key in self._parents] + list(self._fixed)
-        seed = Diagram.__new__(Diagram)
-        seed._init_empty(self._connection, self.context)
-        seed._closed_down = seed._closed_up = True  # no rows
-        for name, restriction in seeds:
-            seed = seed + Diagram(FreeTable(self._connection, name) & restriction, context=self.context)
-        expanded = Diagram.expand(seed, "up")
-        context = self.context
-        self._copy_from(expanded)
-        self.context = context
-        self._up_reason = "it is self.upstream, which holds only what make() may read"
+        found = []
+        for name in self._restrictions:
+            inherited = {a for fk in self._schema.fks_of(name) for a in fk.attributes}
+            if attribute not in inherited and attribute in FreeTable(self._connection, name).heading.names:
+                found.append(name)
+        if len(found) != 1:
+            where = f"upstream of {self._label(self._target)}"
+            if not found:
+                raise DataJointError(f"self.upstream[{attribute!r}]: no table {where} declares the attribute.")
+            raise DataJointError(
+                f"self.upstream[{attribute!r}]: several tables {where} declare the attribute: "
+                f"{', '.join(self._label(n) for n in found)}. Name the table instead."
+            )
+        return found[0]
 
-    def _reset(self) -> None:
-        """
-        Forget the made references fixed so far: ``R`` is ``U(S_k)`` again.
-
-        A tripartite ``make()`` runs ``make_fetch`` again inside the transaction;
-        that run fixes its made references again before it reads above them.
-        """
-        if self._fixed:
-            self._fixed = []
-            self._build()
+    def _describe(self, route) -> str:
+        """A path of foreign keys, as ``T -> Session [pre_session -> session_id] -> Animal``."""
+        steps = [self._label(route[0].child)]
+        for fk in route:
+            renamed = ", ".join(f"{c} -> {p}" for c, p in fk.attr_map if c != p)
+            steps.append(f"{self._label(fk.parent)}" + (f" [{renamed}]" if renamed else ""))
+        return " -> ".join(steps)
 
     # --- reading -------------------------------------------------------------------
 
-    def _name(self, key) -> tuple:
-        """The full table name ``key`` names, among every loaded table, and an instance of its class."""
-        from .table import Table
-
-        if isinstance(key, Table) and (key.restriction or key._top is not None):
-            raise DataJointError(
-                "self.upstream takes a table without restrictions: restrict what it returns instead, "
-                "as in self.upstream[X] & condition."
-            )
-        return self._resolve_table(key, self._connection.dependencies.nodes())
-
-    def _check_open(self) -> None:
-        """Raise unless the ``make()`` call that built this object is running and may read."""
-        owner = self._owner
-        if owner._upstream is not self:
-            raise DataJointError(
-                "This self.upstream belongs to a make() call that has ended. "
-                "Read self.upstream inside the make() call that uses it."
-            )
-        if owner._upstream_phase == "compute":
-            raise DataJointError(
-                "self.upstream is not available in make_compute(): make_compute reads nothing from the "
-                "database. Read what it needs in make_fetch() with self.upstream and return it."
-            )
-
-    def _unfixed_through(self, full_name: str) -> list:
-        """The made references through which ``full_name`` can be reached upward."""
-        schema = _traversal_schema(self._connection)
-        through = []
-        for ref in self._made:
-            if ref.parent in schema.tables and full_name in node_set(schema, {ref.parent}, "up", "cascade", None):
-                through.append(ref)
-        return through
-
-    def _refuse(self, full_name: str, operation: str):
-        """Raise the error for a table that ``self.upstream`` does not serve."""
-        adapter = self._connection.adapter
-        name = _short(full_name, adapter)
-        target = _short(self._target, adapter)
-        if full_name in self._own:
-            raise DataJointError(
-                f"{operation}: {name} is the table that make() fills, or one of its parts. "
-                f"make() writes {target} and its parts and reads nothing from them."
-            )
-        if full_name in self._restrictions:
-            # readable through a fixed made reference, but not in U(S_k)
-            raise DataJointError(
-                f"{operation}: {name} is readable only through a made reference that make() fixed. "
-                f"self.upstream[X] reads the rows that the key's parents depend on; read the rows "
-                f"of {name} that a fixed reference depends on with self.upstream[{name}, key], "
-                f"where key is a dict such as the fixed row."
-            )
-        through = self._unfixed_through(full_name)
-        if through:
-            references = "; ".join(ref.describe(adapter) for ref in through)
-            parents = sorted({_short(ref.parent, adapter) for ref in through})
-            raise DataJointError(
-                f"{operation}: {name} is reachable only through made references whose values "
-                f"make() has not fixed yet: {references}. A made reference is a foreign key of "
-                f"{target} or of one of its parts outside its primary key, and make() chooses its "
-                f"value. Fix the reference first with self.upstream[Y, key], where Y is the "
-                f"referenced table ({', '.join(parents)}) and key gives the values of its declared "
-                f"primary key or of a declared unique index: it reads that one row and adds the rows "
-                f"it depends on to what make() may read. Store the fetched row as the reference's value."
-            )
-        raise DataJointError(
-            f"{operation}: {name} is not upstream of the row that make() inserts into {target}. "
-            f"self.upstream holds the rows that the key's parents depend on, and those of the "
-            f"made references fixed so far with self.upstream[Y, key]."
-        )
-
-    def _instance(self, full_name: str, table):
-        """An instance of the table, without restrictions."""
-        if table is None:
-            from .table import FreeTable
-
-            table = FreeTable(self._connection, full_name)
-        return table
-
-    @staticmethod
-    def _declared_key(table, key) -> dict | None:
-        """
-        The values ``key`` gives for a declared key of ``table``, or None if it gives none completely.
-
-        A declared key is the primary key or a declared unique index. Every one of
-        its attributes must be in ``key`` with a value other than None: a unique
-        index admits any number of rows whose values are NULL.
-        """
-        declared = [tuple(table.primary_key)] + [
-            tuple(columns) for columns, index in (table.heading.indexes or {}).items() if index["unique"]
-        ]
-        for columns in declared:
-            if all(c in key and key[c] is not None for c in columns):
-                return {c: key[c] for c in columns}
-        return None
-
     def __getitem__(self, item):
         """
-        Return the rows ``make()`` may read from a table.
+        Return a table of the cone, or its rows that a key reaches.
 
         Parameters
         ----------
-        item : table, or (table, key)
-            ``self.upstream[X]`` returns the rows of ``X`` in ``U(S_k)``.
-            ``self.upstream[X, key]`` returns the rows of ``X`` in ``R`` that
-            match ``key``, a dict; with a complete key for the target of a made
-            reference, it fixes that reference first.
+        item : X, (X, key), or (X, key, via)
+            ``X`` is a table class, a table without restriction, or an
+            attribute name, which stands for the one table of the cone that
+            declares that attribute itself. ``key`` is a dict, such as the
+            ``make()`` key, optionally extended with values of the table's
+            secondary foreign-key attributes or of a part's attributes.
+            ``via`` is a table of the cone that the path must pass through, an
+            attribute of the table or of a part that the path's first foreign
+            key must hold, or a tuple of them.
 
         Returns
         -------
         QueryExpression
-            ``X`` restricted to those rows.
+            ``X`` without restriction, or restricted to the rows that ``key``
+            reaches. It is evaluated lazily; an empty result raises nothing.
 
         Raises
         ------
-        UpstreamKeyError
-            If ``key`` is complete for ``X`` and selects no row.
         DataJointError
-            For the table ``make()`` fills and its parts, for a table reachable
-            only through made references not fixed yet, and for a table outside
-            ``self.upstream``.
+            For the table and its parts, for a table outside the cone, and for
+            a key that reaches ``X`` along no foreign-key path or along several.
         """
-        self._check_open()
-        if isinstance(item, tuple):
-            if len(item) != 2:
-                raise DataJointError(
-                    "self.upstream takes a table, self.upstream[X], or a table and a key, self.upstream[X, key]."
-                )
-            return self._read(*item)
-        full_name, table = self._name(item)
-        if full_name in self._own or full_name not in self._base:
-            self._refuse(full_name, f"self.upstream[{_short(full_name, self._connection.adapter)}]")
-        return self._restricted(full_name, table, restriction=self._base[full_name])
+        if not isinstance(item, tuple):
+            return self._table(item)[1]
+        if len(item) not in (2, 3):
+            raise DataJointError(
+                "self.upstream takes a table X, or X and a key, self.upstream[X, key], "
+                "or X, a key and a path choice, self.upstream[X, key, via]."
+            )
+        return self._read(*item)
 
-    def _read(self, item, key):
-        """``self.upstream[X, key]``: the rows of ``X`` in ``R`` that match ``key``."""
-        full_name, table = self._name(item)
-        adapter = self._connection.adapter
-        name = _short(full_name, adapter)
-        operation = f"self.upstream[{name}, key]"
-        if full_name in self._own:
-            self._refuse(full_name, operation)
+    def _read(self, item, key, via=()):
+        """``self.upstream[X, key, via]``: the rows of ``X`` that ``key`` reaches."""
+        name, table = self._table(item)
+        operation = f"self.upstream[{self._label(name)}, key]"
         if not isinstance(key, collections.abc.Mapping):
+            raise DataJointError(f"{operation}: key must be a dict of attribute values, not {type(key).__name__}.")
+        via_attributes, via_tables = set(), set()
+        for v in via if isinstance(via, tuple) else (via,):
+            if isinstance(v, str) and _ATTRIBUTE.fullmatch(v):
+                via_attributes.add(v)
+            else:
+                via_tables.add(self._table(v)[0])
+        schema = self._schema
+        # the tables of the cone from which X is upstream, X included
+        reach = ({name} | nx.descendants(self._connection.dependencies, name)) & set(self._restrictions)
+        # A path is identified by its last dict state (table, values) and the foreign keys after it.
+        # paths[t] maps each path that reaches t to (a route, for messages; the sets of via tables it passes).
+        paths: dict = collections.defaultdict(dict)
+        missing = []
+        for start in sorted(self._own):
+            for fk in schema.fks_of(start):
+                if fk.parent not in reach or not via_attributes <= set(fk.attributes):
+                    continue
+                lacking = [c for c in fk.attributes if key.get(c) is None]
+                if lacking:
+                    missing.append((fk, lacking))
+                    continue
+                state = frozenset((p, key[c]) for c, p in fk.attr_map)
+                passes = {frozenset({fk.parent} & via_tables)}
+                _add(paths[fk.parent], (fk.parent, state, ()), (fk,), passes)
+        # children before parents, so each table's paths are complete before they extend
+        for t in reversed(list(nx.topological_sort(self._connection.dependencies.subgraph(reach)))):
+            if t == name:
+                break
+            for (anchor, state, after), (route, passes) in paths[t].items():
+                values = dict(state)
+                for fk in schema.fks_of(t):
+                    if fk.parent not in reach:
+                        continue
+                    if not after and all(c in values for c in fk.attributes):
+                        sig = (fk.parent, frozenset((p, values[c]) for c, p in fk.attr_map), ())
+                    else:
+                        sig = (anchor, state, after + (fk,))
+                    _add(paths[fk.parent], sig, route + (fk,), {s | ({fk.parent} & via_tables) for s in passes})
+        found = [(sig, route) for sig, (route, passes) in paths[name].items() if frozenset(via_tables) in passes]
+        if not found:
+            raise DataJointError(self._no_path(operation, name, missing, via, reach))
+        if len(found) > 1:
+            listed = "; ".join(f"({i}) {self._describe(route)}" for i, (_, route) in enumerate(found, 1))
+            first = [set(route[0].attributes) for _, route in found]
+            example = sorted(first[0] - set.intersection(*first))
             raise DataJointError(
-                f"{operation}: key must be a dict of attribute values, such as a fetched row, " f"not {type(key).__name__}."
+                f"{operation}: key reaches {self._label(name)} along {len(found)} foreign-key paths: {listed}. "
+                f"Choose one with self.upstream[X, key, via], where via is a table the path passes through, "
+                f"or the attribute of {self._label(self._target)} or of its part that the path's first "
+                f"foreign key holds" + (f", such as {example[0]!r}." if example else ".")
             )
-        instance = self._instance(full_name, table)
-        declared = self._declared_key(instance, key)
-        complete = declared is not None
-        if declared is not None and any(ref.parent == full_name for ref in self._made):
-            self._fix(full_name, instance, declared, operation)
-        if full_name not in self._restrictions:
-            if complete or not any(ref.parent == full_name for ref in self._made):
-                self._refuse(full_name, operation)
-            raise DataJointError(
-                f"{operation}: {name} is the target of a made reference of {_short(self._target, adapter)} "
-                f"that make() has not fixed. Fix it with a key that gives the primary key of {name} or one "
-                f"of its declared unique indexes: a search by other attributes does not fix it, because its "
-                f"result would depend on rows the stored reference does not name."
-            )
-        result = self._restricted(full_name, table) & (declared if complete else dict(key))
-        if complete and not len(result):
-            raise UpstreamKeyError(f"{operation}: no row of {name} that make() may read matches {declared}.")
-        return result
+        (anchor, state, after), _ = found[0]
+        if not after:
+            return table & dict(state)
+        from .table import FreeTable
 
-    def _fix(self, full_name: str, instance, declared: dict, operation: str) -> None:
-        """Read the row of a made reference from the whole table, and add the rows it depends on to ``R``."""
-        name = _short(full_name, self._connection.adapter)
-        rows = (instance & declared).keys()
-        if not rows:
-            raise UpstreamKeyError(
-                f"{operation}: no row of {name} matches {declared}. "
-                f"A nullable made reference may store NULL instead, which records the miss."
+        term = _seed_term(FreeTable(self._connection, anchor) & dict(state))
+        for fk in after:
+            term = step_up(schema, fk.child, fk.attr_map, fk.parent, term, schema.is_nullable(fk))
+        return self._restricted(name, table, restriction=term)
+
+    def _no_path(self, operation, name, missing, via, reach) -> str:
+        """The message for a key that reaches ``name`` along no foreign-key path."""
+        target, label = self._label(self._target), self._label(name)
+        if not any(fk.parent in reach for start in self._own for fk in self._schema.fks_of(start)):
+            master = self._schema.whole_group(name)[0]
+            hint = (
+                f" Read the rows of {self._label(master)} that key reaches and restrict by them, as in "
+                f"self.upstream[{label}] & self.upstream[{self._label(master)}, key].proj()."
+                if master != name
+                else ""
             )
-        row = rows[0]  # a declared key with no NULL value selects one row
-        if full_name in self._restrictions and len(self._restricted(full_name) & row):
-            return  # already readable: R does not grow
-        self._fixed.append((full_name, row))
-        self._build()
+            return (
+                f"{operation}: no foreign-key path leads from {target} or its parts to {label}, which is "
+                f"upstream only through the group of an upstream master.{hint}"
+            )
+        message = f"{operation}: key reaches {label} along no foreign-key path"
+        if via:
+            message += " that the via argument allows"
+        if not missing:
+            return message + "."
+        needs = "; ".join(
+            f"{', '.join(lacking)} (for {self._label(fk.child)} -> {self._label(fk.parent)})" for fk, lacking in missing
+        )
+        return (
+            f"{message}. A path starts with a foreign key of {target} or of one of its parts whose attributes "
+            f"key gives in full; key would have to give one of: {needs}."
+        )
+
+
+def _add(paths: dict, sig: tuple, route: tuple, passes: set) -> None:
+    """Record a path under its identity; paths that share it are one path."""
+    if sig in paths:
+        paths[sig][1].update(passes)
+    else:
+        paths[sig] = (route, set(passes))

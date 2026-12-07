@@ -99,10 +99,9 @@ class AutoPopulate:
     jobs : Job
         Job table (``~~table_name``) for distributed processing.
     upstream : Diagram
-        The rows the current ``make(self, key)`` call may read (property).
-        Available only inside ``make()``; built lazily on first access and
-        memoized for the call. See the property docstring for
-        details.
+        The tables upstream of this table and of its parts (property), each
+        without restriction, with keyed reads that follow foreign-key paths.
+        See the property docstring for details.
 
     Notes
     -----
@@ -112,84 +111,68 @@ class AutoPopulate:
     _key_source = None
     _allow_insert = False
     _jobs = None
-    _upstream = None  # memoized upstream trace for the current make(); built lazily on first use
-    _upstream_key = None  # current make() key; not None iff executing inside make()
-    _upstream_phase = None  # the phase of a tripartite make(): "fetch", "compute", or "insert"
+    _upstream = None  # the upstream cone, built on first use of self.upstream
 
     @property
     def upstream(self):
         """
-        The rows the current ``make(self, key)`` call may read.
+        The tables upstream of this table and of its parts, for ``make()`` to read from.
 
-        ``make(key)`` reads from the upstream cone of the whole row it inserts.
-        ``self.upstream[T]`` returns ``T`` restricted to its rows in ``U(S_k)``:
-        the rows that the new row references through its primary key, one for
-        each foreign key in the primary key, and everything they depend on,
-        including the parts of every ancestor master and the tables reached
-        through those parts. These rows do not change during the call.
+        The cone holds every table upstream of this table or of any of its parts
+        through any foreign key, primary or secondary, followed transitively,
+        together with the whole group (master and parts) of every master in it
+        and what is upstream of those. This table and its parts are not in it.
+        The cone does not depend on a key, so ``self.upstream`` works inside and
+        outside ``make()``, in every phase of a tripartite ``make()``.
 
-        The *made references* are the foreign keys of this table and of its
-        parts outside the primary key: ``make()`` chooses their values.
-        ``self.upstream[T, key]`` returns the rows of ``T`` that ``make()`` may
-        read so far and that match ``key``, a dict such as a fetched row. When
-        ``T`` is the target of a made reference and ``key`` gives its primary
-        key or a declared unique index, the call fixes that reference: it reads
-        the row from the whole table ``T``, and the rows it depends on can be
-        read with ``self.upstream[X, key]`` for the rest of the call. Store that
-        row in the made reference.
+        ``self.upstream[X]`` returns the table ``X`` without restriction.
 
-        Both forms return a query expression: every fetch method (``fetch1``,
-        ``to_dicts``, ``to_arrays``, ``to_pandas``, ``keys``, ...) and every
-        query operator works on it. A key that gives a declared key of ``T`` and
-        matches no row raises :class:`~datajoint.errors.UpstreamKeyError`, a
-        subclass of ``DataJointError``; a nullable made reference may then store
-        NULL.
+        ``self.upstream[X, key]`` returns ``X`` restricted to the rows that
+        ``key`` reaches along the foreign-key paths from this table or one of
+        its parts to ``X``. ``key`` is a dict, typically the ``make()`` key,
+        optionally extended with values of this table's secondary foreign-key
+        attributes or of a part's attributes. A plain ``Animal & key`` matches
+        on shared attribute names only: when ``key`` holds the session alone
+        and the session references its animal through a secondary attribute,
+        it returns every animal. ``self.upstream[Animal, key]`` follows the
+        foreign keys and returns the session's animal.
 
-        ``self.upstream`` raises ``DataJointError`` for this table and its
-        parts, which ``make()`` writes; for a table reachable only through made
-        references not fixed yet; for any other table outside it; and in
-        ``make_compute`` of a tripartite ``make()``, which reads nothing from
-        the database.
+        When ``key`` reaches ``X`` along several distinct paths, such as two
+        references to the same table under different attribute names,
+        ``self.upstream[X, key, via]`` chooses one: ``via`` is a table that the
+        path passes through, an attribute of this table or of a part that the
+        path's first foreign key holds, or a tuple of them.
 
-        Reading via ``self.upstream`` is the recommended pattern for the
-        make() reproducibility contract. See
-        :doc:`reference/specs/autopopulate` for the contract.
+        ``X`` is a table class, a table without restriction, or the name of an
+        attribute, which stands for the one table of the cone that declares it
+        itself rather than through a foreign key.
+
+        Every form returns a query expression, evaluated lazily: every fetch
+        method and query operator works on it, and an empty result raises
+        nothing.
 
         Raises
         ------
         DataJointError
-            If accessed outside ``make()`` execution, or in ``make_compute``.
+            For this table and its parts, which ``make()`` writes; for a table
+            outside the cone; and for a key that reaches ``X`` along no
+            foreign-key path, or along several without ``via``.
 
         Examples
         --------
         ::
 
             def make(self, key):
-                date = self.upstream[Session].fetch1("session_date")
-                traces = self.upstream[ExtractTraces].to_arrays("trace")
-                params = self.upstream[Params].fetch1()
-                model = self.upstream[Model, params].fetch1()  # fixes the made reference to Model
-                weights = self.upstream[Model.Layer, model].to_arrays("weights")  # every layer of the model
-                self.insert1({**key, "model_id": model["model_id"], "summary": compute(traces, date, weights)})
+                date = self.upstream[Session, key].fetch1("session_date")
+                species = self.upstream[Animal, key].fetch1("species")  # through Session's reference
+                before = self.upstream[Session, key, "pre_session"].fetch1("session_date")
+                rig = self.upstream["rig_name", key].fetch1("rig_name")  # the table that declares rig_name
+                self.insert1({**key, "summary": summarize(date, species, before, rig)})
         """
-        if self._upstream_key is None:
-            raise DataJointError(
-                "self.upstream is only available inside make(). Outside make(), trace a "
-                "restricted table explicitly: (Parent & key).trace()."
-            )
-        if self._upstream_phase == "compute":
-            raise DataJointError(
-                "self.upstream is not available in make_compute(): make_compute reads nothing from the "
-                "database. Read what it needs in make_fetch() with self.upstream and return it, so that "
-                "the values reach make_compute() and the check after the second make_fetch() covers them."
-            )
         if self._upstream is None:
-            # Build the diagram lazily on first access and memoize it for this
-            # make() call, so make() calls that never read self.upstream pay
-            # nothing. See #1493.
             from .upstream import Upstream
 
-            self._upstream = Upstream(self, self._upstream_key)
+            self._upstream = Upstream(self)
         return self._upstream
 
     class _JobsDescriptor:
@@ -783,12 +766,6 @@ class AutoPopulate:
         logger.jobs(f"Making {key} -> {self.full_table_name}")
         self.__class__._allow_insert = True
 
-        # Record the key for a lazily-constructed upstream view. The trace is
-        # built on first `self.upstream` access (see the `upstream` property),
-        # so make() calls that never read upstream pay nothing. See #1493.
-        self._upstream_key = dict(key)
-        self._upstream = None
-
         # Rows this make() writes into Entry tables that carry no foreign key back
         # here -- the fan-out ingestion pattern -- record the ingesting table and
         # key, which is what makes such a row traceable without one.
@@ -802,28 +779,21 @@ class AutoPopulate:
                 make(dict(key), **(make_kwargs or {}))
             else:
                 # tripartite make - transaction is delayed until the final stage
-                self._upstream_phase = "fetch"
                 gen = make(dict(key), **(make_kwargs or {}))
                 fetched_data = next(gen)
                 fetch_hash = deepdiff.DeepHash(fetched_data, ignore_iterable_order=False)[fetched_data]
-                self._upstream_phase = "compute"  # make_compute reads nothing from the database
                 computed_result = next(gen)  # perform the computation
                 # fetch and insert inside a transaction
                 self.connection.start_transaction()
                 vanished = self._vanished_parent(key)
                 if vanished is not None:
                     raise KeyVanished(vanished)
-                self._upstream_phase = "fetch"
-                if self._upstream is not None:
-                    # make_fetch runs again: it fixes its made references again before reading above them
-                    self._upstream._reset()
                 gen = make(dict(key), **(make_kwargs or {}))  # restart make
                 fetched_data = next(gen)
                 if (
                     fetch_hash != deepdiff.DeepHash(fetched_data, ignore_iterable_order=False)[fetched_data]
                 ):  # raise error if fetched data has changed
                     raise DataJointError("Referential integrity failed! The `make_fetch` data has changed")
-                self._upstream_phase = "insert"  # continues from what the second make_fetch fixed
                 gen.send(computed_result)  # insert
 
         except KeyVanished as error:
@@ -885,14 +855,6 @@ class AutoPopulate:
         finally:
             provenance.reset_ingesting(prov_token)
             self.__class__._allow_insert = False
-            # Clear the per-make() upstream state: `_upstream = None` invalidates
-            # the memoized Diagram; `_upstream_key = None` restores the "outside
-            # make()" state so subsequent `self.upstream` access raises a clear
-            # error via the property guard rather than silently returning a stale
-            # trace from the previous call.
-            self._upstream = None
-            self._upstream_key = None
-            self._upstream_phase = None
 
     def _vanished_parent(self, key: dict[str, Any]) -> str | None:
         """
