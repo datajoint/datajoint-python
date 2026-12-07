@@ -153,10 +153,24 @@ class AutoPopulate:
         ``post_session`` both referencing ``Session``, give the union of both
         rows when ``key`` holds both. To read one, pass a key with only the
         attributes of that reference, as in
-        ``self.upstream[Session, {"pre_session": key["pre_session"]}]``. This is
-        the only case where "the rows for this key" can mean two different
-        things in practice: any other route to a table adds only rows that the
-        row's lineage really depends on.
+        ``self.upstream[Session, {"pre_session": key["pre_session"]}]``.
+
+        The same happens whenever two references that ``key`` gives reach one
+        table by routes that do not carry the same attribute values: two
+        references to that table; a renamed reference to a table that another
+        reference also reaches, as with ``-> Session`` beside
+        ``-> Subject.proj(control_id="subject_id")``, where the read of
+        ``Subject`` holds the session's subject and the control; and a direct
+        reference beside a route through a secondary reference, as with
+        ``-> Rig`` beside ``-> Session`` when the session references its own
+        rig and ``key`` holds the chosen ``rig_id``. Every row of such a read
+        is in the row's lineage, and a key narrowed to the attributes of one
+        reference reads that one: ``{"control_id": key["control_id"]}`` for the
+        control, ``{"rig_id": key["rig_id"]}`` for the chosen rig. Routes that
+        carry the same attribute values through primary keys, such as a
+        diamond, reach the same rows. When a table above this one references a
+        table twice, no narrowed key separates the two references: restrict
+        the result by a value already read.
 
         ``X`` is a table class, a table without restriction, or the name of an
         attribute, which stands for the one table of the cone that declares it

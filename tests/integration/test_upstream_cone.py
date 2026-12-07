@@ -284,6 +284,64 @@ def test_key_extended_with_secondary_references(schema_by_backend):
     expansion = _expansion(Session & {"session_id": 10}, Rig & {"rig_id": 2})
     assert _rows(upstream[Rig, key]) == _rows(oracle) == _rows(expansion[Rig])
     assert len(upstream[Rig, key]) == 2
+    # a key narrowed to one reference reads one rig: the chosen rig, or the session's
+    chosen = {"rig_id": 2}
+    assert _rows(upstream[Rig, chosen]) == _rows(Rig & {"rig_id": 2}) == _rows(_expansion(Rig & chosen)[Rig])
+    upstream[Rig, chosen].fetch1()
+    own = {"session_id": 10}
+    session_rig = Rig & (Session & own).proj("rig_id")
+    assert _rows(upstream[Rig, own]) == _rows(session_rig) == _rows(_expansion(Session & own)[Rig])
+    assert upstream[Rig, own].fetch1("rig_id") == 1
+
+
+def test_renamed_reference_to_an_ancestor(schema_by_backend):
+    """-> Session beside a renamed -> Subject: the full key reads two subjects; a narrowed key one."""
+    schema = schema_by_backend
+
+    @schema
+    class Subject(dj.Lookup):
+        definition = """
+        subject_id : int32
+        ---
+        subject_name : varchar(8)
+        """
+        contents = [(1, "a"), (2, "b"), (3, "c")]
+
+    @schema
+    class Session(dj.Lookup):
+        definition = """
+        -> Subject
+        session_id : int32
+        """
+        contents = [(1, 1), (2, 1)]
+
+    @schema
+    class Comparison(dj.Compute):
+        definition = """
+        -> Session
+        -> Subject.proj(control_id='subject_id')
+        """
+
+        def make(self, key):  # pragma: no cover - this test reads self.upstream directly
+            raise NotImplementedError
+
+    upstream = Comparison().upstream
+    key = {"subject_id": 1, "session_id": 1, "control_id": 2}
+    expansion = _expansion(Session & {"subject_id": 1, "session_id": 1}, Subject & {"subject_id": 2})
+    oracle = Subject & [{"subject_id": 1}, {"subject_id": 2}]
+    assert _rows(upstream[Subject, key]) == _rows(oracle) == _rows(expansion[Subject])
+    assert len(upstream[Subject, key]) == 2
+    # the session's subject
+    session = {"subject_id": 1, "session_id": 1}
+    assert _rows(upstream[Subject, session]) == _rows(Subject & {"subject_id": 1})
+    assert _rows(upstream[Subject, session]) == _rows(_expansion(Session & session)[Subject])
+    # the control
+    control = {"control_id": key["control_id"]}
+    assert _rows(upstream[Subject, control]) == _rows(Subject & {"subject_id": 2})
+    assert _rows(upstream[Subject, control]) == _rows(_expansion(Subject & {"subject_id": 2})[Subject])
+    # the control alone does not reach Session
+    with pytest.raises(DataJointError, match="session_id"):
+        upstream[Session, control]
 
 
 def test_diamond_through_primary_keys(schema_by_backend):
