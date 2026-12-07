@@ -262,6 +262,93 @@ def test_diamond_through_primary_keys_is_one_path(schema_by_backend):
     assert set(D.to_arrays("n")) == {1}
 
 
+def test_diamond_above_a_secondary_reference_is_one_path(schema_by_backend):
+    """Primary-key diamonds above a secondary reference give the same rows: one path, not several."""
+    schema = schema_by_backend
+
+    @schema
+    class Lab(dj.Lookup):
+        definition = """
+        lab_id : int32
+        """
+        contents = [(1,), (2,)]
+
+    @schema
+    class Room(dj.Lookup):
+        definition = """
+        -> Lab
+        room : int32
+        """
+        contents = [(1, 1), (2, 1)]
+
+    @schema
+    class Rig2(dj.Lookup):
+        definition = """
+        -> Lab
+        -> Room
+        rig_id : int32
+        """
+        contents = [(1, 1, 1), (2, 1, 1)]
+
+    @schema
+    class Visit(dj.Lookup):
+        definition = """
+        visit_id : int32
+        ---
+        -> Rig2
+        """
+        contents = [(1, 2, 1, 1)]
+
+    @schema
+    class Report(dj.Compute):
+        definition = """
+        -> Visit
+        """
+
+        def make(self, key):  # pragma: no cover - the test reads self.upstream directly
+            raise NotImplementedError
+
+    upstream = Report().upstream
+    assert _rows(upstream[Lab, {"visit_id": 1}]) == _rows(Lab & {"lab_id": 2})
+    assert _rows(upstream[Room, {"visit_id": 1}]) == _rows(Room & {"lab_id": 2, "room": 1})
+
+
+def test_wide_diamonds_above_a_secondary_reference_stay_fast(schema_by_backend):
+    """A chain of primary-key diamonds above a secondary reference collapses to one path, quickly."""
+    schema = schema_by_backend
+    depth = 7  # the primary key of L7 has 15 attributes; MySQL allows 16
+    context = {}
+
+    def declare(name, definition):
+        context[name] = schema(type(name, (dj.Lookup,), {"definition": definition}), context=context)
+
+    # L0 <- M_i, L_i; each L_i references L_{i-1} and M_i, which references L_{i-1} too
+    declare("L0", "l0 : int32\n")
+    for i in range(1, depth + 1):
+        declare(f"M{i}", f"-> L{i - 1}\nm{i} : int32\n")
+        declare(f"L{i}", f"-> L{i - 1}\n-> M{i}\nl{i} : int32\n")
+    declare("Visit", f"visit_id : int32\n---\n-> L{depth}\n")
+    row = {"l0": 2, **{f"m{i}": 1 for i in range(1, depth + 1)}, **{f"l{i}": 1 for i in range(1, depth + 1)}}
+    context["L0"].insert1({"l0": 1})
+    for name in ["L0"] + [f"{kind}{i}" for i in range(1, depth + 1) for kind in "ML"]:
+        context[name].insert1({k: row[k] for k in context[name].primary_key})
+    context["Visit"].insert1({"visit_id": 1, **row})
+
+    class Report(dj.Compute):
+        definition = """
+        -> Visit
+        """
+
+        def make(self, key):  # pragma: no cover - the test reads self.upstream directly
+            raise NotImplementedError
+
+    Report = schema(Report, context=context)
+    began = time.monotonic()
+    L0 = context["L0"]
+    assert _rows(Report().upstream[L0, {"visit_id": 1}]) == _rows(L0 & {"l0": 2})
+    assert time.monotonic() - began < 5
+
+
 def test_path_needing_a_missing_attribute_is_dropped(schema_by_backend):
     """A path whose first foreign key needs attributes the key lacks is dropped; with none left, an error names them."""
     t = _pipeline(schema_by_backend)
@@ -311,6 +398,12 @@ def test_via_by_table_and_by_attribute(schema_by_backend):
     assert _rows(upstream[Rig, key, "rig_id"]) == _rows(Rig & {"rig_id": 2})
     with pytest.raises(DataJointError, match="no foreign-key path"):
         upstream[Rig, key, t["Species"]]
+    # a via attribute that no starting foreign key holds is named, with the attributes that would serve
+    with pytest.raises(DataJointError) as info:
+        upstream[t["Animal"], {"session_id": 10}, "nope"]
+    message = str(info.value)
+    assert "self.upstream[Animal, key, 'nope']" in message
+    assert "'pre_session'" in message and "'session_id'" in message
 
 
 def test_part_path(schema_by_backend):
@@ -343,6 +436,9 @@ def test_attribute_name_stands_for_its_table(schema_by_backend):
     Species, Animal, Session = t["Species"], t["Animal"], t["Session"]
     upstream = t["Analysis"]().upstream
     assert upstream["latin"].full_table_name == Species.full_table_name
+    # the attribute name returns the user's class, as the table does
+    assert isinstance(upstream["latin"], Species)
+    assert isinstance(upstream["latin", {"session_id": 11}], Species)
     # animal_id is declared by Animal; Session only inherits it
     key = {"session_id": 11}
     assert _rows(upstream["animal_id", key]) == _rows(Animal & (Session & key).proj("animal_id"))
@@ -407,11 +503,13 @@ def test_tripartite_phases(schema_by_backend):
 
         def make_fetch(self, key):
             seen.append(("fetch", id(self.upstream)))
-            return (self.upstream[Animal, key].fetch1("species"),)
+            species = self.upstream[Animal, key].fetch1("species")
+            return species, (self.upstream[Species] & {"species": species}).fetch1("latin")
 
-        def make_compute(self, key, species):
+        def make_compute(self, key, species, latin):
+            # make_compute fetches nothing; it may still build a query from self.upstream
             seen.append(("compute", id(self.upstream)))
-            latin = (self.upstream[Species] & {"species": species}).fetch1("latin")
+            assert len(self.upstream[Species].heading.primary_key) == 1
             return (f"{species}:{latin}",)
 
         def make_insert(self, key, text):
