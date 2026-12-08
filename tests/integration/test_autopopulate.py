@@ -1,4 +1,5 @@
 import platform
+import time
 import pytest
 
 import datajoint as dj
@@ -234,6 +235,93 @@ def test_populate_antijoin_overlapping_attrs(prefix, connection_test):
         assert len(pending) == 0
     finally:
         test_schema.drop(prompt=False)
+
+
+@pytest.fixture
+def progress_schema(connection_by_backend, db_creds_by_backend):
+    """A fresh schema on each backend for the progress() tests."""
+    backend = db_creds_by_backend["backend"]
+    schema_name = f"djtest_progress_{backend}_{str(int(time.time() * 1000))[-8:]}"
+    schema = dj.Schema(schema_name, connection=connection_by_backend)
+    yield schema
+    schema.drop(prompt=False)
+
+
+def test_progress_composite_key_with_separator(progress_schema):
+    """progress() counts composite keys that differ only in where a '|' falls (#1769)."""
+
+    @progress_schema
+    class Pair(dj.Manual):
+        definition = """
+        left_part : varchar(16)
+        right_part : varchar(16)
+        """
+
+    @progress_schema
+    class PairResult(dj.Computed):
+        definition = """
+        -> Pair
+        ---
+        joined : varchar(40)
+        """
+
+        def make(self, key):
+            self.insert1(dict(key, joined=key["left_part"] + "+" + key["right_part"]))
+
+    # Joined with a '|' separator, the first two keys and the last two keys look alike.
+    Pair.insert(
+        [
+            dict(left_part="a|b", right_part="c"),
+            dict(left_part="a", right_part="b|c"),
+            dict(left_part="x", right_part="|"),
+            dict(left_part="x|", right_part=""),
+            dict(left_part="y", right_part="z"),
+        ]
+    )
+    a_keys = [dict(left_part="a|b"), dict(left_part="a")]  # OR-list restriction
+    assert PairResult().progress() == (5, 5)
+    assert PairResult().progress(dict(left_part="a")) == (1, 1)
+    assert PairResult().progress(a_keys) == (2, 2)
+
+    PairResult().populate(dict(left_part="a|b"))
+    assert PairResult().progress() == (4, 5)
+    assert PairResult().progress(a_keys) == (1, 2)
+
+    PairResult().populate()
+    assert PairResult().progress() == (0, 5)
+    assert PairResult().progress(dict(left_part="x")) == (0, 1)
+
+
+def test_progress_single_attribute_key(progress_schema):
+    """progress() counts a single-attribute key exactly, with and without restrictions."""
+
+    @progress_schema
+    class Item(dj.Manual):
+        definition = """
+        item : varchar(16)
+        """
+
+    @progress_schema
+    class ItemResult(dj.Computed):
+        definition = """
+        -> Item
+        ---
+        size : int32
+        """
+
+        def make(self, key):
+            self.insert1(dict(key, size=len(key["item"])))
+
+    Item.insert([dict(item=name) for name in ("a|b", "a", "b", "c")])
+    assert ItemResult().progress() == (4, 4)
+
+    ItemResult().populate([dict(item="a"), dict(item="b")])
+    assert ItemResult().progress() == (2, 4)
+    assert ItemResult().progress(dict(item="a")) == (0, 1)
+    assert ItemResult().progress(dict(item="c")) == (1, 1)
+
+    ItemResult().populate()
+    assert ItemResult().progress() == (0, 4)
 
 
 def test_load_dependencies(prefix, connection_test):
