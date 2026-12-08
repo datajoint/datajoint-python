@@ -452,12 +452,15 @@ def test_structural_errors(schema_by_backend):
     assert "Analysis -> Session (session_id)" in message
     assert "Analysis -> Session (pre_session -> session_id)" in message
     assert "Analysis.Trial -> Stimulus (stim_id)" in message
-    with pytest.raises(DataJointError, match="none of the references key gives leads to Protocol") as info:
+    with pytest.raises(DataJointError, match="Protocol is not above it") as info:
         upstream[Protocol, {"session_id": 10}]
-    assert "Analysis -> Protocol (protocol_id)" in str(info.value)
-    with pytest.raises(DataJointError, match="leads to Device") as info:
+    message = str(info.value)
+    assert "key gives only Analysis -> Session (session_id)" in message
+    assert "Analysis -> Protocol (protocol_id), missing protocol_id" in message
+    assert 'self.upstream[Protocol, {**key, "protocol_id": ...}]' in message
+    with pytest.raises(DataJointError, match="Device is not above it") as info:
         upstream[t["Device"], {"session_id": 10}]
-    assert "Analysis -> Protocol (protocol_id)" in str(info.value)
+    assert "Analysis -> Protocol (protocol_id), missing protocol_id" in str(info.value)
 
 
 def test_attribute_name_stands_for_its_table(schema_by_backend):

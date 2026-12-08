@@ -218,10 +218,7 @@ class Upstream(Diagram):
             )
         leading = [fk for fk in given if name in self._reach(fk.parent)]
         if not leading:
-            would = [self._reference(fk) for fk in self._references if fk not in given and name in self._reach(fk.parent)]
-            message = f"{operation}: none of the references key gives leads to {self._label(name)}"
-            message += f"; key would have to give the attributes of one of: {'; '.join(would)}." if would else "."
-            raise DataJointError(message)
+            raise DataJointError(self._not_reached(operation, name, key, given))
         # One upward expansion from the union of the seeds, since expansion distributes over union.
         # The seeds whose expansion cannot reach X add nothing to X's rows, so they are left out.
         seeds = [
@@ -230,6 +227,24 @@ class Upstream(Diagram):
         ]
         expanded = Diagram.expand(functools.reduce(operator.add, seeds), "up")
         return expanded._restricted(name, table, restriction=expanded._restrictions.get(name, False))
+
+    def _not_reached(self, operation: str, name: str, key, given: list) -> str:
+        """Why no reference that ``key`` gives leads to ``name``, and which values to add to ``key``."""
+        label, target = self._label(name), self._label(self._target)
+        routes = [fk for fk in self._references if fk not in given and name in self._reach(fk.parent)]
+        gives = "; ".join(self._reference(fk) for fk in given)
+        message = f"{operation}: key gives only {gives}, and {label} is not above {'it' if len(given) == 1 else 'them'}."
+        if not routes:
+            return message
+        missing = [[c for c in fk.attributes if key.get(c) is None] for fk in routes]
+        through = "; ".join(f"{self._reference(fk)}, missing {', '.join(m)}" for fk, m in zip(routes, missing))
+        example = ", ".join(f'"{c}": ...' for c in missing[0])
+        return (
+            f"{message} {label} is above {target} only through "
+            f"{'this reference' if len(routes) == 1 else 'one of these references'}: {through}. "
+            f"A reference outside the key of make() is usually set by make() itself; once its values are known, "
+            f"add them to the key: {operation[:-4]}{{**key, {example}}}]."
+        )
 
     def _reach(self, parent: str) -> set:
         """The tables of the upward expansion from a table: those its rows can bring in."""
