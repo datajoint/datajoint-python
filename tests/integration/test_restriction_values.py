@@ -153,8 +153,10 @@ def test_postgresql_list_values_without_standard_conforming_strings(item, backen
     """On PostgreSQL, list values stay closed literals when standard_conforming_strings is off."""
     if backend != "postgresql":
         pytest.skip("standard_conforming_strings is PostgreSQL-specific")
-    item.insert1(dict(item_id=5, name=str(["back\\slash"])))
     connection = item.connection
+    if int(connection.query("SHOW server_version_num").fetchone()[0]) >= 190000:
+        pytest.skip("PostgreSQL 19 no longer accepts standard_conforming_strings = off")
+    item.insert1(dict(item_id=5, name=str(["back\\slash"])))
     setting = connection.query("SHOW standard_conforming_strings").fetchone()[0]
     try:
         connection.query("SET standard_conforming_strings = off")
