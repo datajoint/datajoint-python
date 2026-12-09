@@ -153,7 +153,9 @@ def postgres_container():
     from testcontainers.postgres import PostgresContainer
 
     container = PostgresContainer(
-        image="postgres:15",
+        # PostgreSQL 16 is the oldest supported version (ANY_VALUE, #1809).
+        # CI overrides via DJ_TEST_POSTGRES_IMAGE to test the newest major too.
+        image=os.environ.get("DJ_TEST_POSTGRES_IMAGE", "postgres:16"),
         username="postgres",
         password="password",
         dbname="test",
