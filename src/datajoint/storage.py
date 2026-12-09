@@ -420,8 +420,18 @@ class StorageBackend:
             raise errors.DataJointError(f"Unsupported storage protocol: {self.protocol}")
         return adapter
 
-    def _create_filesystem(self) -> fsspec.AbstractFileSystem:
-        """Create fsspec filesystem based on protocol."""
+    def _create_filesystem(self, *, call_limit_seconds: float | None = None) -> fsspec.AbstractFileSystem:
+        """
+        Create fsspec filesystem based on protocol.
+
+        Parameters
+        ----------
+        call_limit_seconds : float, optional
+            For the ``s3`` protocol: bound the client's connect and read timeouts
+            and its retries so that one call, retries included, ends well within
+            this many seconds. Garbage collection uses it for its delete calls.
+            None keeps the client's defaults.
+        """
         if self.protocol == "file":
             return fsspec.filesystem("file", auto_mkdir=True)
 
@@ -439,12 +449,27 @@ class StorageBackend:
             # drops them and botocore falls through to the default chain. A
             # forwarded "" is NOT equivalent: it survives s3fs's None-filter and
             # botocore reads it as an explicit (invalid) credential.
-            return fsspec.filesystem(
+            limits = {}
+            if call_limit_seconds is not None:
+                # Two attempts in all, each within 40% of the limit, leave room for the backoff between them.
+                attempt = 0.4 * float(call_limit_seconds)
+                limits = dict(
+                    config_kwargs={
+                        "connect_timeout": attempt / 3,
+                        "read_timeout": 2 * attempt / 3,
+                        "retries": {"max_attempts": 2, "mode": "standard"},
+                    },
+                )
+            fs = fsspec.filesystem(
                 "s3",
                 key=self.spec.get("access_key") or None,
                 secret=self.spec.get("secret_key") or None,
                 client_kwargs={"endpoint_url": endpoint_url},
+                **limits,
             )
+            if limits:
+                fs.retries = 1  # no s3fs-level retry on top of botocore's (an instance of its own: its arguments differ)
+            return fs
 
         elif self.protocol == "gcs":
             return fsspec.filesystem(

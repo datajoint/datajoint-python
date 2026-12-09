@@ -914,7 +914,11 @@ class Table(QueryExpression):
 
             command = "REPLACE" if replace else "INSERT"
             query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {rows.make_sql(fields)}{duplicate}"
-            self.connection.query(query)
+            store_fields = self._store_backed_fields(fields)
+            if store_fields:
+                self._copy_store_references(query, store_fields)
+            else:
+                self.connection.query(query)
             return
 
         # Chunked insert mode
@@ -929,6 +933,112 @@ class Table(QueryExpression):
 
         # Single batch insert (original behavior)
         self._insert_rows(rows, replace, skip_duplicates, ignore_extra_fields)
+
+    def _store_backed_fields(self, fields):
+        """The fields among ``fields`` whose values reference hash-addressed or schema-addressed store units."""
+        attributes = self.heading._attributes or self.heading.attributes
+        return [
+            name
+            for name in fields
+            if (attr := attributes.get(name)) is not None and attr.codec and (attr.is_hash_object or attr.is_schema_object)
+        ]
+
+    def _copy_store_references(self, query, store_fields):
+        """
+        Run an ``INSERT ... SELECT`` that copies store references, keeping them safe from garbage collection.
+
+        The copy references store units on the server, from rows that exist when
+        it runs. Garbage collection may have labeled those units, and a source
+        row may be deleted before the copy commits.
+
+        - PostgreSQL: the copy returns the copied values, and each unit they
+          reference has its label cleared and is checked to exist, as for an
+          ``<object>`` value given as metadata. Any failure raises, and a copy
+          made outside a transaction is rolled back.
+        - MySQL: InnoDB holds shared locks on the source rows until the copy's
+          transaction ends, at ``REPEATABLE READ`` or ``SERIALIZABLE``. The copy
+          raises at ``READ COMMITTED`` or ``READ UNCOMMITTED``, where it takes
+          no such locks.
+        """
+        from .gc_lock import check_unit
+
+        connection = self.connection
+        if self.adapter.backend == "mysql":
+            own_transaction = not connection.in_transaction
+            if own_transaction:
+                level = str(connection.query("SELECT @@transaction_isolation").fetchone()[0])
+            else:
+                level = self._mysql_transaction_isolation()
+            if level.upper().replace(" ", "-") in ("READ-COMMITTED", "READ-UNCOMMITTED"):
+                raise DataJointError(
+                    f"Copying store-backed attributes ({', '.join(store_fields)}) with insert(query_expression) "
+                    f"requires the REPEATABLE READ or SERIALIZABLE isolation level; the transaction uses {level}. "
+                    "At lower levels the copied files are not protected from garbage collection."
+                )
+            if own_transaction:
+                # Run the copy in a transaction at the level just checked: a
+                # pending SET TRANSACTION (next transaction only, invisible to
+                # @@transaction_isolation) would otherwise apply to it.
+                sql_level = level.upper().replace("-", " ")
+                if sql_level not in ("REPEATABLE READ", "SERIALIZABLE"):
+                    raise DataJointError(f"Unexpected transaction isolation level {level!r}.")
+                connection.query(f"SET TRANSACTION ISOLATION LEVEL {sql_level}")
+                connection.start_transaction()
+            try:
+                connection.query(query)
+            except BaseException:
+                if own_transaction:
+                    connection.cancel_transaction()
+                raise
+            if own_transaction:
+                connection.commit_transaction()
+            return
+
+        attributes = self.heading._attributes or self.heading.attributes
+        returning = ", ".join(self.adapter.quote_identifier(f) for f in store_fields)
+        own_transaction = not connection.in_transaction
+        if own_transaction:
+            connection.start_transaction()
+        try:
+            copied = connection.query(f"{query} RETURNING {returning}").fetchall()
+            units = set()
+            for row in copied:
+                for name, value in zip(store_fields, row):
+                    for path, store in attributes[name].codec.referenced_paths(value):
+                        units.add((path, store))
+            config = connection._config
+            for path, store in sorted(units, key=lambda unit: (unit[0], unit[1] or "")):
+                check_unit(connection, path, store, config)
+        except BaseException:
+            if own_transaction:
+                connection.cancel_transaction()
+            raise
+        if own_transaction:
+            connection.commit_transaction()
+
+    def _mysql_transaction_isolation(self) -> str:
+        """
+        The isolation level of the MySQL transaction in progress.
+
+        Read from the server's record of the current transaction
+        (``performance_schema.events_transactions_current``; InnoDB's own
+        ``INNODB_TRX`` is refreshed only every 0.1 s, so it can describe an
+        earlier transaction). ``@@transaction_isolation``, the session's level,
+        is the fallback when that record cannot be read; it misses a level set
+        with ``SET TRANSACTION`` for this transaction only.
+        """
+        connection = self.connection
+        try:
+            row = connection.query(
+                "SELECT ISOLATION_LEVEL FROM performance_schema.events_transactions_current "
+                "WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'"
+            ).fetchone()
+        except DataJointError as err:
+            logger.debug(f"Could not read the transaction's isolation level: {err}")
+            row = None
+        if row is not None and row[0]:
+            return str(row[0])
+        return str(connection.query("SELECT @@transaction_isolation").fetchone()[0])
 
     def _insert_rows(self, rows, replace, skip_duplicates, ignore_extra_fields):
         """
@@ -1588,6 +1698,9 @@ class Table(QueryExpression):
                 "table": self.table_name,
                 "field": name,
                 "config": self.connection._config,
+                # New in 2.4: hash-addressed writes clear garbage collection
+                # labels on this connection's clearing session.
+                "connection": self.connection,
             }
             # Add primary key values from row if available
             if row is not None:

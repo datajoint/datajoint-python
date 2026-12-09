@@ -184,7 +184,12 @@ class Codec(ABC):
         **Declare ``context`` as well**: ``encode(self, value, *, key=None,
         context=None, store_name=None)``. It carries ``schema``, ``table``,
         ``field`` and ``config`` — the calling connection's configuration, which
-        :meth:`_codec_config` reads and which store resolution needs.
+        :meth:`_codec_config` reads and which store resolution needs. From 2.4
+        it also carries ``connection``, the calling connection, which
+        hash-addressed writes need to clear garbage collection labels. Write
+        hash contents only through ``put_hash`` (or chain to ``<hash>``,
+        ``<blob@>`` or ``<attach@>``), and build schema-addressed paths only
+        through ``build_object_path``.
 
         Before 2.3.4 those four arrived inside ``key`` under underscore-prefixed
         names. That path still works and DataJoint still populates it, so a codec
@@ -272,22 +277,23 @@ class Codec(ABC):
 
     def referenced_paths(self, stored: Any) -> list[tuple[str, str | None]]:
         """
-        Return the external store paths this stored value references.
+        Return the store paths this stored value references.
 
-        Garbage collection and delete-time cleanup call this on the *stored*
-        (encoded) representation of a column value — the JSON/dict already in
-        the database — so discovery stays metadata-only (no download or decode).
+        Garbage collection calls this on the *stored* (encoded) value of every
+        store-backed column -- the dict or JSON string already in the database --
+        so finding references never downloads or decodes a file.
 
-        The default recognizes DataJoint's standard external-storage metadata:
-        a dict (or JSON string) carrying a ``path`` and optional ``store``. This
-        covers hash-addressed (``<hash@>``/``<blob@>``/``<attach@>``) and
+        The default reads DataJoint's standard store metadata: a dict (or JSON
+        string) with a ``path`` and an optional ``store``. This covers
+        hash-addressed (``<hash@>``/``<blob@>``/``<attach@>``) and
         schema-addressed (``<object@>``/``<npy@>`` and any :class:`SchemaCodec`
-        subclass) storage with no extra work, and returns an empty list for
-        values that are not externally stored (e.g. in-table ``<blob>``).
+        subclass) storage, and every codec that chains to one of them.
 
-        Override only if your codec stores external references in a non-standard
-        shape. Returning the paths here is what lets garbage collection see a
-        custom codec's files as *referenced* rather than orphaned (see #1469).
+        Override only if your codec stores references in another shape. A file
+        left out counts as unreferenced and is deleted once the grace period has
+        passed, so raise for a value you cannot parse rather than return an
+        empty list: garbage collection then records a scan error and changes
+        nothing.
 
         Parameters
         ----------
@@ -297,17 +303,27 @@ class Codec(ABC):
         Returns
         -------
         list[tuple[str, str | None]]
-            ``(path, store_name)`` for each external artifact referenced.
+            ``(path, store_name)`` for each store file or folder referenced; an
+            empty list for NULL. A store of None covers the path in every store.
+
+        Raises
+        ------
+        DataJointError
+            If the value is neither NULL nor standard store metadata.
         """
+        if stored is None:
+            return []
         value = stored
+        if isinstance(value, (bytes, bytearray)):
+            value = bytes(value).decode("utf-8", errors="replace")
         if isinstance(value, str):
             try:
                 value = json.loads(value)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                return []
-        if isinstance(value, dict) and "path" in value:
+            except (json.JSONDecodeError, TypeError, ValueError) as error:
+                raise DataJointError(f"<{self.name}>: stored value is not valid JSON: {error}") from None
+        if isinstance(value, dict) and isinstance(value.get("path"), str):
             return [(value["path"], value.get("store"))]
-        return []
+        raise DataJointError(f"<{self.name}>: stored value is not store metadata with a path: {str(value)[:100]}")
 
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__}(name={self.name!r})>"

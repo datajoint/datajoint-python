@@ -673,7 +673,7 @@ def test_gc_root_level_layout_skips_schema_with_tracking_tables(schema014, legac
     dj.config.stores["legacy"]["schema_prefix"] = ""
 
     collector = GarbageCollector(schema014, store="legacy")
-    stats = collector.collect(dry_run=False)
+    stats = collector.collect(dry_run=False, grace_seconds=0)  # mark, then purge at once
     assert _014_files(legacy_store, db) == files
     assert stats["orphaned_schema_paths"] == [] and stats["deleted"] == 0
     assert stats["skipped_schemas"] == [db]
@@ -704,7 +704,7 @@ def test_gc_root_level_layout_keeps_migrated_files(schema014, legacy_store):
 
     collector = GarbageCollector(schema014, store="legacy")
     assert collector.collect()["orphaned_schema_paths"] == [stray]
-    collector.collect(dry_run=False)
+    collector.collect(dry_run=False, grace_seconds=0)  # mark, then purge at once
     assert _014_files(legacy_store, db) == files - {stray}
     recording = _recording(schema014)
     np.testing.assert_array_equal((recording & {"recording_id": 1}).fetch1("signal"), SIGNAL)
@@ -728,7 +728,7 @@ def test_gc_root_level_layout_keeps_files_a_copy_references(schema014, copy014, 
 
     collector = GarbageCollector(schema014, store="legacy")
     assert collector.collect()["orphaned_schema_paths"] == [stray]
-    collector.collect(dry_run=False)
+    collector.collect(dry_run=False, grace_seconds=0)  # mark, then purge at once
     assert _014_files(legacy_store, db) == files - {stray}
     recording = _recording(copy014)
     np.testing.assert_array_equal((recording & {"recording_id": 1}).fetch1("signal"), SIGNAL)
@@ -807,12 +807,13 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
         set_metadata(2, "signal", {"hash": _legacy_hash(_md5(COUNTS_BLOB)), "path": counts_path, "size": len(COUNTS_BLOB)})
         files = _014_files(legacy_store, db)
 
-        # The original alone: the file in a subfolder that only the copy references is listed
-        assert GarbageCollector(original, store="legacy").collect()["orphaned_schema_paths"] == [raw_path, stray]
+        # The original alone: the scan reads every schema, so the file in a
+        # subfolder that only the copy references is still kept
+        assert GarbageCollector(original, store="legacy").collect()["orphaned_schema_paths"] == [stray]
 
         collector = GarbageCollector(original, copy, store="legacy")
         assert collector.collect()["orphaned_schema_paths"] == [stray]
-        collector.collect(dry_run=False)
+        collector.collect(dry_run=False, grace_seconds=0)  # mark, then purge at once
         assert _014_files(legacy_store, db) == files - {stray}
         np.testing.assert_array_equal((Recording & {"recording_id": 1}).fetch1("signal"), SIGNAL)
         np.testing.assert_array_equal((Recording & {"recording_id": 2}).fetch1("signal"), COUNTS)
@@ -847,7 +848,7 @@ def test_gc_root_level_layout_normalizes_filepath_references(connection_by_backe
 
         collector = GarbageCollector(schema, store="legacy")
         assert collector.collect()["orphaned_schema_paths"] == []
-        stats = collector.collect(dry_run=False)
+        stats = collector.collect(dry_run=False, grace_seconds=0)  # mark, then purge at once
         assert stats["deleted"] == 0
         assert _014_files(legacy_store, db) == set(files)
         assert (Note & {"note_id": 1}).fetch1("note").read() == b"a"
