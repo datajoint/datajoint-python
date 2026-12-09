@@ -597,7 +597,34 @@ def test_stopped_purge_of_object_root_refuses_metadata_insert(schemas, settle):
         Gc2Object.insert1(dict(rid=2, results=meta))
     assert len(Gc2Object()) == 0
 
-    # The next purge finishes the deletion: it waits the settle time, then removes the label.
+    # With no files left in any configured store, the next purge keeps the
+    # claimed label, and a metadata insert still raises.
+    def no_sleep(seconds):
+        pytest.fail("purge waited the settle time for a label it keeps")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(dj.gc.time, "sleep", no_sleep)
+        report = _collector(source).purge(dry_run=False, grace_seconds=0)
+    assert report["errors"] == 0 and report["missing"] == 1
+    assert _labels(conn, source.database)[meta["path"]][0] is True
+    assert report["claimed"] == 1
+    assert report["oldest_mark"] is None and report["next_purge_at"] is None
+    assert _lock_holder(conn, meta["path"]) is None
+    with pytest.raises(DataJointError, match="interrupted"):
+        Gc2Object.insert1(dict(rid=3, results=meta))
+
+
+def test_next_purge_removes_claimed_label_of_deleted_hash_file(schemas, settle):
+    """A hash file whose purge stopped after its delete: the next purge waits the settle time, then removes the label."""
+    source, _ = schemas
+    conn = source.connection
+    path = _orphan_blob(np.arange(91))
+    collector = _collector(source)
+    collector.mark(dry_run=False)
+    _stopped_purge(collector, point="files_deleted")
+    assert _labels(conn, source.database)[path][0] is True
+    assert not _exists(path)
+
     start = time.monotonic()
     report = _collector(source).purge(dry_run=False, grace_seconds=0)
     assert time.monotonic() - start >= settle

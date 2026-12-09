@@ -825,7 +825,9 @@ class GarbageCollector:
         per_schema = []
         for db in self._schema_names:
             labels = self._labels(query, db)
-            marks = [m for _, _, m, _, _ in labels]
+            # Claimed labels are left out of the next purge time: the claimed
+            # label of an object root with no files left is kept indefinitely.
+            marks = [m for _, _, m, c, _ in labels if not c]
             per_schema.append(
                 {
                     "schema": db,
@@ -854,7 +856,7 @@ class GarbageCollector:
         -------
         dict
             ``pending`` (labels), ``pending_bytes``, ``claimed`` (interrupted
-            deletions), ``oldest_mark`` and ``next_purge_at`` (database clock,
+            deletions), ``oldest_mark`` and ``next_purge_at`` (of unclaimed labels; database clock,
             seconds since the Unix epoch; None without labels), and
             ``schemas``, the same figures per schema.
         """
@@ -1091,9 +1093,10 @@ class GarbageCollector:
             The 2.3 report keys, with ``deleted``, ``bytes_freed``,
             ``hash_paths_deleted`` and ``schema_paths_deleted`` counting purged
             files; plus ``unmarked``, ``skipped_locked``, ``missing`` (expired
-            labels of units with no file in this store: each is removed, after
-            the settle time if claimed, unless another configured store holds
-            the unit), ``delete_errors``, ``pending``, ``pending_bytes``,
+            labels of units with no file in this store: each is removed unless
+            another configured store holds the unit; a claimed one of a hash
+            file after the settle time, and a claimed one of an object root is kept),
+            ``delete_errors``, ``pending``, ``pending_bytes``,
             ``claimed``, ``oldest_mark`` and ``next_purge_at`` (the labels
             after the run).
 
@@ -1253,9 +1256,13 @@ class GarbageCollector:
 
         The label stays if another configured store, at another location, whose
         prefixes give the path to this schema, holds the unit: it is that
-        store's label, and its own purge acts on it. Otherwise the label is
-        what a purge left after its last delete: it is removed under the lock,
-        after the settle time if it is claimed.
+        store's label, and its own purge acts on it. Otherwise an unclaimed
+        label is removed under the lock, and so is a claimed label of a
+        hash-addressed file, after the settle time (a later write of the same
+        contents uploads the file again). A claimed label of an object root
+        stays: a purge of a store this collector cannot see may have deleted
+        part of the folder there, and the label keeps a metadata insert of the
+        root from referencing it.
         """
         digest = path_hash(path)
         if not acquire_lock(session, digest, 0):
@@ -1270,6 +1277,12 @@ class GarbageCollector:
                 logger.info(f"Leaving the label of {path}: store {holder!r} holds the unit, and its purge acts on it.")
                 return
             if label["claimed"]:
+                if not self._is_hash_path(path):
+                    logger.warning(
+                        f"Keeping the claimed label of {path}: a deletion of this object root was interrupted, "
+                        "and no configured store holds its files. A metadata insert of this path raises."
+                    )
+                    return
                 time.sleep(gc_lock.SETTLE_SECONDS)
             delete_label(session, db, digest)
         finally:
@@ -1316,7 +1329,7 @@ class GarbageCollector:
         unit lock, waiting up to three times the settle time. A claimed label
         of a hash-addressed file is cleared after waiting the settle time; a
         claimed label of an object root is left in place, counted in
-        ``claimed``, and the next purge finishes the deletion. A schema without
+        ``claimed``; the next purge deletes any of its files left. A schema without
         ``~gc_mark`` has no labels; the table is not created.
 
         Parameters
@@ -1398,7 +1411,9 @@ class GarbageCollector:
                         if not self._is_hash_path(path):
                             report["claimed"] += 1
                             if verbose:
-                                logger.info(f"Left the label of {path}: its deletion had started; the next purge finishes it.")
+                                logger.info(
+                                    f"Left the label of {path}: its deletion had started; purge deletes any files left."
+                                )
                             continue
                         time.sleep(gc_lock.SETTLE_SECONDS)
                     delete_label(session, db, digest)
