@@ -852,6 +852,18 @@ class TestPostgreSQLLostConnectionTranslation:
         error.pgcode = pgcode
         assert isinstance(PostgreSQLAdapter().translate_error(error), errors.LostConnectionError)
 
+    @pytest.mark.parametrize("pgcode", ["23503", "23001"])
+    def test_referenced_row(self, pgcode):
+        """A foreign key that keeps a row is an IntegrityError, also as PostgreSQL 19 reports it."""
+        from datajoint import errors
+
+        class ServerError(Exception):
+            pass
+
+        error = ServerError("update or delete on table violates foreign key constraint")
+        error.pgcode = pgcode
+        assert isinstance(PostgreSQLAdapter().translate_error(error), errors.IntegrityError)
+
     def test_other_error_without_sqlstate_unchanged(self, psycopg2):
         error = psycopg2.ProgrammingError("can't execute an empty query")
         assert PostgreSQLAdapter().translate_error(error) is error
