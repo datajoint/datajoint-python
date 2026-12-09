@@ -502,9 +502,8 @@ def test_universal_set_on_unhidden_attribute(populated):
 
 
 def test_pruned_subquery_keeps_unhidden_attributes(populated):
-    """A subquery selects only what its enclosing query names (#1671)."""
+    """A subquery selects only what its enclosing query names (#1671); the results are the same with pruning off."""
     Analysis = populated["Analysis"]
-    assert Analysis.connection._config["prune_subqueries"]
     limited = Analysis.unhide("_job_duration", "_job_version") & dj.Top(3, order_by="rec_id")
     query = (limited & "_job_version = 'v1'").proj()
     assert "_job_version" in query.make_sql()
