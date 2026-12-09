@@ -1818,7 +1818,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
             # Integrity constraint violations
             case "23505":  # unique_violation
                 return errors.DuplicateError(str(error))
-            case "23503":  # foreign_key_violation
+            case "23503" | "23001":
+                # foreign_key_violation; PostgreSQL 19 reports a row kept by an
+                # ON DELETE/UPDATE RESTRICT reference as restrict_violation
                 return errors.IntegrityError(str(error))
             case "23502":  # not_null_violation
                 return errors.MissingAttributeError(str(error))
