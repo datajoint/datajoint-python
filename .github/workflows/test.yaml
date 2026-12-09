@@ -144,7 +144,9 @@ jobs:
       - name: Pin runtime dependencies at their minimums
         run: |
           python -m pip install packaging==26.3
-          python .github/scripts/minimum_requirements.py --python 3.11 > "$RUNNER_TEMP/minimum.txt"
+          # The test extra installs pyarrow and polars; pin them at their
+          # minimums too, since the newest pyarrow needs NumPy 2.
+          python .github/scripts/minimum_requirements.py --python 3.11 --extra arrow --extra polars > "$RUNNER_TEMP/minimum.txt"
           cat "$RUNNER_TEMP/minimum.txt"
 
       - name: Install package with test extras
