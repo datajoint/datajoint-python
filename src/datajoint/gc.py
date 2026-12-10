@@ -312,7 +312,7 @@ class GarbageCollector:
         self.store = store or None
         self.config = config if config is not None else connection._config
         self.backend = get_store_backend(store, config=self.config)
-        if getattr(self.backend, "protocol", None) == "s3":
+        if getattr(self.backend, "protocol", None) in ("s3", "gcs", "azure"):
             # Every delete call must end within the settle time of the lock
             # check before it; bound the client's timeouts and retries to that.
             self.backend._fs = self.backend._create_filesystem(call_limit_seconds=gc_lock.SETTLE_SECONDS)

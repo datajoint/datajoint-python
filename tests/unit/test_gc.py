@@ -252,3 +252,102 @@ def test_collector_bounds_its_s3_client():
     with patch("datajoint.gc.get_store_backend", return_value=StorageBackend(spec)):
         collector = GarbageCollector(schema, store="st", config=config)
     assert "connect_timeout" in collector.backend.fs.config_kwargs
+
+
+def _bare_backend(spec):
+    backend = StorageBackend.__new__(StorageBackend)
+    backend.spec = spec
+    backend.protocol = spec["protocol"]
+    return backend
+
+
+def test_bounded_gcs_filesystem_ends_calls_within_the_limit():
+    """The collector's GCS client gives each request a total timeout that fits every attempt within the limit."""
+    gcsfs = pytest.importorskip("gcsfs")
+    import aiohttp
+
+    backend = _bare_backend({"protocol": "gcs", "bucket": "b", "location": "x", "token": "anon", "project": "p"})
+    fs = backend._create_filesystem(call_limit_seconds=300)
+    timeout = fs.requests_timeout
+    assert isinstance(timeout, aiohttp.ClientTimeout) and timeout.total
+    attempts = gcsfs.GCSFileSystem.retries
+    waits = sum(min(1 + 2 ** (n - 1), 32) for n in range(1, attempts))
+    assert attempts * timeout.total + waits < 300
+    unbounded = backend._create_filesystem()
+    assert unbounded is not fs and unbounded.requests_timeout != timeout
+
+
+def test_gcs_limit_too_short_raises():
+    pytest.importorskip("gcsfs")
+    with pytest.raises(DataJointError, match="no time"):
+        storage._gcs_request_timeout(30)
+
+
+AZURE_KEY = "a2V5a2V5a2V5"  # base64, never sent
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {"account_name": "acct", "account_key": AZURE_KEY},
+        {
+            "connection_string": f"DefaultEndpointsProtocol=https;AccountName=acct;AccountKey={AZURE_KEY};"
+            "EndpointSuffix=core.windows.net"
+        },
+        {"connection_string": "BlobEndpoint=https://acct.blob.core.windows.net;SharedAccessSignature=sv=2020-08-04&sig=abc"},
+    ],
+    ids=["account_key", "connection_string", "sas"],
+)
+def test_bounded_azure_filesystem_ends_calls_within_the_limit(credentials):
+    """The collector's Azure client makes two attempts in all, each with connect and read timeouts within the limit."""
+    pytest.importorskip("adlfs")
+    backend = _bare_backend({"protocol": "azure", "container": "c", "location": "x", **credentials})
+    unbounded = backend._create_filesystem()
+    fs = backend._create_filesystem(call_limit_seconds=300)
+    assert fs is not unbounded
+    client = fs.service_client
+    # Same endpoint and credential as adlfs chose.
+    assert client.url == unbounded.service_client.url
+    assert type(client.credential) is type(unbounded.service_client.credential)
+    # Container and blob clients made from it, which adlfs deletes through, share its retry policy and timeouts.
+    for derived in (client, client.get_container_client("c"), client.get_blob_client("c", "f")):
+        policies = derived._pipeline._impl_policies
+        retry = next(p for p in policies if hasattr(p, "total_retries"))
+        assert retry.total_retries == 1
+        assert retry.initial_backoff + retry.increment_base + retry.random_jitter_range <= 5
+        transport = derived._pipeline._transport
+        while not hasattr(transport, "connection_config"):  # derived clients wrap the parent's transport
+            transport = transport._transport
+        connection = transport.connection_config
+        attempts = retry.total_retries + 1
+        assert attempts * (connection.timeout + connection.read_timeout) + 5 < 300
+    # The unbounded filesystem keeps the client's defaults.
+    default_retry = next(p for p in unbounded.service_client._pipeline._impl_policies if hasattr(p, "total_retries"))
+    assert default_retry.total_retries > 1
+
+
+@pytest.mark.parametrize(
+    "spec, check",
+    [
+        (
+            {"protocol": "gcs", "bucket": "b", "token": "anon", "project": "p"},
+            lambda fs: fs.requests_timeout.total is not None,
+        ),
+        (
+            {"protocol": "azure", "container": "c", "account_name": "acct", "account_key": AZURE_KEY},
+            lambda fs: next(p for p in fs.service_client._pipeline._impl_policies if hasattr(p, "total_retries")).total_retries
+            == 1,
+        ),
+    ],
+    ids=["gcs", "azure"],
+)
+def test_collector_bounds_its_gcs_and_azure_clients(spec, check):
+    pytest.importorskip({"gcs": "gcsfs", "azure": "adlfs"}[spec["protocol"]])
+    spec = {**spec, "location": "x", "hash_prefix": "_hash", "schema_prefix": "_schema"}
+    config = MagicMock()
+    config.get_store_spec.return_value = spec
+    schema = MagicMock()
+    schema.database = "s"
+    with patch("datajoint.gc.get_store_backend", return_value=_bare_backend(spec)):
+        collector = GarbageCollector(schema, store="st", config=config)
+    assert check(collector.backend.fs)
