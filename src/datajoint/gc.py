@@ -183,6 +183,58 @@ def _has_reference_under(root: str, sorted_refs: list[str]) -> bool:
     return i < len(sorted_refs) and sorted_refs[i].startswith(prefix)
 
 
+# For each operation collection needs: the methods of an fsspec filesystem, any
+# one of which, when the filesystem's class defines it, provides the operation.
+# The base classes define every method, as placeholders that raise
+# NotImplementedError (or, for ``exists``, return False), so the presence of a
+# method alone says nothing.
+_SYNC_PROVIDERS = {
+    "walk": ("walk", "ls"),
+    "exists": ("exists", "info", "ls"),
+    "rm_file": ("rm_file", "_rm"),
+    "size or info": ("size", "info", "ls"),
+}
+_ASYNC_PROVIDERS = {
+    "walk": ("walk", "_walk", "ls", "_ls"),
+    "exists": ("exists", "_exists", "info", "_info", "ls", "_ls"),
+    "rm_file": ("rm_file", "_rm_file", "_rm"),
+    "size or info": ("size", "_size", "info", "_info", "ls", "_ls"),
+}
+
+
+def _missing_operations(fs) -> list[str]:
+    """
+    The operations collection needs that a store's filesystem does not provide.
+
+    A filesystem that is not an fsspec subclass must have each method. An
+    fsspec subclass must define, in its own class or a parent other than
+    fsspec's base classes, at least one method that provides each operation.
+    """
+    try:
+        from fsspec.asyn import AsyncFileSystem
+        from fsspec.spec import AbstractFileSystem
+    except ImportError:  # pragma: no cover - fsspec is a dependency
+        AbstractFileSystem = AsyncFileSystem = None
+    if AbstractFileSystem is None or not isinstance(fs, AbstractFileSystem):
+        missing = [op for op in ("walk", "exists", "rm_file") if not callable(getattr(fs, op, None))]
+        if not (callable(getattr(fs, "size", None)) or callable(getattr(fs, "info", None))):
+            missing.append("size or info")
+        return missing
+    is_async = isinstance(fs, AsyncFileSystem)
+    bases = (AbstractFileSystem, AsyncFileSystem)
+
+    def defined(name: str) -> bool:
+        for cls in type(fs).__mro__:
+            if cls in bases or cls is object:
+                return False
+            if name in vars(cls):
+                return True
+        return False
+
+    providers = _ASYNC_PROVIDERS if is_async else _SYNC_PROVIDERS
+    return [op for op, names in providers.items() if not any(defined(n) for n in names)]
+
+
 def store_location(spec: dict) -> tuple:
     """
     The location a store specification points to, for matching references by location.
@@ -348,10 +400,7 @@ class GarbageCollector:
         self._session: GcSession | None = None
 
     def _check_filesystem(self) -> None:
-        fs = self.backend.fs
-        missing = [op for op in ("walk", "exists", "rm_file") if not callable(getattr(fs, op, None))]
-        if not (callable(getattr(fs, "size", None)) or callable(getattr(fs, "info", None))):
-            missing.append("size or info")
+        missing = _missing_operations(self.backend.fs)
         if missing:
             raise DataJointError(
                 f"The filesystem of store {self.store or 'default'!r} lacks operations that garbage "

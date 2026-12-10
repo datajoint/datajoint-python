@@ -4,6 +4,7 @@ import json
 from pathlib import PurePosixPath, PureWindowsPath
 from unittest.mock import MagicMock, patch
 
+import fsspec
 import pytest
 
 from datajoint import storage
@@ -193,6 +194,60 @@ class TestFilesystemOperations:
             _collector_over(_Fs("exists", "size", "rm_file"))
         with pytest.raises(DataJointError, match="exists"):
             _collector_over(_Fs("walk", "size", "rm_file"))
+
+    def test_fsspec_placeholders_do_not_count(self):
+        """An fsspec subclass provides an operation only by defining a method that implements it."""
+        from fsspec.spec import AbstractFileSystem
+
+        class Bare(AbstractFileSystem):
+            protocol = "bare_gc_test"
+
+        with pytest.raises(DataJointError, match="walk, exists, rm_file, size or info"):
+            _collector_over(Bare(skip_instance_cache=True))
+
+    def test_fsspec_filesystem_overriding_rm_only_lacks_single_file_deletion(self):
+        """Overriding rm (recursive removal) does not provide rm_file, which falls back to fsspec's _rm placeholder."""
+        from fsspec.spec import AbstractFileSystem
+
+        class RmOnly(AbstractFileSystem):
+            protocol = "rm_only_gc_test"
+
+            def ls(self, path, detail=True, **kwargs):
+                return []
+
+            def info(self, path, **kwargs):
+                return {"name": path, "type": "file", "size": 0}
+
+            def rm(self, path, recursive=False, **kwargs):
+                pass
+
+        with pytest.raises(DataJointError, match="lacks operations that garbage collection needs: rm_file"):
+            _collector_over(RmOnly(skip_instance_cache=True))
+
+        class WithRmFile(RmOnly):
+            protocol = "with_rm_file_gc_test"
+
+            def rm_file(self, path):
+                pass
+
+        _collector_over(WithRmFile(skip_instance_cache=True))
+
+    @pytest.mark.parametrize(
+        "protocol, kwargs",
+        [
+            ("file", {}),
+            ("memory", {}),
+            ("s3", {"key": "k", "secret": "s", "client_kwargs": {"endpoint_url": "http://localhost:9"}}),
+            ("gcs", {"token": "anon"}),
+            ("abfs", {"account_name": "acct", "account_key": "a2V5a2V5a2V5"}),
+        ],
+    )
+    def test_built_in_filesystems_provide_every_operation(self, protocol, kwargs):
+        from datajoint.gc import _missing_operations
+
+        if protocol in ("s3", "gcs", "abfs"):
+            pytest.importorskip({"s3": "s3fs", "gcs": "gcsfs", "abfs": "adlfs"}[protocol])
+        assert _missing_operations(fsspec.filesystem(protocol, **kwargs)) == []
 
     def test_without_modified_temporary_files_are_kept(self):
         fs = _Fs("walk", "exists", "size", "rm_file")
