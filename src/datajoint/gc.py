@@ -192,7 +192,8 @@ def _has_reference_under(root: str, sorted_refs: list[str]) -> bool:
 # filesystem, ``exists``, ``size`` and ``isdir`` are built on ``_info``, not on
 # ``_ls``; and ``rm_file`` is built on ``_rm_file``. Recent fsspec releases
 # build an async ``_rm_file`` on ``_rm``, which may expand the path as a
-# pattern, so an async filesystem must define ``rm_file`` or ``_rm_file``.
+# pattern (``*``, ``?`` or ``[``), so an async filesystem must define
+# ``rm_file`` or ``_rm_file``.
 # Collection lists folders with ``ls`` itself (see ``gc_lock.walk_strict``),
 # so a filesystem that defines ``walk`` but not ``ls`` is refused.
 _SYNC_PROVIDERS = {
@@ -411,11 +412,16 @@ class GarbageCollector:
         self._session: GcSession | None = None
 
     def _check_filesystem(self) -> None:
-        missing = _missing_operations(self.backend.fs)
+        fs = self.backend.fs
+        missing = _missing_operations(fs)
         if missing:
+            hint = ""
+            if "rm_file" in missing and _defines(fs, "_rm"):
+                # An async filesystem from a release that predates single-file deletion.
+                hint = " Upgrade the filesystem package (for azure, adlfs 2026.2 or later)."
             raise DataJointError(
                 f"The filesystem of store {self.store or 'default'!r} lacks operations that garbage "
-                f"collection needs: {', '.join(missing)}."
+                f"collection needs: {', '.join(missing)}.{hint}"
             )
 
     @property

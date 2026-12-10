@@ -314,7 +314,7 @@ class TestFilesystemOperations:
             async def _rm(self, path, recursive=False, expand_path=True, **kwargs):
                 pass
 
-        with pytest.raises(DataJointError, match="needs: rm_file"):
+        with pytest.raises(DataJointError, match=r"needs: rm_file\. Upgrade the filesystem package \(for azure, adlfs"):
             _collector_over(RmOnly(skip_instance_cache=True))
 
     def test_azure_deletes_the_literal_path(self):
