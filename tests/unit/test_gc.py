@@ -272,13 +272,12 @@ class TestFilesystemOperations:
         with pytest.raises(DataJointError, match="needs: exists, size or info, isdir"):
             _collector_over(fs)
 
-    def test_async_filesystem_with_only_rm_deletes_single_files(self):
-        """An async filesystem defining _rm but not _rm_file is accepted, and its files are deleted with rm."""
+    def test_async_filesystem_with_only_rm_lacks_single_file_deletion(self):
+        """An async filesystem defining _rm but neither rm_file nor _rm_file is refused.
+
+        Recent fsspec releases build its rm_file on _rm, which may expand the path as a pattern.
+        """
         from fsspec.asyn import AsyncFileSystem
-
-        from datajoint.gc import _file_remover
-
-        calls = []
 
         class RmOnly(AsyncFileSystem):
             protocol = "async_rm_only_gc_test"
@@ -290,12 +289,28 @@ class TestFilesystemOperations:
                 return {"name": path, "type": "file", "size": 1}
 
             async def _rm(self, path, recursive=False, expand_path=True, **kwargs):
-                calls.append((path, recursive, expand_path))
+                pass
 
-        fs = RmOnly(skip_instance_cache=True)
-        _collector_over(fs)
-        _file_remover(fs)("c/a*b")
-        assert calls == [("c/a*b", False, False)]
+        with pytest.raises(DataJointError, match="needs: rm_file"):
+            _collector_over(RmOnly(skip_instance_cache=True))
+
+    def test_azure_deletes_the_literal_path(self):
+        """adlfs deletes one blob named by the path; a path with * or [ is not expanded as a pattern."""
+        pytest.importorskip("adlfs")
+        from unittest.mock import AsyncMock
+
+        fs = fsspec.filesystem("abfs", account_name="acct", account_key="a2V5a2V5a2V5", skip_instance_cache=True)
+        container = MagicMock()
+        container.delete_blob = AsyncMock()
+        container.__aenter__ = AsyncMock(return_value=container)
+        container.__aexit__ = AsyncMock(return_value=False)
+        fs.service_client = MagicMock()
+        fs.service_client.close = AsyncMock()
+        fs.service_client.get_container_client.return_value = container
+        with patch.object(type(fs), "_expand_path", side_effect=AssertionError("expanded")):
+            fs.rm_file("c/_hash/s/a*b[1]")
+        fs.service_client.get_container_client.assert_called_once_with(container="c")
+        container.delete_blob.assert_awaited_once_with("_hash/s/a*b[1]", version_id=None)
 
     def test_listing_errors_are_raised(self, tmp_path):
         """A folder that cannot be listed raises instead of counting as empty; a missing one is empty."""

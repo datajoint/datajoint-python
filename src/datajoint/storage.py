@@ -358,11 +358,10 @@ def _bound_azure_client(fs, call_limit_seconds: float) -> None:
     """
     Replace an adlfs filesystem's service client with one whose calls end within the limit.
 
-    adlfs passes no retry options to its client (and, in its older releases,
-    no timeout options), so the client is built again from the same endpoint
-    and credential, with two attempts in all, a connect timeout of 40% of the
-    limit divided by three, a read timeout of the rest of that 40%, and a wait
-    of at most 5 seconds between attempts. The read timeout limits the time
+    adlfs passes no retry options to its client, so the client is built
+    again from the same endpoint and credential, with two attempts in all, a
+    connect timeout of 40% of the limit divided by three, a read timeout of
+    the rest of that 40%, and a wait of at most 5 seconds between attempts. The read timeout limits the time
     between bytes received, not a whole response. Container and blob clients
     made from it share its retry policy and transport.
     """

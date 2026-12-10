@@ -79,7 +79,6 @@ from __future__ import annotations
 import bisect
 import concurrent.futures
 import contextlib
-import inspect
 import logging
 import os
 import posixpath
@@ -191,9 +190,9 @@ def _has_reference_under(root: str, sorted_refs: list[str]) -> bool:
 # ``_rm_file``) that raise NotImplementedError unless the filesystem defines
 # them, so the presence of a method alone says nothing. For an async
 # filesystem, ``exists``, ``size`` and ``isdir`` are built on ``_info``, not on
-# ``_ls``; and ``rm_file`` is built on ``_rm_file``, which only recent fsspec
-# releases build on ``_rm``, so a filesystem that defines only ``_rm`` has
-# its files deleted with ``rm`` (see ``_file_remover``).
+# ``_ls``; and ``rm_file`` is built on ``_rm_file``. Recent fsspec releases
+# build an async ``_rm_file`` on ``_rm``, which may expand the path as a
+# pattern, so an async filesystem must define ``rm_file`` or ``_rm_file``.
 _SYNC_PROVIDERS = {
     "walk": ("walk", "ls"),
     "exists": ("exists", "info", "ls"),
@@ -204,7 +203,7 @@ _SYNC_PROVIDERS = {
 _ASYNC_PROVIDERS = {
     "walk": ("walk", "_walk", "ls", "_ls"),
     "exists": ("exists", "_exists", "info", "_info"),
-    "rm_file": ("rm_file", "_rm_file", "_rm"),
+    "rm_file": ("rm_file", "_rm_file"),
     "size or info": ("size", "_size", "info", "_info"),
     "isdir": ("isdir", "_isdir", "info", "_info"),
 }
@@ -243,33 +242,6 @@ def _missing_operations(fs) -> list[str]:
         return missing
     providers = _ASYNC_PROVIDERS if isinstance(fs, AsyncFileSystem) else _SYNC_PROVIDERS
     return [op for op, names in providers.items() if not any(_defines(fs, n) for n in names)]
-
-
-def _file_remover(fs) -> Callable[[str], Any]:
-    """
-    The call that deletes one file from ``fs``.
-
-    ``rm_file``, except for an async fsspec filesystem that defines ``_rm`` but
-    neither ``rm_file`` nor ``_rm_file`` (adlfs before 2026.2): fsspec
-    releases before 2026.1 do not build ``rm_file`` on ``_rm``, so its files
-    are deleted with a non-recursive ``rm``, which is told not to expand the
-    path as a pattern when it accepts ``expand_path``.
-    """
-    _, AsyncFileSystem = _fsspec_classes()
-    if (
-        AsyncFileSystem is not None
-        and isinstance(fs, AsyncFileSystem)
-        and not _defines(fs, "rm_file")
-        and not _defines(fs, "_rm_file")
-        and _defines(fs, "_rm")
-    ):
-        try:
-            literal = "expand_path" in inspect.signature(type(fs)._rm).parameters
-        except (TypeError, ValueError):
-            literal = False
-        options = {"recursive": False, "expand_path": False} if literal else {"recursive": False}
-        return lambda path: fs.rm(path, **options)
-    return fs.rm_file
 
 
 def store_location(spec: dict) -> tuple:
@@ -1154,7 +1126,7 @@ class GarbageCollector:
                 removed += 1
                 continue
             try:
-                _file_remover(fs)(full)
+                fs.rm_file(full)
                 removed += 1
             except FileNotFoundError:
                 pass
@@ -1326,7 +1298,7 @@ class GarbageCollector:
         full = self.backend._full_path(rel)
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(_file_remover(self.backend.fs), full)
+            future = executor.submit(self.backend.fs.rm_file, full)
             done, _ = concurrent.futures.wait([future], timeout=max(0.0, deadline - time.monotonic()))
             if not done:
                 logger.warning(
