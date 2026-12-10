@@ -366,7 +366,7 @@ def test_aggregation_keeps_renamed_attributes(lab):
     Subject, Session, *_ = lab
     Subject.insert([dict(subject_id=1, species="mouse"), dict(subject_id=2, species="rat")])
     Session.insert([dict(subject_id=1, session=1), dict(subject_id=1, session=2)])
-    result = Subject.proj(kind="species").aggr(Session, ..., n="count(*)").to_dicts(order_by="subject_id")
+    result = Subject.proj(kind="species").aggr(Session, ..., n="count(session)").to_dicts(order_by="subject_id")
     assert result == [dict(subject_id=1, kind="mouse", n=2), dict(subject_id=2, kind="rat", n=0)]
 
 
