@@ -767,7 +767,7 @@ class QueryExpression:
 
         A computation that uses an attribute of ``self`` outside the primary key must wrap
         it in ``ANY_VALUE(...)``, which states that it has one value per group. PostgreSQL
-        requires this; MySQL and DuckDB accept it too.
+        requires this; MySQL accepts it too.
 
         To order the result with ``dj.Top``, order by the name of a computed attribute, not
         by its expression: ``order_by="n DESC"``, not ``order_by="count(session_idx) DESC"``.
@@ -786,10 +786,15 @@ class QueryExpression:
 
             Subject.aggr(SubjectNote.proj(present="1"), n="count(present)")
 
-        Use an attribute of ``self`` in a computation::
+        Use an attribute of ``self`` in a computation (``* 1.0`` gives a fractional ratio on
+        every backend, and ``NULLIF`` gives NULL for a subject with no sessions instead of a
+        division by zero)::
 
             per_subject = Subject.aggr(Session, n_sessions="count(session_idx)")
-            per_subject.aggr(Trial, n_trials_per_session="count(trial_idx) / ANY_VALUE(n_sessions)")
+            per_subject.aggr(
+                Trial,
+                n_trials_per_session="count(trial_idx) * 1.0 / NULLIF(ANY_VALUE(n_sessions), 0)",
+            )
 
         The five subjects with the most sessions::
 

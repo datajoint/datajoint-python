@@ -128,10 +128,12 @@ def test_ratio_with_kept_attribute(tables):
     """The example in the aggr docstring runs on every backend."""
     Subject, Session, Trial = tables
     per_subject = Subject.aggr(Session, n_sessions="count(session_id)")
-    q = per_subject.aggr(Trial, n_trials_per_session="count(trial_id) / ANY_VALUE(n_sessions)", exclude_nonmatching=True)
-    ratios = dict(rows(q, "subject_id", "n_trials_per_session"))
-    assert set(ratios) == {1, 2}
-    assert ratios[2] == 1
+    q = per_subject.aggr(
+        Trial,
+        n_trials_per_session="count(trial_id) * 1.0 / NULLIF(ANY_VALUE(n_sessions), 0)",
+    )
+    ratios = {k: None if v is None else float(v) for k, v in rows(q, "subject_id", "n_trials_per_session")}
+    assert ratios == {1: 1.5, 2: 1.0, 3: None}
 
 
 def test_top_ordered_by_aggregate_alias(tables):
