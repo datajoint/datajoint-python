@@ -25,7 +25,7 @@ from .preview import preview, repr_html
 logger = logging.getLogger(__name__.split(".")[0])
 
 
-def _select_list(heading, fields, adapter) -> str:
+def _select_list(heading, fields, adapter, any_value=frozenset()) -> str:
     """
     The SELECT list for ``fields``.
 
@@ -34,7 +34,7 @@ def _select_list(heading, fields, adapter) -> str:
     an empty SELECT list. Rows are read by attribute name, so the constant is
     never returned.
     """
-    return heading.as_sql(fields, adapter=adapter) if fields else "1"
+    return heading.as_sql(fields, adapter=adapter, any_value=any_value) if fields else "1"
 
 
 class QueryExpression:
@@ -1415,6 +1415,11 @@ class Aggregation(QueryExpression):
     # True when grouping by a table whose primary key is empty (a singleton table):
     # the result then has a row only when the input does, unlike ``dj.U().aggr(...)``.
     _drop_empty_group = False
+    # Attributes of the grouping operand that are not in GROUP BY. Each has one value
+    # per group, and the SELECT states this with ANY_VALUE(...). PostgreSQL infers it
+    # only for the columns of a table grouped by its primary key, not for the columns
+    # of a subquery (#1809).
+    _any_value = frozenset()
     _subquery_alias_count = count()
 
     @classmethod
@@ -1465,6 +1470,7 @@ class Aggregation(QueryExpression):
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
         result._drop_empty_group = not result._grouping_attributes
+        result._any_value = frozenset(groupby.heading.names) - set(result._grouping_attributes)
 
         return result
 
@@ -1473,7 +1479,7 @@ class Aggregation(QueryExpression):
 
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
-        fields = _select_list(self.heading, fields or self.heading.names, adapter)
+        fields = _select_list(self.heading, fields or self.heading.names, adapter, any_value=self._any_value)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
