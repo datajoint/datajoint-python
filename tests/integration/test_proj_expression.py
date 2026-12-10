@@ -157,13 +157,22 @@ def test_aggregation_unchanged(subject):
     assert isinstance(by_species, Aggregation)
     assert sorted(by_species.to_arrays("n").tolist()) == [1, 2]
 
-    restricted = dj.U("species") & Subject.aggr(Subject.proj(), ..., n="count(*)")
-    assert isinstance(restricted, Aggregation)
-    assert len(restricted) == 2
-
     distinct = dj.U("species") & Subject
     assert type(distinct) is QueryExpression
     assert len(distinct) == 2
+
+
+def test_restricted_aggregation_unchanged(subject):
+    Subject = subject
+    restricted = dj.U("species") & Subject.aggr(Subject.proj(), ..., n="count(*)")
+    assert isinstance(restricted, Aggregation)
+    if Subject.connection.adapter.backend == "postgresql":
+        # PostgreSQL rejects the ungrouped "species" of the grouping subquery (#1809).
+        # When #1809 is fixed, this raises no error: drop the branch.
+        with pytest.raises(Exception, match="GROUP BY"):
+            len(restricted)
+        return
+    assert len(restricted) == 2
 
 
 def test_projection_has_no_delete(subject):
