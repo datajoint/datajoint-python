@@ -173,7 +173,9 @@ class Top:
     order_by : str or list[str] or None, optional
         Attributes to order by. ``"KEY"`` for primary key order.
         ``None`` means inherit ordering from an existing Top (or default to KEY).
-        Default ``"KEY"``.
+        Default ``"KEY"``. On an aggregation, order by the name of a computed
+        attribute, not by its aggregate expression: ``"n DESC"``, not
+        ``"count(session_idx) DESC"``.
     offset : int, optional
         Number of rows to skip. Default 0.
 
