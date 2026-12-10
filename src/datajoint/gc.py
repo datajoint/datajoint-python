@@ -454,16 +454,14 @@ class GarbageCollector:
         The server then releases the session's unit locks soon after the
         collector's host disappears. It is set only once the scan and the store
         listing are done: listing a large store sends no statement on the
-        session and can take longer than the limit, while no lock is held.
+        session and can take longer than the limit, while no lock is held. An
+        error here stops the run before it changes anything.
         """
         idle = self._idle_limit()
-        try:
-            if session.backend == "mysql":
-                session.query(f"SET SESSION wait_timeout = {max(1, int(idle))}")
-            elif session.backend == "postgresql":
-                session.query(f"SET idle_session_timeout = {max(1, int(idle * 1000))}")
-        except Exception as err:  # e.g. PostgreSQL before 14 has no idle_session_timeout
-            logger.debug(f"Could not set the idle limit of the garbage collection session: {err}")
+        if session.backend == "mysql":
+            session.query(f"SET SESSION wait_timeout = {max(1, int(idle))}")
+        elif session.backend == "postgresql":
+            session.query(f"SET idle_session_timeout = {max(1, int(idle * 1000))}")
 
     @contextlib.contextmanager
     def _run_session(self):
