@@ -193,21 +193,23 @@ def _has_reference_under(root: str, sorted_refs: list[str]) -> bool:
 # ``_ls``; and ``rm_file`` is built on ``_rm_file``. Recent fsspec releases
 # build an async ``_rm_file`` on ``_rm``, which may expand the path as a
 # pattern, so an async filesystem must define ``rm_file`` or ``_rm_file``.
+# Collection lists folders with ``ls`` itself (see ``gc_lock.walk_strict``),
+# so a filesystem that defines ``walk`` but not ``ls`` is refused.
 _SYNC_PROVIDERS = {
-    "walk": ("walk", "ls"),
+    "ls": ("ls",),
     "exists": ("exists", "info", "ls"),
     "rm_file": ("rm_file", "_rm"),
     "size or info": ("size", "info", "ls"),
     "isdir": ("isdir", "info", "ls"),
 }
 _ASYNC_PROVIDERS = {
-    "walk": ("walk", "_walk", "ls", "_ls"),
+    "ls": ("ls", "_ls"),
     "exists": ("exists", "_exists", "info", "_info"),
     "rm_file": ("rm_file", "_rm_file"),
     "size or info": ("size", "_size", "info", "_info"),
     "isdir": ("isdir", "_isdir", "info", "_info"),
 }
-_OPERATIONS = ("walk", "exists", "rm_file", "isdir")
+_OPERATIONS = ("ls", "exists", "rm_file", "isdir")
 
 
 def _fsspec_classes():
@@ -357,7 +359,7 @@ class GarbageCollector:
     DataJointError
         If no schema is given, the schemas use different connections, the
         store is not configured, or the store's filesystem lacks an operation
-        that collection needs (``walk``, ``exists``, ``size`` or ``info``,
+        that collection needs (``ls``, ``exists``, ``size`` or ``info``,
         ``rm_file`` and ``isdir``).
     """
 

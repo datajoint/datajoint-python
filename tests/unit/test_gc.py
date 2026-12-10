@@ -176,24 +176,47 @@ class TestFilesystemOperations:
     """The constructor raises if the store's filesystem lacks an operation collection needs."""
 
     def test_complete_filesystem_is_accepted(self):
-        _collector_over(_Fs("walk", "exists", "size", "rm_file", "isdir"))
+        _collector_over(_Fs("ls", "exists", "size", "rm_file", "isdir"))
 
     def test_info_alone_is_accepted_for_sizes(self):
-        _collector_over(_Fs("walk", "exists", "info", "rm_file", "isdir"))
+        _collector_over(_Fs("ls", "exists", "info", "rm_file", "isdir"))
 
     def test_missing_single_file_deletion_raises(self):
         with pytest.raises(DataJointError, match="rm_file"):
-            _collector_over(_Fs("walk", "exists", "size", "isdir"))
+            _collector_over(_Fs("ls", "exists", "size", "isdir"))
 
     def test_missing_size_and_info_raises(self):
         with pytest.raises(DataJointError, match="size or info"):
-            _collector_over(_Fs("walk", "exists", "rm_file", "isdir"))
+            _collector_over(_Fs("ls", "exists", "rm_file", "isdir"))
 
-    def test_missing_walk_or_exists_raises(self):
-        with pytest.raises(DataJointError, match="walk"):
+    def test_missing_ls_or_exists_raises(self):
+        with pytest.raises(DataJointError, match="needs: ls"):
             _collector_over(_Fs("exists", "size", "rm_file", "isdir"))
         with pytest.raises(DataJointError, match="exists"):
-            _collector_over(_Fs("walk", "size", "rm_file", "isdir"))
+            _collector_over(_Fs("ls", "size", "rm_file", "isdir"))
+
+    def test_walk_without_ls_raises(self):
+        """Collection lists folders with ls; walk alone treats a folder it cannot list as empty."""
+        with pytest.raises(DataJointError, match="needs: ls"):
+            _collector_over(_Fs("walk", "exists", "size", "rm_file", "isdir"))
+
+    def test_fsspec_filesystem_defining_walk_but_not_ls_raises(self):
+        from fsspec.spec import AbstractFileSystem
+
+        class WalkOnly(AbstractFileSystem):
+            protocol = "walk_only_gc_test"
+
+            def walk(self, path, **kwargs):
+                return iter(())
+
+            def info(self, path, **kwargs):
+                return {"name": path, "type": "file", "size": 0}
+
+            def rm_file(self, path):
+                pass
+
+        with pytest.raises(DataJointError, match="lacks operations that garbage collection needs: ls"):
+            _collector_over(WalkOnly(skip_instance_cache=True))
 
     def test_fsspec_placeholders_do_not_count(self):
         """An fsspec subclass provides an operation only by defining a method that implements it."""
@@ -202,7 +225,7 @@ class TestFilesystemOperations:
         class Bare(AbstractFileSystem):
             protocol = "bare_gc_test"
 
-        with pytest.raises(DataJointError, match="walk, exists, rm_file, size or info"):
+        with pytest.raises(DataJointError, match="ls, exists, rm_file, size or info"):
             _collector_over(Bare(skip_instance_cache=True))
 
     def test_fsspec_filesystem_overriding_rm_only_lacks_single_file_deletion(self):
@@ -251,7 +274,7 @@ class TestFilesystemOperations:
 
     def test_missing_isdir_raises(self):
         with pytest.raises(DataJointError, match="isdir"):
-            _collector_over(_Fs("walk", "exists", "size", "rm_file"))
+            _collector_over(_Fs("ls", "exists", "size", "rm_file"))
 
     def test_async_listing_alone_does_not_provide_exists_or_sizes(self):
         """For an async filesystem, exists, size and isdir are built on _info, not on _ls."""
@@ -335,8 +358,30 @@ class TestFilesystemOperations:
         finally:
             (tmp_path / "s" / "b").chmod(0o755)
 
+    def test_filesystem_outside_fsspec_is_listed_with_ls(self):
+        """A filesystem that is not an fsspec subclass is listed with its ls, folder by folder."""
+        from datajoint.gc_lock import walk_strict
+
+        tree = {
+            "/r/s": [{"name": "/r/s/a", "type": "directory"}, {"name": "/r/s/f", "type": "file"}],
+            "/r/s/a": [{"name": "/r/s/a/g", "type": "file"}],
+        }
+
+        class Plain:
+            def ls(self, path, detail=True):
+                if path not in tree:
+                    raise FileNotFoundError(path)
+                return tree[path]
+
+            def walk(self, path):
+                raise AssertionError("walk must not be used")
+
+        listed = sorted((root, tuple(files)) for root, _dirs, files in walk_strict(Plain(), "/r/s/"))
+        assert listed == [("/r/s", ("f",)), ("/r/s/a", ("g",))]
+        assert list(walk_strict(Plain(), "/r/missing")) == []
+
     def test_without_modified_temporary_files_are_kept(self):
-        fs = _Fs("walk", "exists", "size", "rm_file", "isdir")
+        fs = _Fs("ls", "exists", "size", "rm_file", "isdir")
         collector = _collector_over(fs)
         collector.config.gc.grace_seconds = 0
         survey = MagicMock()
@@ -348,7 +393,7 @@ class TestFilesystemOperations:
     def test_with_modified_old_temporary_files_are_removed(self):
         import datetime
 
-        fs = _Fs("walk", "exists", "size", "rm_file", "isdir", "modified")
+        fs = _Fs("ls", "exists", "size", "rm_file", "isdir", "modified")
         fs.modified.return_value = datetime.datetime.fromtimestamp(1000, tz=datetime.timezone.utc)
         collector = _collector_over(fs)
         collector.config.gc.grace_seconds = 0

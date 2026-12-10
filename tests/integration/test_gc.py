@@ -322,7 +322,7 @@ class TestGarbageCollectorConstruction:
             "schema_prefix": "_schema",
         }
         backend = MagicMock()
-        backend.fs = MagicMock(spec=["walk", "exists", "info"])  # no rm_file
+        backend.fs = MagicMock(spec=["ls", "exists", "info", "isdir"])  # no rm_file
         with patch("datajoint.gc.get_store_backend", return_value=backend):
             with pytest.raises(DataJointError, match="rm_file"):
                 gc.GarbageCollector(MagicMock(), config=cfg)
@@ -1110,7 +1110,7 @@ class TestScanErrorGuard:
             for p in self._patches():
                 es.enter_context(p)
             collector = _mock_collector()
-            collector.backend.fs.walk.side_effect = PermissionError("s3 access denied")
+            collector.backend.fs.ls.side_effect = PermissionError("s3 access denied")
             collector.backend._full_path.return_value = "/root"
             ensure = es.enter_context(patch("datajoint.gc.ensure_gc_mark_table"))
             with pytest.raises(DataJointError, match="Refusing to"):
@@ -1135,7 +1135,7 @@ class TestScanErrorGuard:
             for p in self._patches():
                 es.enter_context(p)
             collector = _mock_collector()
-            collector.backend.fs.walk.side_effect = PermissionError("s3 access denied")
+            collector.backend.fs.ls.side_effect = PermissionError("s3 access denied")
             collector.backend._full_path.return_value = "/root"
             stats = collector.collect()  # dry_run=True → returns rather than raising
 
@@ -1150,7 +1150,7 @@ class TestScanErrorGuard:
                 es.enter_context(p)
             collector = _mock_collector()
             collector.backend._full_path.side_effect = lambda p: f"/root/{p}".rstrip("/")
-            collector.backend.fs.walk.return_value = [("/root/_hash/s", [], ["a" * 26])]
+            collector.backend.fs.ls.return_value = [{"name": "/root/_hash/s/" + "a" * 26, "type": "file"}]
             collector.backend.fs.size.side_effect = OSError("no size")
             stats = collector.collect()
         assert any("could not size" in e for e in stats["scan_errors"])

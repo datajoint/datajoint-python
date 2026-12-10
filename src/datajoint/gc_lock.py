@@ -481,23 +481,21 @@ def check_unit(connection, path: str, store_name: str | None, config) -> None:
 
 def walk_strict(fs, path: str):
     """
-    Walk the folder ``path`` like ``fs.walk``, raising an error in listing a folder.
+    Walk the folder ``path`` by listing each folder with ``ls``, raising an error in listing a folder.
 
     fsspec's ``walk`` treats a folder it cannot list as empty, and its
-    ``on_error`` option reaches only the top folder. For an fsspec filesystem
-    that defines ``ls`` (or ``_ls``), this lists each folder with ``ls``: a
-    folder that is missing (``path`` itself, or one deleted meanwhile) counts
-    as empty, and any other error is raised. Other filesystems are walked
-    with their own ``walk``.
+    ``on_error`` option reaches only the top folder, so collection does not
+    use it. Each folder is listed with ``fs.ls(folder, detail=True)``, which
+    returns entries with a ``name`` and a ``type`` (``"directory"`` for a
+    folder). A folder that is missing (``path`` itself, or one deleted
+    meanwhile) counts as empty, and any other error is raised.
 
     Yields ``(folder, subfolder names, file names)``.
     """
     from fsspec.spec import AbstractFileSystem
 
-    if not isinstance(fs, AbstractFileSystem) or not defines_any(fs, ("ls", "_ls")):
-        yield from fs.walk(path)
-        return
-    pending = [fs._strip_protocol(path).rstrip("/")]
+    root = fs._strip_protocol(path) if isinstance(fs, AbstractFileSystem) else str(path)
+    pending = [root.rstrip("/")]
     while pending:
         folder = pending.pop()
         try:
