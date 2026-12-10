@@ -461,7 +461,9 @@ class GarbageCollector:
         collector's host disappears. It is set only once the scan and the store
         listing are done: listing a large store sends no statement on the
         session and can take longer than the limit, while no lock is held. An
-        error here stops the run before it changes anything.
+        error here stops that phase (mark, purge or restore) before it changes
+        anything; in :meth:`collect`, an error in the purge phase leaves the
+        labels the mark phase set, as any purge error does.
         """
         idle = self._idle_limit()
         if session.backend == "mysql":
