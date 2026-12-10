@@ -20,6 +20,7 @@ import pandas
 
 from .errors import DataJointError
 from .codecs import decode_attribute
+from .heading import _source_attribute
 from .preview import preview, repr_html
 
 logger = logging.getLogger(__name__.split(".")[0])
@@ -694,6 +695,11 @@ class QueryExpression:
         used.update(replicate_map.values())
         used.intersection_update(self.heading.names)
         need_subquery = isinstance(self, Union) or any(self.heading[name].attribute_expression is not None for name in used)
+        if not need_subquery and isinstance(self, Aggregation) and self._projected:
+            # A computation on a kept attribute of a finished aggregation applies to its
+            # one value per group, so it is computed outside the GROUP BY.
+            computed = set(q for v in compute_map.values() for q in extract_column_names(v, backend))
+            need_subquery = bool(computed & self._any_value)
         if not need_subquery and self.restriction:
             # need a subquery if the restriction applies to attributes that have been renamed
             need_subquery = any(name in self.restriction_attributes for name in self.heading.new_attributes)
@@ -779,7 +785,9 @@ class QueryExpression:
             attributes.discard(Ellipsis)
             attributes.update(self.heading.secondary_attributes)
         keep_all_rows = not exclude_nonmatching
-        return Aggregation.create(self, group=group, keep_all_rows=keep_all_rows).proj(*attributes, **named_attributes)
+        result = Aggregation.create(self, group=group, keep_all_rows=keep_all_rows).proj(*attributes, **named_attributes)
+        result._projected = True
+        return result
 
     aggregate = aggr  # alias for aggr
 
@@ -1432,6 +1440,9 @@ class Aggregation(QueryExpression):
     # only for the columns of a table grouped by its primary key, not for the columns
     # of a subquery (#1809).
     _any_value = frozenset()
+    # True once aggr() has applied its projection. A later projection that computes on
+    # a kept attribute then needs a subquery (see QueryExpression.proj).
+    _projected = False
     _subquery_alias_count = count()
 
     @classmethod
@@ -1481,7 +1492,14 @@ class Aggregation(QueryExpression):
         result._keyed = join._built_from_keyed_tables()
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
-        result._any_value = frozenset(groupby.heading.names) - set(result._grouping_attributes)
+        # Source names, so that an attribute that the grouping operand renamed without a
+        # subquery is matched by the name that as_sql selects.
+        grouped = set(result._grouping_attributes)
+        result._any_value = frozenset(
+            _source_attribute(join.heading[name].attribute_expression, name)
+            for name in groupby.heading.names
+            if name not in grouped
+        ) - {None}
 
         return result
 
@@ -1525,7 +1543,10 @@ class Aggregation(QueryExpression):
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
-        if adapter.backend == "postgresql" and self.restriction:
+        # dj.Top uses the same wrapper, so that its ORDER BY, like the WHERE, refers to the
+        # selected attributes: an expression on a kept attribute would otherwise name the
+        # ungrouped input column.
+        if adapter.backend == "postgresql" and (self.restriction or self._top is not None):
             # Generate inner query without HAVING
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",
@@ -1536,7 +1557,8 @@ class Aggregation(QueryExpression):
             )
             # Wrap in subquery with WHERE for the HAVING conditions
             subquery_alias = adapter.quote_identifier(f"_aggr{next(self._subquery_alias_count)}")
-            return f"SELECT * FROM ({inner_sql}) AS {subquery_alias} WHERE ({conditions}){self.sorting_clauses()}"
+            where = f" WHERE ({conditions})" if self.restriction else ""
+            return f"SELECT * FROM ({inner_sql}) AS {subquery_alias}{where}{self.sorting_clauses()}"
         else:
             # MySQL path: use HAVING directly, which MySQL also accepts without GROUP BY
             return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(

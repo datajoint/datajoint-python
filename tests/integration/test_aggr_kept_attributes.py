@@ -142,6 +142,36 @@ def test_top_ordered_by_kept_attribute(tables):
     assert rows(top, "subject_id", "n_sessions") == [(1, 2)]
 
 
+def test_top_ordered_by_expression_on_kept_attribute(tables):
+    """The ORDER BY of dj.Top refers to the kept attribute, not to the ungrouped input column."""
+    Subject, Session, Trial = tables
+    per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
+    q = per_subject.aggr(Trial, ..., n_trials="count(trial_id)")
+    top = q & dj.Top(limit=2, order_by="length(species) DESC, subject_id")
+    assert rows(top, "subject_id", "species") == [(1, "mouse"), (3, "mouse")]
+    top = (q & "n_trials > 0") & dj.Top(limit=1, order_by="length(species), subject_id")
+    assert rows(top, "subject_id", "species") == [(2, "rat")]
+
+
+def test_keep_attribute_renamed_by_projection_of_aggregation(tables):
+    """The grouping operand is an aggregation that renames an attribute without a subquery."""
+    Subject, Session, Trial = tables
+    per_subject = Subject.aggr(Session, n_sessions="count(session_id)")
+    q = per_subject.proj(m="n_sessions").aggr(Trial, "m", n="count(trial_id)")
+    assert rows(q, "subject_id", "m", "n") == [(1, 2, 3), (2, 1, 1), (3, 0, 0)]
+
+
+def test_projection_computes_on_kept_attribute(tables):
+    """A projection after aggr computes on the one value per group of a kept attribute."""
+    Subject, Session, Trial = tables
+    per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
+    q = per_subject.aggr(Trial, ..., n_trials="count(trial_id)")
+    assert rows(q.proj(z="n_sessions * 2"), "subject_id", "z") == [(1, 4), (2, 2), (3, 0)]
+    assert rows(q.proj(z="concat(species, '!')"), "subject_id", "z") == [(1, "mouse!"), (2, "rat!"), (3, "mouse!")]
+    assert rows((q & "species = 'mouse'").proj(z="n_sessions + n_trials"), "subject_id", "z") == [(1, 5), (3, 0)]
+    assert rows(q.proj(sp="species"), "subject_id", "sp") == [(1, "mouse"), (2, "rat"), (3, "mouse")]
+
+
 def test_union_with_kept_attribute(tables):
     Subject, Session, Trial = tables
     per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
