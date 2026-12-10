@@ -158,6 +158,33 @@ def _warn_if_old_mysql(version_str: str) -> None:
         )
 
 
+MIN_POSTGRES_VERSION = (16,)
+
+
+def _warn_if_old_postgres(version_str: str) -> None:
+    """
+    Emit a UserWarning if `version_str` is a PostgreSQL release older than MIN_POSTGRES_VERSION.
+
+    DataJoint warns rather than refuses: on older servers, most queries run, but an
+    aggregation that keeps attributes of its grouping operand fails, because the generated
+    SELECT wraps them in ANY_VALUE(), which PostgreSQL added in version 16. Unparsable
+    version strings are ignored.
+    """
+    match = re.match(r"(\d+)", version_str)
+    if match is None:
+        return
+    if int(match.group(1)) < MIN_POSTGRES_VERSION[0]:
+        minimum = ".".join(str(v) for v in MIN_POSTGRES_VERSION)
+        warnings.warn(
+            f"DataJoint requires PostgreSQL {minimum} or later (server reports {version_str}). "
+            f"Generated queries use ANY_VALUE(), which PostgreSQL added in version {minimum}: "
+            f"an aggregation (aggr) that keeps attributes of the grouped expression fails on "
+            f"older servers. Upgrade the server to PostgreSQL {minimum} or later.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 class EmulatedCursor:
     """acts like a cursor"""
 
@@ -275,6 +302,8 @@ class Connection:
                 version = self.query("SELECT @@version").fetchone()[0]
                 _warn_if_mariadb(version)
                 _warn_if_old_mysql(version)
+            elif self.adapter.backend == "postgresql":
+                _warn_if_old_postgres(self.query("SHOW server_version").fetchone()[0])
         else:
             raise errors.LostConnectionError(
                 f"Connection failed {self.conn_info['user']}@{self.conn_info['host']}:{self.conn_info['port']}"

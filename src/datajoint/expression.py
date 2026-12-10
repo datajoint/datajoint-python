@@ -1427,6 +1427,11 @@ class Aggregation(QueryExpression):
     """
 
     _left_restrict = None  # the pre-GROUP BY conditions for the WHERE clause
+    # Attributes of the grouping operand that are not in GROUP BY. Each has one value
+    # per group, and the SELECT states this with ANY_VALUE(...). PostgreSQL infers it
+    # only for the columns of a table grouped by its primary key, not for the columns
+    # of a subquery (#1809).
+    _any_value = frozenset()
     _subquery_alias_count = count()
 
     @classmethod
@@ -1476,6 +1481,7 @@ class Aggregation(QueryExpression):
         result._keyed = join._built_from_keyed_tables()
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
+        result._any_value = frozenset(groupby.heading.names) - set(result._grouping_attributes)
 
         return result
 
@@ -1505,7 +1511,7 @@ class Aggregation(QueryExpression):
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
         from_ = self.from_clause(fields)
-        fields = self.heading.as_sql(fields or self.heading.names, adapter=adapter)
+        fields = self.heading.as_sql(fields or self.heading.names, adapter=adapter, any_value=self._any_value)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
