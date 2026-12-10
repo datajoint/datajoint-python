@@ -1,4 +1,4 @@
-# Development environment with MySQL, PostgreSQL, and S3 (SeaweedFS) services
+# Development environment with PostgreSQL, MySQL, and S3 (SeaweedFS) services
 #
 # NOTE: docker-compose is OPTIONAL for running tests.
 # Tests use testcontainers to automatically manage containers.
@@ -6,12 +6,27 @@
 #
 # Use docker-compose for development/debugging when you want
 # persistent containers that survive test runs:
-#   docker compose up -d db s3      # Start services manually
-#   pytest tests/                    # Tests will use these containers
+#   docker compose up -d postgres db s3               # Start services manually
+#   DJ_USE_EXTERNAL_CONTAINERS=1 pytest tests/         # Tests will use these containers
+#
+# PostgreSQL is DataJoint's default backend. The MySQL service is `db`.
 #
 # Full Docker testing (CI):
 #   docker compose --profile test up djtest --build
 services:
+  postgres:
+    image: postgres:${POSTGRES_VER:-15}
+    environment:
+      - POSTGRES_PASSWORD=${PG_PASS:-password}
+      - POSTGRES_USER=${PG_USER:-postgres}
+      - POSTGRES_DB=${PG_DB:-test}
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      timeout: 30s
+      retries: 5
+      interval: 15s
   db:
     # Same image as the test fixture in tests/conftest.py (MYSQL_VER=8.0 for MySQL 8.0)
     image: mysql:${MYSQL_VER:-8.4}
@@ -23,19 +38,6 @@ services:
       # 127.0.0.1 forces TCP: the temporary server that the official image runs
       # during first-start initialization listens only on the socket.
       test: [ "CMD", "mysqladmin", "ping", "-h", "127.0.0.1" ]
-      timeout: 30s
-      retries: 5
-      interval: 15s
-  postgres:
-    image: postgres:${POSTGRES_VER:-15}
-    environment:
-      - POSTGRES_PASSWORD=${PG_PASS:-password}
-      - POSTGRES_USER=${PG_USER:-postgres}
-      - POSTGRES_DB=${PG_DB:-test}
-    ports:
-      - "5432:5432"
-    healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
       timeout: 30s
       retries: 5
       interval: 15s
@@ -64,23 +66,26 @@ services:
         # Package version installed in the image; the build has no .git to read it from
         DJ_BUILD_VERSION: ${DJ_BUILD_VERSION:-0.0.0+docker}
     depends_on:
-      db:
-        condition: service_healthy
       postgres:
+        condition: service_healthy
+      db:
         condition: service_healthy
       s3:
         condition: service_healthy
     environment:
+      - DJ_PG_HOST=postgres
+      - DJ_PG_USER=postgres
+      - DJ_PG_PASS=password
+      - DJ_PG_PORT=5432
+      # DJ_HOST, DJ_USER, and DJ_PASS name the MySQL service, which the test suite
+      # reads as its MySQL server, so DJ_BACKEND selects the matching backend.
+      - DJ_BACKEND=mysql
       - DJ_HOST=db
       - DJ_USER=root
       - DJ_PASS=password
       - DJ_TEST_HOST=db
       - DJ_TEST_USER=datajoint
       - DJ_TEST_PASSWORD=datajoint
-      - DJ_PG_HOST=postgres
-      - DJ_PG_USER=postgres
-      - DJ_PG_PASS=password
-      - DJ_PG_PORT=5432
       - S3_ENDPOINT=s3:8333
       - S3_ACCESS_KEY=datajoint
       - S3_SECRET_KEY=datajoint
