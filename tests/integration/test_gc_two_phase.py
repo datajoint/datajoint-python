@@ -333,10 +333,14 @@ def test_collect_runs_mark_then_purge(schemas):
 
 
 def test_schema_name_with_equals(connection_by_backend, backend, prefix, mock_stores, caplog):
-    """A schema whose name contains "=": its hash files are collected, its schema-addressed section is skipped."""
+    """An existing schema whose name contains "=": its hash files are collected, its schema-addressed section is skipped.
+
+    New schemas with such names are refused, so the schema is created with SQL, as one made before 2.4 would be.
+    """
     dj.config.stores["default"] = "local"  # restored by mock_stores
     name = f"{prefix}_test_gc2_k=v_{backend}"
     _clear_sections([name], stores=("local",))
+    connection_by_backend.query(connection_by_backend.adapter.create_schema_sql(name))
     schema = dj.Schema(name, context={c.__name__: c for c in _TABLES}, connection=connection_by_backend)
     try:
         schema(Gc2Blob)
@@ -361,6 +365,15 @@ def test_schema_name_with_equals(connection_by_backend, backend, prefix, mock_st
     finally:
         schema.drop(prompt=False)
         _clear_sections([name], stores=("local",))
+
+
+@pytest.mark.parametrize("infix", ["k=v", "k/v"])
+def test_new_schema_name_with_equals_or_slash_is_refused(connection_by_backend, backend, prefix, infix):
+    """Creating a schema whose name contains "=" or "/" raises, and creates nothing on the server."""
+    name = f"{prefix}_test_gc2_{infix}_{backend}"
+    with pytest.raises(DataJointError, match="must not contain '=' or '/'"):
+        dj.Schema(name, connection=connection_by_backend)
+    assert name not in dj.list_schemas(connection=connection_by_backend)
 
 
 def test_grace_seconds_zero_warns(schemas):

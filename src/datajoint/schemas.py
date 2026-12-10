@@ -157,8 +157,9 @@ class _Schema:
         Raises
         ------
         DataJointError
-            If schema_name is None and schema not yet activated, or if
-            schema already activated for a different database.
+            If schema_name is None and schema not yet activated, if
+            schema already activated for a different database, or if a new
+            schema's name contains ``=`` or ``/``.
         """
         if schema_name is None:
             if self.exists:
@@ -193,6 +194,13 @@ class _Schema:
                     "Database `{name}` has not yet been declared. Set argument create_schema=True to create it.".format(
                         name=schema_name
                     )
+                )
+            if "=" in schema_name or "/" in schema_name:
+                # Object-store paths embed the schema name: "/" splits it into folders, and a
+                # folder name that contains "=" is read as a partition folder (attr=value).
+                raise DataJointError(
+                    f"Cannot create schema `{schema_name}`: a schema name must not contain '=' or '/', "
+                    "because object-store paths embed the schema name. Existing schemas with such names still load."
                 )
             # create database
             logger.debug("Creating schema `{name}`.".format(name=schema_name))
