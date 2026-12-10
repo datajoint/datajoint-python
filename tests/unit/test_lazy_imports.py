@@ -2,9 +2,11 @@
 Tests for lazy import behavior.
 
 These tests verify that heavy dependencies (networkx, matplotlib, click)
-are not loaded until their associated features are accessed.
+are not loaded until their associated features are accessed, and that
+``import datajoint`` loads no database driver.
 """
 
+import subprocess
 import sys
 
 
@@ -69,3 +71,40 @@ def test_core_imports_available(fresh_datajoint_import):
     # Heavy modules should still not be loaded
     assert "datajoint.diagram" not in sys.modules
     assert "datajoint.cli" not in sys.modules
+
+
+def test_import_loads_no_database_driver():
+    """import datajoint should not import pymysql or psycopg2.
+
+    Drivers are optional extras, so the import must succeed without them and
+    leave the driver to the adapter that connects. A fresh interpreter is used
+    so that drivers already imported by other tests do not hide the import.
+    """
+    code = (
+        "import sys, warnings\n"
+        "warnings.simplefilter('ignore')\n"
+        "import datajoint\n"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in ('pymysql', 'psycopg2')))\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "[]", f"import datajoint loaded database drivers: {result.stdout.strip()}"
+
+
+def test_attribute_sql_needs_no_mysql_driver():
+    """Attribute.sql quotes in MySQL syntax without the pymysql driver.
+
+    A fresh interpreter blocks pymysql, as on an install with only the
+    postgres extra; the MySQL quoting methods are static and need no adapter.
+    """
+    code = (
+        "import sys, warnings\n"
+        "warnings.simplefilter('ignore')\n"
+        "sys.modules['pymysql'] = None\n"
+        "from datajoint.heading import Attribute, default_attribute_properties\n"
+        "properties = dict(default_attribute_properties, name='note', type='varchar(16)',\n"
+        "                  original_type='varchar(16)', comment='say \"hi\"')\n"
+        "print(Attribute(**properties).sql)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == '`note` varchar(16) NOT NULL COMMENT ":varchar(16):say ""hi"""'

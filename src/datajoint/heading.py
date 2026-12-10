@@ -199,20 +199,20 @@ class Attribute(namedtuple("_Attribute", default_attribute_properties)):
 
         Used for declaring foreign keys in referencing tables.
         Default values are not included. The clause uses MySQL syntax, and the
-        comment is quoted with ``MySQLAdapter.quote_comment``.
+        comment is quoted with ``MySQLAdapter.quote_comment``. The quoting
+        methods are static, so the MySQL driver need not be installed.
 
         Returns
         -------
         str
             SQL attribute declaration.
         """
-        from .adapters import get_adapter
+        from .adapters.mysql import MySQLAdapter
 
-        adapter = get_adapter("mysql")
         return "{name} {type} NOT NULL COMMENT {comment}".format(
-            name=adapter.quote_identifier(self.name),
+            name=MySQLAdapter.quote_identifier(self.name),
             type=self.sql_type,
-            comment=adapter.quote_comment(self.sql_comment),
+            comment=MySQLAdapter.quote_comment(self.sql_comment),
         )
 
     @property
