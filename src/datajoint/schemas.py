@@ -28,6 +28,22 @@ from .utils import to_camel_case, user_choice
 logger = logging.getLogger(__name__.split(".")[0])
 
 
+def check_new_schema_name(name: str) -> None:
+    """
+    Raise DataJointError if a new schema may not take this name.
+
+    Object-store paths embed the schema name: ``/`` splits it into folders, and
+    a folder name that contains ``=`` is read as a partition folder
+    (``attr=value``). New schemas with these characters are refused; existing
+    schemas with such names still load.
+    """
+    if "=" in name or "/" in name:
+        raise DataJointError(
+            f"Cannot create schema `{name}`: a schema name must not contain '=' or '/', "
+            "because object-store paths embed the schema name. Existing schemas with such names still load."
+        )
+
+
 def ordered_dir(class_: type) -> list[str]:
     """
     List class attributes respecting declaration order.
@@ -195,13 +211,7 @@ class _Schema:
                         name=schema_name
                     )
                 )
-            if "=" in schema_name or "/" in schema_name:
-                # Object-store paths embed the schema name: "/" splits it into folders, and a
-                # folder name that contains "=" is read as a partition folder (attr=value).
-                raise DataJointError(
-                    f"Cannot create schema `{schema_name}`: a schema name must not contain '=' or '/', "
-                    "because object-store paths embed the schema name. Existing schemas with such names still load."
-                )
+            check_new_schema_name(schema_name)
             # create database
             logger.debug("Creating schema `{name}`.".format(name=schema_name))
             try:
