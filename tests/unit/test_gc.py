@@ -35,7 +35,8 @@ def test_delete_schema_path_prunes_parent_dir(monkeypatch, path_cls, location):
     collector.backend = backend
     with pytest.warns(DeprecationWarning, match="delete_schema_path"):
         assert collector.delete_schema_path("schema/ab/cd/hash123") is True
-    backend.fs.rm.assert_called_once_with("data/blobs/schema/ab/cd/hash123")
+    backend.fs.rm_file.assert_called_once_with("data/blobs/schema/ab/cd/hash123")
+    backend.fs.rm.assert_not_called()  # rm may expand *, ? or [ as a pattern
     backend.fs.rmdir.assert_called_once_with("data/blobs/schema/ab/cd")
 
 

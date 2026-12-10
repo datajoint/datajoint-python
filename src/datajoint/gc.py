@@ -1613,7 +1613,8 @@ class GarbageCollector:
         try:
             full_path = self.backend._full_path(path)
             if self.backend.fs.exists(full_path):
-                self.backend.fs.rm(full_path)
+                # rm_file deletes the one path; rm may expand *, ? or [ as a pattern.
+                self.backend.fs.rm_file(full_path)
                 logger.debug(f"Deleted schema object: {path}")
                 root = self.backend._full_path("").rstrip("/")
                 parent = full_path.rsplit("/", 1)[0]
