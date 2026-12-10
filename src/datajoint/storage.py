@@ -358,11 +358,13 @@ def _bound_azure_client(fs, call_limit_seconds: float) -> None:
     """
     Replace an adlfs filesystem's service client with one whose calls end within the limit.
 
-    adlfs passes no timeout or retry options to its client, so the client is built
-    again from the same endpoint and credential, with two attempts in all, each
-    within 40% of the limit (a third of it to connect, the rest to read), and a
-    wait of at most 5 seconds between them. Container and blob clients made from
-    it share its retry policy and transport.
+    adlfs passes no retry options to its client (and, in its older releases,
+    no timeout options), so the client is built again from the same endpoint
+    and credential, with two attempts in all, a connect timeout of 40% of the
+    limit divided by three, a read timeout of the rest of that 40%, and a wait
+    of at most 5 seconds between attempts. The read timeout limits the time
+    between bytes received, not a whole response. Container and blob clients
+    made from it share its retry policy and transport.
     """
     attempt = 0.4 * float(call_limit_seconds)
     client = fs.service_client
@@ -497,7 +499,8 @@ class StorageBackend:
             # botocore reads it as an explicit (invalid) credential.
             limits = {}
             if call_limit_seconds is not None:
-                # Two attempts in all, each within 40% of the limit, leave room for the backoff between them.
+                # Two attempts in all, with connect and read timeouts adding to 40% of the limit each,
+                # leave room for the backoff between them (the read timeout limits the time between bytes).
                 attempt = 0.4 * float(call_limit_seconds)
                 limits = dict(
                     config_kwargs={

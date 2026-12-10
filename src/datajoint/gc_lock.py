@@ -479,6 +479,58 @@ def check_unit(connection, path: str, store_name: str | None, config) -> None:
         raise DataJointError(f"Object {path} does not exist in store {config.resolve_store_name(store_name)!r}.")
 
 
+def walk_strict(fs, path: str):
+    """
+    Walk the folder ``path`` like ``fs.walk``, raising an error in listing a folder.
+
+    fsspec's ``walk`` treats a folder it cannot list as empty, and its
+    ``on_error`` option reaches only the top folder. For an fsspec filesystem
+    that defines ``ls`` (or ``_ls``), this lists each folder with ``ls``: a
+    folder that is missing (``path`` itself, or one deleted meanwhile) counts
+    as empty, and any other error is raised. Other filesystems are walked
+    with their own ``walk``.
+
+    Yields ``(folder, subfolder names, file names)``.
+    """
+    from fsspec.spec import AbstractFileSystem
+
+    if not isinstance(fs, AbstractFileSystem) or not defines_any(fs, ("ls", "_ls")):
+        yield from fs.walk(path)
+        return
+    pending = [fs._strip_protocol(path).rstrip("/")]
+    while pending:
+        folder = pending.pop()
+        try:
+            listing = fs.ls(folder, detail=True)
+        except FileNotFoundError:
+            continue
+        dirs, files = [], []
+        for info in listing:
+            name = info["name"].rstrip("/")
+            if name == folder:
+                if info["type"] != "directory":
+                    files.append("")
+            elif info["type"] == "directory":
+                dirs.append(name.rsplit("/", 1)[-1])
+                pending.append(name)
+            else:
+                files.append(name.rsplit("/", 1)[-1])
+        yield folder, dirs, files
+
+
+def defines_any(fs, names) -> bool:
+    """True if ``fs``'s class, or a parent other than fsspec's base classes, defines one of ``names``."""
+    from fsspec.asyn import AsyncFileSystem
+    from fsspec.spec import AbstractFileSystem
+
+    for cls in type(fs).__mro__:
+        if cls in (AbstractFileSystem, AsyncFileSystem) or cls is object:
+            return False
+        if any(n in vars(cls) for n in names):
+            return True
+    return False
+
+
 def _unit_present(backend, path: str) -> bool:
     """True if a file exists at ``path``, or a folder with its manifest or at least one file."""
     if not backend.exists(path):
@@ -487,7 +539,7 @@ def _unit_present(backend, path: str) -> bool:
         return True
     if backend.exists(f"{path}{MANIFEST_SUFFIX}"):
         return True
-    for _root, _dirs, files in backend.fs.walk(backend._full_path(path)):
+    for _root, _dirs, files in walk_strict(backend.fs, backend._full_path(path)):
         if files:
             return True
     return False

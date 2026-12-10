@@ -79,6 +79,7 @@ from __future__ import annotations
 import bisect
 import concurrent.futures
 import contextlib
+import inspect
 import logging
 import os
 import posixpath
@@ -185,21 +186,43 @@ def _has_reference_under(root: str, sorted_refs: list[str]) -> bool:
 
 # For each operation collection needs: the methods of an fsspec filesystem, any
 # one of which, when the filesystem's class defines it, provides the operation.
-# The base classes define every method, as placeholders that raise
-# NotImplementedError (or, for ``exists``, return False), so the presence of a
-# method alone says nothing.
+# fsspec's base classes implement these operations on top of a few methods
+# (``ls``, ``info``, ``_rm``, or their async forms ``_ls``, ``_info``,
+# ``_rm_file``) that raise NotImplementedError unless the filesystem defines
+# them, so the presence of a method alone says nothing. For an async
+# filesystem, ``exists``, ``size`` and ``isdir`` are built on ``_info``, not on
+# ``_ls``; and ``rm_file`` is built on ``_rm_file``, which only recent fsspec
+# releases build on ``_rm``, so a filesystem that defines only ``_rm`` has
+# its files deleted with ``rm`` (see ``_file_remover``).
 _SYNC_PROVIDERS = {
     "walk": ("walk", "ls"),
     "exists": ("exists", "info", "ls"),
     "rm_file": ("rm_file", "_rm"),
     "size or info": ("size", "info", "ls"),
+    "isdir": ("isdir", "info", "ls"),
 }
 _ASYNC_PROVIDERS = {
     "walk": ("walk", "_walk", "ls", "_ls"),
-    "exists": ("exists", "_exists", "info", "_info", "ls", "_ls"),
+    "exists": ("exists", "_exists", "info", "_info"),
     "rm_file": ("rm_file", "_rm_file", "_rm"),
-    "size or info": ("size", "_size", "info", "_info", "ls", "_ls"),
+    "size or info": ("size", "_size", "info", "_info"),
+    "isdir": ("isdir", "_isdir", "info", "_info"),
 }
+_OPERATIONS = ("walk", "exists", "rm_file", "isdir")
+
+
+def _fsspec_classes():
+    try:
+        from fsspec.asyn import AsyncFileSystem
+        from fsspec.spec import AbstractFileSystem
+    except ImportError:  # pragma: no cover - fsspec is a dependency
+        return None, None
+    return AbstractFileSystem, AsyncFileSystem
+
+
+def _defines(fs, name: str) -> bool:
+    """True if ``fs``'s class, or a parent other than fsspec's base classes, defines ``name``."""
+    return gc_lock.defines_any(fs, (name,))
 
 
 def _missing_operations(fs) -> list[str]:
@@ -210,29 +233,43 @@ def _missing_operations(fs) -> list[str]:
     fsspec subclass must define, in its own class or a parent other than
     fsspec's base classes, at least one method that provides each operation.
     """
-    try:
-        from fsspec.asyn import AsyncFileSystem
-        from fsspec.spec import AbstractFileSystem
-    except ImportError:  # pragma: no cover - fsspec is a dependency
-        AbstractFileSystem = AsyncFileSystem = None
+    AbstractFileSystem, AsyncFileSystem = _fsspec_classes()
     if AbstractFileSystem is None or not isinstance(fs, AbstractFileSystem):
-        missing = [op for op in ("walk", "exists", "rm_file") if not callable(getattr(fs, op, None))]
+        missing = [op for op in _OPERATIONS[:3] if not callable(getattr(fs, op, None))]
         if not (callable(getattr(fs, "size", None)) or callable(getattr(fs, "info", None))):
             missing.append("size or info")
+        if not callable(getattr(fs, "isdir", None)):
+            missing.append("isdir")
         return missing
-    is_async = isinstance(fs, AsyncFileSystem)
-    bases = (AbstractFileSystem, AsyncFileSystem)
+    providers = _ASYNC_PROVIDERS if isinstance(fs, AsyncFileSystem) else _SYNC_PROVIDERS
+    return [op for op, names in providers.items() if not any(_defines(fs, n) for n in names)]
 
-    def defined(name: str) -> bool:
-        for cls in type(fs).__mro__:
-            if cls in bases or cls is object:
-                return False
-            if name in vars(cls):
-                return True
-        return False
 
-    providers = _ASYNC_PROVIDERS if is_async else _SYNC_PROVIDERS
-    return [op for op, names in providers.items() if not any(defined(n) for n in names)]
+def _file_remover(fs) -> Callable[[str], Any]:
+    """
+    The call that deletes one file from ``fs``.
+
+    ``rm_file``, except for an async fsspec filesystem that defines ``_rm`` but
+    neither ``rm_file`` nor ``_rm_file`` (adlfs before 2026.2): fsspec
+    releases before 2026.1 do not build ``rm_file`` on ``_rm``, so its files
+    are deleted with a non-recursive ``rm``, which is told not to expand the
+    path as a pattern when it accepts ``expand_path``.
+    """
+    _, AsyncFileSystem = _fsspec_classes()
+    if (
+        AsyncFileSystem is not None
+        and isinstance(fs, AsyncFileSystem)
+        and not _defines(fs, "rm_file")
+        and not _defines(fs, "_rm_file")
+        and _defines(fs, "_rm")
+    ):
+        try:
+            literal = "expand_path" in inspect.signature(type(fs)._rm).parameters
+        except (TypeError, ValueError):
+            literal = False
+        options = {"recursive": False, "expand_path": False} if literal else {"recursive": False}
+        return lambda path: fs.rm(path, **options)
+    return fs.rm_file
 
 
 def store_location(spec: dict) -> tuple:
@@ -349,7 +386,7 @@ class GarbageCollector:
         If no schema is given, the schemas use different connections, the
         store is not configured, or the store's filesystem lacks an operation
         that collection needs (``walk``, ``exists``, ``size`` or ``info``,
-        and ``rm_file``).
+        ``rm_file`` and ``isdir``).
     """
 
     def __init__(
@@ -703,7 +740,7 @@ class GarbageCollector:
         full_root = self.backend._full_path("")
         stored: dict[str, int] = {}
         try:
-            for root, _dirs, files in self.backend.fs.walk(self.backend._full_path(section)):
+            for root, _dirs, files in gc_lock.walk_strict(self.backend.fs, self.backend._full_path(section)):
                 for filename in files:
                     file_path = f"{root}/{filename}"
                     relative_path = file_path[len(full_root) :].lstrip("/")
@@ -1117,7 +1154,7 @@ class GarbageCollector:
                 removed += 1
                 continue
             try:
-                fs.rm_file(full)
+                _file_remover(fs)(full)
                 removed += 1
             except FileNotFoundError:
                 pass
@@ -1289,7 +1326,7 @@ class GarbageCollector:
         full = self.backend._full_path(rel)
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(self.backend.fs.rm_file, full)
+            future = executor.submit(_file_remover(self.backend.fs), full)
             done, _ = concurrent.futures.wait([future], timeout=max(0.0, deadline - time.monotonic()))
             if not done:
                 logger.warning(
