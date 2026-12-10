@@ -1,5 +1,6 @@
 """Unit tests for the server compatibility warnings emitted at connect time."""
 
+import sys
 import warnings
 
 import pytest
@@ -142,3 +143,13 @@ def test_no_warn_on_current_postgres(version_str):
 
 def test_min_postgres_version():
     assert MIN_POSTGRES_VERSION == (16,)
+
+
+@pytest.mark.parametrize("version_str, warns", [("16.1", True), ("16.2", False), ("17.0", False), ("15.9", True)])
+def test_postgres_version_compares_minor(monkeypatch, version_str, warns):
+    """A floor with a minor version is compared as a tuple, as for MySQL."""
+    monkeypatch.setattr(sys.modules[_warn_if_old_postgres.__module__], "MIN_POSTGRES_VERSION", (16, 2))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _warn_if_old_postgres(version_str)
+    assert len(caught) == (1 if warns else 0)

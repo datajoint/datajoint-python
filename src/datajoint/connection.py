@@ -170,10 +170,10 @@ def _warn_if_old_postgres(version_str: str) -> None:
     SELECT wraps them in ANY_VALUE(), which PostgreSQL added in version 16. Unparsable
     version strings are ignored.
     """
-    match = re.match(r"(\d+)", version_str)
+    match = re.match(r"(\d+)(?:\.(\d+))?", version_str)
     if match is None:
         return
-    if int(match.group(1)) < MIN_POSTGRES_VERSION[0]:
+    if tuple(int(v) for v in match.groups() if v is not None) < MIN_POSTGRES_VERSION:
         minimum = ".".join(str(v) for v in MIN_POSTGRES_VERSION)
         warnings.warn(
             f"DataJoint requires PostgreSQL {minimum} or later (server reports {version_str}). "
