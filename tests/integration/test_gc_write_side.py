@@ -365,6 +365,20 @@ def test_unit_schema_of_paths():
     assert gc_lock.unit_schema("elsewhere/file.dat", spec) is None
 
 
+def test_unit_schema_with_equals_in_the_schema_name():
+    """A schema name may contain "="; only its schema-addressed section is unlabeled, like a partition folder."""
+    h = "jqlotyk3mrdu4s2wxirlwf72vy"
+    spec = {"hash_prefix": "_hash", "schema_prefix": "_schema"}
+    assert gc_lock.unit_schema(f"_hash/a=b/{h}", spec) == "a=b"
+    assert gc_lock.unit_schema(f"_hash/a=b/ab/cd/{h}", spec) == "a=b"
+    assert gc_lock.unit_schema("_schema/a=b/t/k=1/f_tok", spec) is None
+    assert gc_lock.unit_schema(f"a=b/{h}", {"hash_prefix": "", "schema_prefix": "_schema"}) == "a=b"
+    # With both prefixes empty, the hash section can hold partition folders too.
+    root = {"hash_prefix": "", "schema_prefix": ""}
+    assert gc_lock.unit_schema(f"a=b/{h}", root) is None
+    assert gc_lock.unit_schema(f"lab/{h}", root) == "lab"
+
+
 # --------------------------------------------------------------------------- #
 # insert(query_expression)
 # --------------------------------------------------------------------------- #

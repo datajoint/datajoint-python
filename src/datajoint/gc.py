@@ -63,6 +63,12 @@ collector keeps these files:
 - the section of a schema that still has 0.14 ``~external_*`` tracking tables is
   not listed at all, and the schema is reported under ``skipped_schemas``.
 
+Schema names that contain ``=``. Objects under a ``partition_pattern`` lie in
+``attr=value`` folders right below ``schema_prefix``, so the schema-addressed
+section of such a schema cannot be told apart from a partition folder. It is not
+listed, its hash section is (unless both prefixes are empty), and the schema is
+reported under ``skipped_schemas``.
+
 See Also
 --------
 datajoint.builtin_codecs : Codec implementations for object storage types.
@@ -725,6 +731,17 @@ class GarbageCollector:
         root_level = not self._schema_prefix
         for schema in self.schemas:
             db = schema.database
+            if "=" in db:
+                # A section whose schema name contains "=" cannot be told apart from
+                # a partition folder (attr=value), so writes clear no label there.
+                if not gc_lock.section_holds_partitions(self._spec, hash_section=True):
+                    survey.hash_stored.update(self.list_hash_paths(db, survey.temp_files))
+                logger.warning(
+                    f"Not listing the schema-addressed files of {db} in store {self.store or 'default'}: "
+                    "a schema name that contains '=' cannot be told apart from a partition folder."
+                )
+                survey.skipped_schemas.append(db)
+                continue
             survey.hash_stored.update(self.list_hash_paths(db, survey.temp_files))
             if root_level and self._has_legacy_tracking_tables(schema):
                 logger.warning(

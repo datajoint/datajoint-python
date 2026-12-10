@@ -216,9 +216,9 @@ def schemas(connection_by_backend, backend, prefix, mock_stores, tmp_path_factor
     _clear_sections(names)
 
 
-def _clear_sections(names):
+def _clear_sections(names, stores=("local", "local2")):
     """Remove the schemas' files from the local stores, which every test shares."""
-    for store in ("local", "local2"):
+    for store in stores:
         root = Path(dj.config.stores[store]["location"])
         for name in names:
             for section in ("_hash", "_schema"):
@@ -330,6 +330,37 @@ def test_collect_runs_mark_then_purge(schemas):
     report = collector.collect(dry_run=False, grace_seconds=0)
     assert report["deleted"] == 1 and report["bytes_freed"] > 0 and report["pending"] == 0
     assert not _exists(path)
+
+
+def test_schema_name_with_equals(connection_by_backend, backend, prefix, mock_stores, caplog):
+    """A schema whose name contains "=": its hash files are collected, its schema-addressed section is skipped."""
+    dj.config.stores["default"] = "local"  # restored by mock_stores
+    name = f"{prefix}_test_gc2_k=v_{backend}"
+    _clear_sections([name], stores=("local",))
+    schema = dj.Schema(name, context={c.__name__: c for c in _TABLES}, connection=connection_by_backend)
+    try:
+        schema(Gc2Blob)
+        schema(Gc2Object)
+        Gc2Blob.insert1(dict(rid=1, payload=np.arange(7)))
+        Gc2Blob.insert1(dict(rid=2, payload=np.arange(8)))
+        Gc2Object.insert1(dict(rid=1, results=b"kept"))
+        kept = _stored(Gc2Blob, "payload", 1)["path"]
+        orphan = _stored(Gc2Blob, "payload", 2)["path"]
+        obj = _stored(Gc2Object, "results", 1)["path"]
+        (Gc2Blob & {"rid": 2}).delete_quick()
+        (Gc2Object & {"rid": 1}).delete_quick()
+        assert gc_lock.unit_schema(orphan, dj.config.get_store_spec("local")) == name
+
+        report = _collector(schema).collect(dry_run=False, grace_seconds=0)
+        assert "cannot be told apart from a partition folder" in caplog.text
+        assert name in report["skipped_schemas"]
+        assert report["hash_paths_referenced"] == 1
+        assert report["deleted"] == 1 and not _exists(orphan) and _exists(kept)
+        assert _exists(obj)  # not listed, so never labeled or deleted
+        assert _labels(connection_by_backend, name) == {}
+    finally:
+        schema.drop(prompt=False)
+        _clear_sections([name], stores=("local",))
 
 
 def test_grace_seconds_zero_warns(schemas):

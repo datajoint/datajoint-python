@@ -74,8 +74,12 @@ def unit_schema(path: str, spec: dict) -> str | None:
     -------
     str or None
         The schema name, or None when the path carries no label: a path outside
-        the hash and schema sections, or an object under a partition pattern
-        (whose component after the prefix is an ``attr=value`` folder).
+        the hash and schema sections, or a schema-section path whose component
+        after the prefix contains ``=``. Such a component is a partition folder
+        (``attr=value``) or the name of a schema that contains ``=``; the two
+        cannot be told apart, so neither is ever labeled
+        (see :func:`section_holds_partitions`). In the hash section, which holds
+        no partition folders, a schema name may contain ``=``.
     """
     parts = [p for p in str(path).strip("/").split("/") if p]
     hash_prefix = (spec.get("hash_prefix") or "").strip("/")
@@ -89,9 +93,28 @@ def unit_schema(path: str, spec: dict) -> str | None:
         # Root-level layout: the schema is the first component.
         if parts[0] not in (hash_prefix, schema_prefix):
             schema = parts[0]
-    if schema is None or "=" in schema:
+    if schema is None:
+        return None
+    if "=" in schema and (not is_hash_path(path, spec) or section_holds_partitions(spec, hash_section=True)):
         return None
     return schema
+
+
+def section_holds_partitions(spec: dict, *, hash_section: bool) -> bool:
+    """
+    True if partition folders (``attr=value``) can lie where a schema's section of the store begins.
+
+    Objects under a ``partition_pattern`` are stored at
+    ``{schema_prefix}/{attr=value}/.../{schema}/...``, so the schema section of a
+    schema whose name contains ``=`` cannot be told apart from a partition
+    folder. The hash section can hold them only when it shares its prefix with
+    the schema section, which happens only when both prefixes are empty
+    (settings reject any other overlap). Garbage collection never lists or
+    labels such a section, and writes find no label to clear there.
+    """
+    if not hash_section:
+        return True
+    return (spec.get("hash_prefix") or "").strip("/") == (spec.get("schema_prefix") or "").strip("/")
 
 
 def object_root(path: str, schema_prefix: str) -> str:
