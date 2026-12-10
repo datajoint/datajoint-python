@@ -765,6 +765,13 @@ class QueryExpression:
         added with ``proj``. To keep or remove the rows of ``self`` that have a match, use
         a restriction instead: ``self & group`` or ``self - group``.
 
+        A computation that uses an attribute of ``self`` outside the primary key must wrap
+        it in ``ANY_VALUE(...)``, which states that it has one value per group. PostgreSQL
+        requires this; MySQL and DuckDB accept it too.
+
+        To order the result with ``dj.Top``, order by the name of a computed attribute, not
+        by its expression: ``order_by="n DESC"``, not ``order_by="count(session_idx) DESC"``.
+
         Examples
         --------
         Count sessions per subject (keeps all subjects; 0 for a subject with no sessions)::
@@ -778,6 +785,15 @@ class QueryExpression:
         One-to-one: 1 if the subject has a ``SubjectNote`` row, else 0::
 
             Subject.aggr(SubjectNote.proj(present="1"), n="count(present)")
+
+        Use an attribute of ``self`` in a computation::
+
+            per_subject = Subject.aggr(Session, n_sessions="count(session_idx)")
+            per_subject.aggr(Trial, n_trials_per_session="count(trial_idx) / ANY_VALUE(n_sessions)")
+
+        The five subjects with the most sessions::
+
+            Subject.aggr(Session, n="count(session_idx)") & dj.Top(5, order_by="n DESC")
         """
         if Ellipsis in attributes:
             # expand ellipsis to include only attributes from the left table

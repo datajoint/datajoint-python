@@ -124,6 +124,24 @@ def test_computation_on_kept_attribute(tables):
     assert rows(q, "subject_id", "product") == [(1, 6), (2, 1)]
 
 
+def test_ratio_with_kept_attribute(tables):
+    """The example in the aggr docstring runs on every backend."""
+    Subject, Session, Trial = tables
+    per_subject = Subject.aggr(Session, n_sessions="count(session_id)")
+    q = per_subject.aggr(Trial, n_trials_per_session="count(trial_id) / ANY_VALUE(n_sessions)", exclude_nonmatching=True)
+    ratios = dict(rows(q, "subject_id", "n_trials_per_session"))
+    assert set(ratios) == {1, 2}
+    assert ratios[2] == 1
+
+
+def test_top_ordered_by_aggregate_alias(tables):
+    """dj.Top on an aggregation orders by the name of the computed attribute."""
+    Subject, Session, Trial = tables
+    per_subject = Subject.aggr(Session, n="count(session_id)")
+    top = per_subject & dj.Top(limit=2, order_by="n DESC, subject_id")
+    assert rows(top, "subject_id", "n") == [(1, 2), (2, 1)]
+
+
 def test_restrict_by_kept_attribute(tables):
     Subject, Session, Trial = tables
     per_subject = Subject.aggr(Session, n_sessions="count(session_id)")
