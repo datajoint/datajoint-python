@@ -1392,6 +1392,10 @@ class Aggregation(QueryExpression):
     """
 
     _left_restrict = None  # the pre-GROUP BY conditions for the WHERE clause
+    # True when grouping by a table without visible key attributes (a singleton
+    # table or a table whose key is only references to one): the result then has
+    # a row only when the input does, unlike ``dj.U().aggr(...)``.
+    _drop_empty_group = False
     _subquery_alias_count = count()
 
     @classmethod
@@ -1441,6 +1445,7 @@ class Aggregation(QueryExpression):
         result._keyed = join._built_from_keyed_tables()
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
+        result._drop_empty_group = not result._grouping_attributes
 
         return result
 
@@ -1460,30 +1465,34 @@ class Aggregation(QueryExpression):
             else ""
         )
         conditions = ")AND(".join(str(s) for s in self.restriction)
+        # Without GROUP BY, SQL returns one row even for an empty input. Grouping by a
+        # table with at most one row, that row must exist for the result to have one.
+        nonempty = ["(count(*) > 0)"] if self._drop_empty_group else []
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
         if adapter.backend == "postgresql" and self.restriction:
-            # Generate inner query without HAVING
+            # Generate the inner query without the restriction, which goes in the outer WHERE
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",
                 fields=fields,
                 from_=self.from_clause(),
                 where=self.where_clause(),
                 group_by=group_by,
-            )
+            ) + "".join(" HAVING " + c for c in nonempty)
             # Wrap in subquery with WHERE for the HAVING conditions
             subquery_alias = adapter.quote_identifier(f"_aggr{next(self._subquery_alias_count)}")
             return f"SELECT * FROM ({inner_sql}) AS {subquery_alias} WHERE ({conditions}){self.sorting_clauses()}"
         else:
-            # MySQL path: use HAVING directly, which MySQL also accepts without GROUP BY
+            # MySQL, or no restriction: use HAVING directly, which both accept without GROUP BY
+            having = ([f"({conditions})"] if self.restriction else []) + nonempty
             return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(
                 distinct="DISTINCT " if distinct else "",
                 fields=fields,
                 from_=self.from_clause(),
                 where=self.where_clause(),
                 group_by=group_by,
-                having=f" HAVING ({conditions})" if self.restriction else "",
+                having=" HAVING " + " AND ".join(having) if having else "",
                 sorting=self.sorting_clauses(),
             )
 
