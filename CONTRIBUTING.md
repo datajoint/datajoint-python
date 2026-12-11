@@ -5,7 +5,7 @@
 ### Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) (Docker daemon must be running)
-- [pixi](https://pixi.sh) (recommended) or Python 3.10+
+- [pixi](https://pixi.sh) (recommended) or Python 3.11+
 
 ### Quick Start with pixi
 
@@ -58,7 +58,7 @@ export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock
 
 ### PostgreSQL Backend
 
-DataJoint supports MySQL 8.0.13+ and PostgreSQL 15+ as production database backends. To install the PostgreSQL driver:
+DataJoint supports MySQL 8.0.13+ and PostgreSQL 16+ as production database backends. To install the PostgreSQL driver:
 
 ```bash
 pip install -e ".[postgres]"    # Installs psycopg2-binary
