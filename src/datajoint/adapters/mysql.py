@@ -7,12 +7,14 @@ type mapping, error translation, and connection management.
 
 from __future__ import annotations
 
+import ssl
 from typing import Any
 
 import pymysql as client
+from pymysql.constants import CLIENT, CR
 
 from .. import errors
-from .base import DatabaseAdapter
+from .base import DatabaseAdapter, check_tls_keys
 
 # Core type mapping: DataJoint core types → MySQL types
 CORE_TYPE_MAP = {
@@ -43,6 +45,119 @@ SQL_TO_CORE_MAP = {
     "json": "json",
     "date": "date",
 }
+
+
+class _TLSUnavailableError(client.err.OperationalError):
+    """TLS is required but the server does not offer it."""
+
+    def __init__(self):
+        super().__init__(
+            CR.CR_SSL_CONNECTION_ERROR,
+            "TLS is required (use_tls) but the server does not support it",
+        )
+
+
+class _TLSRequiredConnection(client.connections.Connection):
+    """
+    PyMySQL connection that does not authenticate without TLS.
+
+    Depending on its version, PyMySQL continues without TLS or fails with a
+    handshake error when TLS is configured and the server does not offer it.
+    This check runs after the server greeting, before the credentials are sent.
+    """
+
+    tls_required = True
+
+    # server_capabilities and _request_authentication are PyMySQL internals
+    # that types-PyMySQL does not declare.
+    def _request_authentication(self):
+        if not self.server_capabilities & CLIENT.SSL:  # type: ignore[attr-defined]
+            if self.tls_required:
+                raise _TLSUnavailableError()
+            # Continue without TLS: do not announce TLS in the handshake response
+            self.ssl = False
+            self.client_flag &= ~CLIENT.SSL
+        super()._request_authentication()  # type: ignore[misc]
+
+
+class _TLSPreferredConnection(_TLSRequiredConnection):
+    """PyMySQL connection that uses TLS when the server offers it and continues without TLS otherwise."""
+
+    tls_required = False
+
+
+def _unverified_tls_context() -> ssl.SSLContext:
+    """TLS context that encrypts without verifying the server certificate."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+_VERIFY_MODES = {
+    "none": ssl.CERT_NONE,
+    "0": ssl.CERT_NONE,
+    "false": ssl.CERT_NONE,
+    "no": ssl.CERT_NONE,
+    "optional": ssl.CERT_OPTIONAL,
+    "required": ssl.CERT_REQUIRED,
+    "1": ssl.CERT_REQUIRED,
+    "true": ssl.CERT_REQUIRED,
+    "yes": ssl.CERT_REQUIRED,
+}
+
+
+def _tls_context(use_tls: dict) -> ssl.SSLContext:
+    """
+    Build the TLS context for a ``use_tls`` dict.
+
+    The keys and their meaning are PyMySQL's ``ssl`` dict keys. Building the
+    context here, instead of passing the dict to PyMySQL, keeps the behavior
+    the same across PyMySQL versions and rejects keys and values that would
+    otherwise be ignored.
+
+    With ``ca`` or ``capath``, the server certificate is verified, and so is
+    the host name unless ``check_hostname`` is False. Without them, the
+    connection is encrypted but the server certificate is not verified.
+    ``verify_mode`` overrides whether the certificate is verified: True,
+    'required' and ``ssl.CERT_REQUIRED`` verify it (against the system's
+    trusted CAs when there is no ``ca`` or ``capath``); False, 'none' and
+    ``ssl.CERT_NONE`` do not. PyMySQL ignores an ``ssl.VerifyMode`` value;
+    here it has the meaning of its name.
+
+    Raises
+    ------
+    DataJointError
+        If ``use_tls`` has an unknown key or an unknown ``verify_mode``.
+    """
+    check_tls_keys(use_tls)
+    ca, capath = use_tls.get("ca"), use_tls.get("capath")
+    has_ca = ca is not None or capath is not None
+    context = ssl.create_default_context(cafile=ca, capath=capath)
+    # Python 3.13 sets VERIFY_X509_STRICT by default, which rejects the
+    # self-signed certificates that MySQL generates. PyMySQL clears it from
+    # 1.1.2 on (https://github.com/PyMySQL/PyMySQL/pull/1198), and so does
+    # DataJoint, whatever the PyMySQL version; PyMySQL 1.1.1 does not.
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    context.check_hostname = has_ca and bool(use_tls.get("check_hostname", True))
+    verify_mode = use_tls.get("verify_mode")
+    if verify_mode is None:
+        context.verify_mode = ssl.CERT_REQUIRED if has_ca else ssl.CERT_NONE
+    elif isinstance(verify_mode, bool):
+        context.verify_mode = ssl.CERT_REQUIRED if verify_mode else ssl.CERT_NONE
+    elif isinstance(verify_mode, ssl.VerifyMode):
+        context.verify_mode = verify_mode
+    elif isinstance(verify_mode, str) and verify_mode.lower() in _VERIFY_MODES:
+        context.verify_mode = _VERIFY_MODES[verify_mode.lower()]
+    else:
+        raise errors.DataJointError(
+            f"Unknown use_tls verify_mode {verify_mode!r}. Use True, False, 'none', 'optional', or 'required'."
+        )
+    if use_tls.get("cert") is not None:
+        context.load_cert_chain(use_tls["cert"], keyfile=use_tls.get("key"), password=use_tls.get("password"))
+    if use_tls.get("cipher") is not None:
+        context.set_ciphers(use_tls["cipher"])
+    return context
 
 
 class MySQLAdapter(DatabaseAdapter):
@@ -76,7 +191,16 @@ class MySQLAdapter(DatabaseAdapter):
         **kwargs : Any
             Additional MySQL-specific parameters:
             - ssl: TLS/SSL configuration dict (deprecated, use use_tls)
-            - use_tls: bool or dict - DataJoint's SSL parameter (preferred)
+            - use_tls: bool or dict - DataJoint's SSL parameter (preferred).
+              None: TLS if the server offers it, otherwise no TLS; server
+              certificate not verified.
+              True: TLS required, server certificate not verified.
+              dict: TLS required, configured with PyMySQL ``ssl`` keys
+              (``ca``, ``capath``, ``cert``, ``key``, ``password``, ``cipher``,
+              ``check_hostname``, ``verify_mode``); with ``ca`` or ``capath``,
+              the server certificate is verified unless ``verify_mode`` turns
+              verification off. Another key raises DataJointError.
+              False: TLS disabled.
             - charset: Character set (default from kwargs)
 
         Returns
@@ -86,9 +210,14 @@ class MySQLAdapter(DatabaseAdapter):
         """
         # Handle both ssl (old) and use_tls (new) parameter names
         ssl_config = kwargs.get("use_tls", kwargs.get("ssl"))
-        # Convert boolean True to dict for PyMySQL (PyMySQL expects dict or SSLContext)
-        if ssl_config is True:
-            ssl_config = {}  # Enable SSL with default settings
+        tls_required = ssl_config is not None
+        # None, True, and {} use TLS without verifying the server certificate.
+        # A dict is turned into a TLS context here rather than passed to PyMySQL,
+        # which ignores keys it does not know.
+        if ssl_config is None or ssl_config is True or (isinstance(ssl_config, dict) and not ssl_config):
+            ssl_config = _unverified_tls_context()
+        elif isinstance(ssl_config, dict):
+            ssl_config = _tls_context(ssl_config)
         charset = kwargs.get("charset", "")
 
         # Prepare connection parameters
@@ -107,13 +236,22 @@ class MySQLAdapter(DatabaseAdapter):
         if ssl_config is False:
             # Explicitly disable SSL
             conn_params["ssl_disabled"] = True
-        elif ssl_config is not None:
-            # Enable SSL with config dict (can be empty for defaults)
-            conn_params["ssl"] = ssl_config
-            # Explicitly enable SSL by setting ssl_disabled=False
-            conn_params["ssl_disabled"] = False
+            return client.connect(**conn_params)
 
-        return client.connect(**conn_params)
+        conn_params["ssl"] = ssl_config
+        # Explicitly enable SSL by setting ssl_disabled=False
+        conn_params["ssl_disabled"] = False
+        if not tls_required:
+            # use_tls=None: one connection, with TLS if the server offers it
+            return _TLSPreferredConnection(**conn_params)
+
+        # Require SSL, configured by the TLS context
+        connection = _TLSRequiredConnection(**conn_params)
+        # Checked again in case a PyMySQL version bypasses the hook above
+        if not connection.server_capabilities & CLIENT.SSL:  # type: ignore[attr-defined]  # PyMySQL internal
+            connection.close()
+            raise _TLSUnavailableError()
+        return connection
 
     def close(self, connection: Any) -> None:
         """Close the MySQL connection."""
@@ -219,17 +357,46 @@ class MySQLAdapter(DatabaseAdapter):
         str
             Quoted and escaped string literal.
         """
-        # Use pymysql's escape_string for proper escaping
-        escaped = client.converters.escape_string(value)
+        # Use pymysql's escape_string, but double quotes so the literal stays closed even under NO_BACKSLASH_ESCAPES
+        escaped = client.converters.escape_string(value).replace("\\'", "''")
         return f"'{escaped}'"
+
+    def quote_comment(self, comment: str) -> str:
+        """
+        Quote a table or column comment as a double-quoted MySQL string literal.
+
+        Comments are written in double quotes, as DataJoint has always written
+        them. Only two characters are escaped: a backslash is doubled, and a
+        double quote is doubled (``""``) rather than escaped with a backslash, so
+        the comment is stored as written. Under NO_BACKSLASH_ESCAPES, MySQL reads
+        a backslash literally, so a comment with a backslash is stored with each
+        backslash doubled; every other character is still stored as written.
+        Single quotes, which the ``:type:`` marker of an enum attribute contains,
+        are left as they are.
+
+        Parameters
+        ----------
+        comment : str
+            Comment text as declared.
+
+        Returns
+        -------
+        str
+            Quoted and escaped string literal.
+
+        Examples
+        --------
+        >>> adapter.quote_comment('a "b" c')
+        '"a ""b"" c"'
+        """
+        escaped = comment.replace("\\", "\\\\").replace('"', '""')
+        return f'"{escaped}"'
 
     def get_master_table_name(self, part_table: str) -> str | None:
         """Extract master table name from part table (MySQL backtick format)."""
-        import re
+        from ..dependencies import extract_master
 
-        # MySQL format: `schema`.`master__part`
-        match = re.match(r"(?P<master>`\w+`.`#?\w+)__\w+`", part_table)
-        return match["master"] + "`" if match else None
+        return extract_master(part_table)
 
     @property
     def parameter_placeholder(self) -> str:
@@ -410,7 +577,7 @@ class MySQLAdapter(DatabaseAdapter):
             col_type = col["type"]
             nullable = "NULL" if col.get("nullable", False) else "NOT NULL"
             default = f" DEFAULT {col['default']}" if "default" in col else ""
-            col_comment = f" COMMENT {self.quote_string(col['comment'])}" if "comment" in col else ""
+            col_comment = f" COMMENT {self.quote_comment(col['comment'])}" if "comment" in col else ""
             lines.append(f"{col_name} {col_type} {nullable}{default}{col_comment}")
 
         # Primary key
@@ -434,7 +601,7 @@ class MySQLAdapter(DatabaseAdapter):
 
         # Assemble CREATE TABLE
         table_def = ",\n  ".join(lines)
-        comment_clause = f" COMMENT={self.quote_string(comment)}" if comment else ""
+        comment_clause = f" COMMENT={self.quote_comment(comment)}" if comment else ""
         return f"CREATE TABLE IF NOT EXISTS {table_name} (\n  {table_def}\n) ENGINE=InnoDB{comment_clause}"
 
     def drop_table_sql(self, table_name: str, if_exists: bool = True) -> str:
@@ -489,6 +656,50 @@ class MySQLAdapter(DatabaseAdapter):
                 clauses.append(f"MODIFY {col_name} {col_type} {nullable}")
 
         return f"ALTER TABLE {table_name} {', '.join(clauses)}"
+
+    def alter_table_ddl(
+        self,
+        full_table_name: str,
+        drop: list[str],
+        changes: list[dict[str, Any]],
+        table_comment: str | None = None,
+    ) -> list[str]:
+        """
+        Generate the ALTER TABLE statement that applies ``Table.alter()`` changes.
+
+        MySQL makes every change in one statement: ``MODIFY`` restates a
+        column's whole declaration, comment included, and ``CHANGE`` also
+        renames it.
+
+        Parameters
+        ----------
+        full_table_name : str
+            Quoted name of the table.
+        drop : list[str]
+            Names of the attributes to drop.
+        changes : list[dict]
+            Attributes to add or change; see ``DatabaseAdapter.alter_table_ddl``.
+        table_comment : str, optional
+            The new table comment, or None when it is unchanged.
+
+        Returns
+        -------
+        list[str]
+            One ALTER TABLE statement, or none when there is nothing to change.
+        """
+        clauses = [f"DROP {self.quote_identifier(name)}" for name in drop]
+        for change in changes:
+            if change["old"] is None:
+                command = "ADD"
+            elif change["renamed_from"] is None:
+                command = "MODIFY"
+            else:
+                command = f"CHANGE {self.quote_identifier(change['renamed_from'])}"
+            after = "" if change["after"] is None else f"AFTER {self.quote_identifier(change['after'])}"
+            clauses.append(f"{command} {change['new']['sql']} {after}")
+        if table_comment is not None:
+            clauses.append(f"COMMENT={self.quote_comment(table_comment)}")
+        return [f"ALTER TABLE {full_table_name}\n\t" + ",\n\t".join(clauses)] if clauses else []
 
     def add_comment_sql(
         self,
@@ -892,7 +1103,7 @@ class MySQLAdapter(DatabaseAdapter):
         """
         quoted_col = self.quote_identifier(column)
         return_clause = f" returning {return_type}" if return_type else ""
-        return f"json_value({quoted_col}, _utf8mb4'$.{path}'{return_clause})"
+        return f"json_value({quoted_col}, _utf8mb4{self.quote_string('$.' + path)}{return_clause})"
 
     def translate_expression(self, expr: str) -> str:
         """
@@ -964,7 +1175,7 @@ class MySQLAdapter(DatabaseAdapter):
         elif not nullable:
             parts.append("NOT NULL")
         if comment:
-            parts.append(f'COMMENT "{comment}"')
+            parts.append(f"COMMENT {self.quote_comment(comment)}")
         return " ".join(parts)
 
     def table_options_clause(self, comment: str | None = None) -> str:
@@ -980,7 +1191,7 @@ class MySQLAdapter(DatabaseAdapter):
         """
         clause = "ENGINE=InnoDB"
         if comment:
-            clause += f', COMMENT "{comment}"'
+            clause += f", COMMENT {self.quote_comment(comment)}"
         return clause
 
     def table_comment_ddl(self, full_table_name: str, comment: str) -> str | None:

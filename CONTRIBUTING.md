@@ -5,7 +5,7 @@
 ### Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) (Docker daemon must be running)
-- [pixi](https://pixi.sh) (recommended) or Python 3.10+
+- [pixi](https://pixi.sh) (recommended) or Python 3.11+
 
 ### Quick Start with pixi
 
@@ -49,6 +49,8 @@ pixi run -e test pytest -m mysql                 # MySQL tests only
 pixi run -e test pytest -m postgresql            # PostgreSQL tests only
 ```
 
+MySQL tests run on the official `mysql:8.4` image. To test another MySQL version, set `DJ_TEST_MYSQL_IMAGE` (for example, `DJ_TEST_MYSQL_IMAGE=mysql:8.0`); with docker compose, set `MYSQL_VER=8.0`. CI runs both 8.0 and 8.4.
+
 **macOS Docker Desktop users:** If tests fail to connect:
 ```bash
 export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock
@@ -56,7 +58,7 @@ export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock
 
 ### PostgreSQL Backend
 
-DataJoint supports MySQL 8.0.18+ and PostgreSQL 15+ as production database backends. On connecting to an older MySQL server, DataJoint emits a warning (it does not refuse the connection): older servers can be orders of magnitude slower for the complement of a restriction (`A - B`) inside a `DELETE`, a `HAVING` clause or an `OR` condition. To install the PostgreSQL driver:
+DataJoint supports MySQL 8.0.18+ and PostgreSQL 16+ as production database backends. On connecting to an older MySQL server, DataJoint emits a warning (it does not refuse the connection): older servers can be orders of magnitude slower for the complement of a restriction (`A - B`) inside a `DELETE`, a `HAVING` clause or an `OR` condition. To install the PostgreSQL driver:
 
 ```bash
 pip install -e ".[postgres]"    # Installs psycopg2-binary
@@ -186,3 +188,10 @@ def insert(self, rows, *, replace=False):
 - **Don't:** Repeat function signature in description
 
 See [NumPy Docstring Guide](https://numpydoc.readthedocs.io/en/latest/format.html) for full reference.
+
+## Releases
+
+Releases are annotated tags whose messages are the release notes; there is no changelog file to
+update in a pull request. A pull request's title states its user-visible change, since the
+notes are written from the titles. See [RELEASE_MEMO.md](RELEASE_MEMO.md) for how a release is
+cut.

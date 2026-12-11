@@ -7,7 +7,11 @@ type mapping, error translation, and connection management.
 
 from __future__ import annotations
 
+import logging
 import re
+import socket
+import struct
+from time import monotonic
 from typing import Any
 
 try:
@@ -18,7 +22,84 @@ except ImportError:
     sql = None  # type: ignore
 
 from .. import errors
-from .base import DatabaseAdapter
+from .base import DatabaseAdapter, check_tls_keys
+
+logger = logging.getLogger(__name__.split(".")[0])
+
+# use_tls dict keys (PyMySQL ssl names, as for MySQL) → libpq connection parameters
+_LIBPQ_TLS_KEYS = {"ca": "sslrootcert", "cert": "sslcert", "key": "sslkey", "password": "sslpassword"}
+
+
+def _tls_rejected(error: Exception) -> bool:
+    """
+    Whether a connection attempt with sslmode=require was refused before authentication
+    because of SSL: the server does not support SSL, or pg_hba.conf has no entry
+    for SSL connections from this client.
+
+    psycopg2 does not report a SQLSTATE for connection failures, so the libpq and
+    server messages are matched. Authentication failures do not match.
+    """
+    message = str(error)
+    if "server does not support SSL" in message:
+        return True
+    # SQLSTATE 28000 from pg_hba.conf; "SSL encryption" (PostgreSQL 14+) or "SSL on" (earlier)
+    return "pg_hba.conf" in message and ("SSL encryption" in message or "SSL on" in message)
+
+
+# Seconds; also the time budget of the SSLRequest check when connect_timeout is 0 (no limit)
+_DEFAULT_CONNECT_TIMEOUT = 10
+
+# SSLRequest message of the PostgreSQL protocol: length 8, request code 80877103
+_SSL_REQUEST = struct.pack("!ii", 8, 80877103)
+
+
+def _server_refuses_ssl(host: str, port: int | None, timeout: float) -> bool:
+    """
+    Ask the server whether it supports SSL, as libpq does before it connects.
+
+    Sends an SSLRequest and reads the one-byte answer: ``N`` means the server
+    does not support SSL. Unlike the error message, the answer does not depend
+    on the language of the client or the server. Nothing else is sent, so no
+    credentials leave the client. Any other answer, a failure to connect within
+    ``timeout`` seconds, or a host that is not a single TCP host (a Unix socket
+    directory or a list of hosts) gives False. With no time left
+    (``timeout <= 0``), nothing is sent and the answer is False.
+    """
+    if not host or host.startswith("/") or "," in host or timeout <= 0:
+        return False
+    try:
+        with socket.create_connection((host, port or 5432), timeout=timeout) as sock:
+            sock.sendall(_SSL_REQUEST)
+            return sock.recv(1) == b"N"
+    except OSError:
+        return False
+
+
+def _libpq_tls_params(use_tls: dict) -> dict[str, Any]:
+    """
+    Map a ``use_tls`` dict to libpq SSL connection parameters.
+
+    With ``ca``, the server certificate is verified against it: sslmode
+    ``verify-full`` (certificate and host name), or ``verify-ca`` when
+    ``check_hostname`` is False. Without ``ca``, sslmode is ``require``.
+    """
+    check_tls_keys(use_tls)
+    params = {_LIBPQ_TLS_KEYS[k]: v for k, v in use_tls.items() if k in _LIBPQ_TLS_KEYS and v is not None}
+    supported = set(_LIBPQ_TLS_KEYS)
+    if "sslrootcert" in params:
+        params["sslmode"] = "verify-full" if use_tls.get("check_hostname", True) else "verify-ca"
+        supported.add("check_hostname")
+    else:
+        params["sslmode"] = "require"
+    # Keys set to None or False request nothing; other unused keys are reported
+    ignored = sorted(k for k in set(use_tls) - supported if use_tls[k] not in (None, False))
+    if ignored:
+        logger.warning(
+            "use_tls keys ignored for PostgreSQL: %s. Supported: ca, cert, key, password, and check_hostname with ca.",
+            ", ".join(ignored),
+        )
+    return params
+
 
 # Core type mapping: DataJoint core types → PostgreSQL types
 CORE_TYPE_MAP = {
@@ -50,6 +131,27 @@ SQL_TO_CORE_MAP = {
     "json": "json",
     "date": "date",
 }
+
+# Groups of PostgreSQL types, for choosing how ALTER COLUMN ... TYPE converts
+# values. Patterns are matched against the whole type, ignoring case.
+TYPE_FAMILIES = {
+    "numeric": r"(smallint|integer|int[248]?|bigint|real|float[48]?|double precision|numeric|decimal)(\s*\([\d\s,]*\))?",
+    "boolean": r"bool(ean)?",
+    "string": r"(varchar|character varying|char|character|bpchar|text)(\s*\(\d+\))?",
+    "datetime": r"date|timestamp(\s*\(\d+\))?(\s+without time zone)?",
+    "uuid": r"uuid",
+    "bytes": r"bytea",
+    "json": r"jsonb?",
+    "enum": r'.*"enum_\w+"',  # schema-qualified type created for an enum attribute
+}
+
+
+def _type_family(sql_type: str) -> str | None:
+    """Family of a PostgreSQL type in TYPE_FAMILIES, or None if it is in none."""
+    return next(
+        (family for family, pattern in TYPE_FAMILIES.items() if re.fullmatch(pattern, sql_type.strip(), re.I)),
+        None,
+    )
 
 
 class PostgreSQLAdapter(DatabaseAdapter):
@@ -90,9 +192,23 @@ class PostgreSQLAdapter(DatabaseAdapter):
         **kwargs : Any
             Additional PostgreSQL-specific parameters:
             - dbname: Database name
-            - sslmode: SSL mode ('disable', 'allow', 'prefer', 'require')
-            - use_tls: bool or dict - DataJoint's SSL parameter (converted to sslmode)
-            - connect_timeout: Connection timeout in seconds
+            - sslmode: SSL mode ('disable', 'allow', 'prefer', 'require',
+              'verify-ca', 'verify-full')
+            - use_tls: bool or dict - DataJoint's SSL parameter (converted to sslmode).
+              True: 'require'. False: 'disable'.
+              None: 'require', then 'disable' only if the server does not support
+              SSL or pg_hba.conf does not accept SSL connections from this client.
+              Whether the server supports SSL is asked in the protocol, so it is
+              recognized in any language; the pg_hba.conf refusal is recognized
+              from its English message only. The question gets only what is left
+              of connect_timeout after the first attempt, and none when that
+              attempt timed out.
+              dict: ``ca``, ``cert``, ``key``, ``password`` map to sslrootcert,
+              sslcert, sslkey, sslpassword; sslmode is 'verify-full' with ``ca``
+              ('verify-ca' if ``check_hostname`` is False), otherwise 'require'.
+              Keys that apply to MySQL only are ignored with a warning; an
+              unknown key raises DataJointError.
+            - connect_timeout: Connection timeout in seconds (default 10)
 
         Returns
         -------
@@ -100,33 +216,55 @@ class PostgreSQLAdapter(DatabaseAdapter):
             PostgreSQL connection object.
         """
         dbname = kwargs.get("dbname", "postgres")  # Default to postgres database
-        connect_timeout = kwargs.get("connect_timeout", 10)
+        connect_timeout = kwargs.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT)
 
         # Handle use_tls parameter (from DataJoint Connection)
         # Convert to PostgreSQL's sslmode
         use_tls = kwargs.get("use_tls")
+        tls_params = {}
         if "sslmode" in kwargs:
             # Explicit sslmode takes precedence
             sslmode = kwargs["sslmode"]
         elif use_tls is False:
             # use_tls=False → disable SSL
             sslmode = "disable"
-        elif use_tls is True or isinstance(use_tls, dict):
-            # use_tls=True or dict → require SSL
+        elif isinstance(use_tls, dict):
+            # use_tls=dict → require SSL, verified when a CA is given
+            tls_params = _libpq_tls_params(use_tls)
+            sslmode = tls_params.pop("sslmode")
+        elif use_tls is True:
+            # use_tls=True → require SSL
             sslmode = "require"
         else:
-            # use_tls=None (default) → prefer SSL but allow fallback
-            sslmode = "prefer"
+            # use_tls=None (default) → require SSL, then fall back below. libpq's
+            # sslmode=prefer also retries without SSL after an authentication failure.
+            sslmode = "require"
 
-        conn = client.connect(
+        params = dict(
             host=host,
             port=port,
             user=user,
             password=password,
             dbname=dbname,
-            sslmode=sslmode,
             connect_timeout=connect_timeout,
+            **tls_params,
         )
+        started = monotonic()
+        try:
+            conn = client.connect(sslmode=sslmode, **params)
+        except client.OperationalError as error:
+            if "sslmode" in kwargs or use_tls is not None:
+                raise
+            # The SSLRequest check gets only what is left of connect_timeout, so
+            # it ends by connect_timeout after the first attempt started. A first
+            # attempt that used it all did not reach the server: the check is
+            # skipped, and a host that cannot be reached fails as fast as with
+            # an explicit use_tls.
+            remaining = float(connect_timeout or _DEFAULT_CONNECT_TIMEOUT) - (monotonic() - started)
+            if not (_tls_rejected(error) or _server_refuses_ssl(host, port, remaining)):
+                raise
+            logger.debug("Connecting without SSL: %s", str(error).strip())
+            conn = client.connect(sslmode="disable", **params)
         # DataJoint manages transactions explicitly via start_transaction()
         # Set autocommit=True to avoid implicit transactions
         conn.autocommit = True
@@ -174,13 +312,17 @@ class PostgreSQLAdapter(DatabaseAdapter):
         bool
             True if connection is alive.
         """
+        if connection.closed:
+            return False
         try:
             cursor = connection.cursor()
             cursor.execute("SELECT 1")
             cursor.close()
             return True
-        except Exception:
-            return False
+        except Exception as error:
+            # In a failed transaction the server answers every statement with
+            # in_failed_sql_transaction (25P02), which shows the connection is alive.
+            return getattr(error, "pgcode", None) == "25P02"
 
     def get_connection_id(self, connection: Any) -> int:
         """
@@ -225,6 +367,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
         """
         import psycopg2.extras
 
+        if connection.closed:
+            # psycopg2 refuses to open a cursor on a closed connection
+            raise errors.LostConnectionError("The connection is closed.")
         if as_dict:
             return connection.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         return connection.cursor()
@@ -277,13 +422,43 @@ class PostgreSQLAdapter(DatabaseAdapter):
         escaped = value.replace("'", "''")
         return f"'{escaped}'"
 
+    def quote_comment(self, comment: str) -> str:
+        """
+        Quote a table or column comment as a PostgreSQL string literal.
+
+        A comment without a backslash is quoted with ``quote_string``. A comment
+        with a backslash is written as an ``E'...'`` literal with each backslash
+        doubled. That form reads the same whether or not
+        ``standard_conforming_strings`` is on, so the stored comment is the
+        declared text under either setting.
+
+        Parameters
+        ----------
+        comment : str
+            Comment text as declared.
+
+        Returns
+        -------
+        str
+            Quoted and escaped string literal.
+
+        Examples
+        --------
+        >>> adapter.quote_comment("it's")
+        "'it''s'"
+        >>> adapter.quote_comment("a\\\\b")
+        "E'a\\\\\\\\b'"
+        """
+        if "\\" not in comment:
+            return self.quote_string(comment)
+        escaped = comment.replace("\\", "\\\\").replace("'", "''")
+        return f"E'{escaped}'"
+
     def get_master_table_name(self, part_table: str) -> str | None:
         """Extract master table name from part table (PostgreSQL double-quote format)."""
-        import re
+        from ..dependencies import extract_master
 
-        # PostgreSQL format: "schema"."master__part"
-        match = re.match(r'(?P<master>"\w+"."#?\w+)__\w+"', part_table)
-        return match["master"] + '"' if match else None
+        return extract_master(part_table)
 
     @property
     def parameter_placeholder(self) -> str:
@@ -573,6 +748,201 @@ class PostgreSQLAdapter(DatabaseAdapter):
 
         return f"ALTER TABLE {table_name} {', '.join(clauses)}"
 
+    def alter_table_ddl(
+        self,
+        full_table_name: str,
+        drop: list[str],
+        changes: list[dict[str, Any]],
+        table_comment: str | None = None,
+    ) -> list[str]:
+        """
+        Generate the statements that apply ``Table.alter()`` changes.
+
+        PostgreSQL changes a column one property at a time (``ALTER COLUMN ...
+        TYPE``, ``SET``/``DROP NOT NULL``, ``SET``/``DROP DEFAULT``), renames
+        it in a statement of its own, and keeps comments, which carry the
+        core-type marker, outside the table definition (``COMMENT ON``). The
+        statements run in this order: drops, renames, then one ALTER TABLE for
+        the added and changed columns, then comments. Dropping first frees a
+        dropped name for a rename; renaming before the changes lets them name
+        the column as it is now. Columns cannot be positioned, so ``after`` is
+        ignored.
+
+        Parameters
+        ----------
+        full_table_name : str
+            Quoted name of the table.
+        drop : list[str]
+            Names of the attributes to drop.
+        changes : list[dict]
+            Attributes to add or change; see ``DatabaseAdapter.alter_table_ddl``.
+        table_comment : str, optional
+            The new table comment, or None when it is unchanged.
+
+        Returns
+        -------
+        list[str]
+            Statements to run in order, inside one transaction.
+
+        Raises
+        ------
+        DataJointError
+            If PostgreSQL cannot convert an attribute to its new type.
+        """
+        statements = []
+        if drop:
+            drops = [f"DROP COLUMN {self.quote_identifier(name)}" for name in drop]
+            statements.append(f"ALTER TABLE {full_table_name}\n\t" + ",\n\t".join(drops))
+        renames = {
+            change["renamed_from"]: change["new"]["name"]
+            for change in changes
+            if change["renamed_from"] is not None and change["renamed_from"] != change["new"]["name"]
+        }
+        for source, name in self._order_renames(renames):
+            source, name = self.quote_identifier(source), self.quote_identifier(name)
+            statements.append(f"ALTER TABLE {full_table_name} RENAME COLUMN {source} TO {name}")
+        clauses, comments = [], []
+        for change in changes:
+            new, old = change["new"], change["old"]
+            if old is None:
+                clauses.append(f"ADD COLUMN {new['sql']}")
+            else:
+                clauses.extend(self._alter_column_clauses(old, new))
+            if new["comment"] != (old["comment"] if old else None):
+                # An empty comment removes it
+                comments.append(self.column_comment_ddl(full_table_name, new["name"], new["comment"] or ""))
+        if clauses:
+            statements.append(f"ALTER TABLE {full_table_name}\n\t" + ",\n\t".join(clauses))
+        statements.extend(comments)
+        if table_comment is not None:
+            statements.append(self.table_comment_ddl(full_table_name, table_comment))
+        return statements
+
+    @staticmethod
+    def _order_renames(renames: dict[str, str]) -> list[tuple[str, str]]:
+        """
+        Order renames so that each new name is free when its rename runs.
+
+        PostgreSQL renames one column per statement, while MySQL applies all of
+        an ALTER TABLE's renames at once. A rename whose new name another column
+        still holds waits until that column has moved. Names that trade places
+        form a cycle, which is broken by moving one column to a temporary name.
+        A temporary name starts with ``~``, which no attribute name can hold.
+
+        Parameters
+        ----------
+        renames : dict[str, str]
+            ``old name -> new name`` for each renamed attribute.
+
+        Returns
+        -------
+        list[tuple[str, str]]
+            ``(from, to)`` pairs to rename in order.
+        """
+        pending = dict(renames)
+        ordered: list[tuple[str, str]] = []
+        while pending:
+            ready = [source for source, name in pending.items() if name not in pending]
+            if not ready:
+                # Every remaining rename is part of a cycle: move one column aside.
+                source = next(iter(pending))
+                temporary = f"~rename{len(ordered)}"
+                ordered.append((source, temporary))
+                pending[temporary] = pending.pop(source)
+                continue
+            for source in ready:
+                ordered.append((source, pending.pop(source)))
+        return ordered
+
+    def _alter_column_clauses(self, old: dict[str, Any], new: dict[str, Any]) -> list[str]:
+        """
+        ALTER COLUMN clauses that change a column from ``old`` to ``new``.
+
+        Parameters
+        ----------
+        old, new : dict
+            The parts of the column before and after; see ``DatabaseAdapter.alter_table_ddl``.
+            The clauses name the column by its new name.
+
+        Returns
+        -------
+        list[str]
+            Clauses for one ALTER TABLE statement.
+        """
+        column = self.quote_identifier(new["name"])
+        # PostgreSQL stores no default for DEFAULT NULL: it is the same as none
+        old_default = None if old["default"] in (None, "NULL") else old["default"]
+        new_default = None if new["default"] in (None, "NULL") else new["default"]
+        retyped = old["type"] != new["type"]
+        clauses = []
+        if retyped:
+            # A default is converted with the column, and may not convert, so it
+            # is dropped and set again. Within one statement PostgreSQL drops
+            # defaults before it changes types and sets defaults after.
+            if old_default is not None:
+                clauses.append(f"ALTER COLUMN {column} DROP DEFAULT")
+            using = self._type_conversion(new["name"], old["type"], new["type"])
+            clauses.append(f"ALTER COLUMN {column} TYPE {new['type']}" + ("" if using is None else f" USING {using}"))
+        if old["nullable"] != new["nullable"]:
+            clauses.append(f"ALTER COLUMN {column} {'DROP' if new['nullable'] else 'SET'} NOT NULL")
+        if new_default is not None and (retyped or new_default != old_default):
+            clauses.append(f"ALTER COLUMN {column} SET DEFAULT {new_default}")
+        elif new_default is None and old_default is not None and not retyped:
+            clauses.append(f"ALTER COLUMN {column} DROP DEFAULT")
+        return clauses
+
+    def _type_conversion(self, name: str, old_type: str, new_type: str) -> str | None:
+        """
+        The USING expression that converts a column to a new type, if one is needed.
+
+        Without USING, PostgreSQL converts the way it does on assignment, which
+        it can do between types of one family and from any type to a string
+        type. Other conversions need an explicit expression: strings and enum
+        labels are parsed as the new type, numbers become booleans by
+        comparison with zero and booleans become 0 or 1, and values become JSON
+        through ``to_jsonb``. When a conversion fails on a value, PostgreSQL
+        reports it and nothing is changed.
+
+        Parameters
+        ----------
+        name : str
+            Column name.
+        old_type, new_type : str
+            PostgreSQL types before and after.
+
+        Returns
+        -------
+        str or None
+            The expression, or None where an assignment conversion exists or a
+            type is not one this method knows (PostgreSQL then decides).
+
+        Raises
+        ------
+        DataJointError
+            If there is no conversion between the two types, e.g. between a date
+            and a number.
+        """
+        old_family, new_family = _type_family(old_type), _type_family(new_type)
+        column = self.quote_identifier(name)
+        if new_family == "string" or (old_family == new_family and old_family != "enum"):
+            return None
+        if old_family is None or new_family is None:
+            return None
+        if "enum" in (old_family, new_family):
+            return f"{column}::text::{new_type}"
+        if old_family == "string" or (old_family == "json" and new_family in ("numeric", "boolean")):
+            return f"{column}::{new_type}"
+        if (old_family, new_family) == ("numeric", "boolean"):
+            return f"{column} <> 0"
+        if (old_family, new_family) == ("boolean", "numeric"):
+            return f"{column}::integer"
+        if new_family == "json":
+            return f"to_jsonb({column})"
+        raise errors.DataJointError(
+            f"PostgreSQL cannot convert attribute `{name}` from {old_type} to {new_type}. "
+            "Add an attribute of the new type, copy the values into it, and drop the old attribute instead."
+        )
+
     def add_comment_sql(
         self,
         object_type: str,
@@ -597,7 +967,7 @@ class PostgreSQLAdapter(DatabaseAdapter):
             COMMENT ON statement.
         """
         comment_type = object_type.upper()
-        return f"COMMENT ON {comment_type} {object_name} IS {self.quote_string(comment)}"
+        return f"COMMENT ON {comment_type} {object_name} IS {self.quote_comment(comment)}"
 
     # =========================================================================
     # DML Generation
@@ -729,6 +1099,14 @@ class PostgreSQLAdapter(DatabaseAdapter):
         return False
 
     @property
+    def supports_transactional_ddl(self) -> bool:
+        """
+        PostgreSQL runs DDL inside transactions, so the several statements of
+        one alter apply together or not at all.
+        """
+        return True
+
+    @property
     def auto_indexes_foreign_keys(self) -> bool:
         """
         PostgreSQL never indexes a foreign key's referencing columns
@@ -791,52 +1169,59 @@ class PostgreSQLAdapter(DatabaseAdapter):
             f"ORDER BY c.ordinal_position"
         )
 
+    # Key and constraint queries read the system catalogs (pg_constraint,
+    # pg_attribute) rather than information_schema. information_schema hides
+    # constraints on tables where the current user holds only SELECT, so a
+    # read-only login would see no primary keys and no foreign keys. The
+    # catalogs are readable by every login.
+
     def get_primary_key_sql(self, schema_name: str, table_name: str) -> str:
-        """Query to get primary key columns."""
+        """Query to get primary key columns, in key order."""
         return (
-            f"SELECT column_name FROM information_schema.key_column_usage "
-            f"WHERE table_schema = {self.quote_string(schema_name)} "
-            f"AND table_name = {self.quote_string(table_name)} "
-            f"AND constraint_name IN ("
-            f"  SELECT constraint_name FROM information_schema.table_constraints "
-            f"  WHERE table_schema = {self.quote_string(schema_name)} "
-            f"  AND table_name = {self.quote_string(table_name)} "
-            f"  AND constraint_type = 'PRIMARY KEY'"
-            f") "
-            f"ORDER BY ordinal_position"
+            f"SELECT a.attname AS column_name "
+            f"FROM pg_constraint c "
+            f"JOIN pg_class cl ON c.conrelid = cl.oid "
+            f"JOIN pg_namespace ns ON cl.relnamespace = ns.oid "
+            f"CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS cols(conkey, ord) "
+            f"JOIN pg_attribute a ON a.attrelid = cl.oid AND a.attnum = cols.conkey "
+            f"WHERE c.contype = 'p' "
+            f"AND ns.nspname = {self.quote_string(schema_name)} "
+            f"AND cl.relname = {self.quote_string(table_name)} "
+            f"ORDER BY cols.ord"
         )
 
     def get_foreign_keys_sql(self, schema_name: str, table_name: str) -> str:
         """Query to get foreign key constraints."""
         return (
-            f"SELECT kcu.constraint_name, kcu.column_name, "
-            f"ccu.table_name AS foreign_table_name, ccu.column_name AS foreign_column_name "
-            f"FROM information_schema.key_column_usage AS kcu "
-            f"JOIN information_schema.constraint_column_usage AS ccu "
-            f"  ON kcu.constraint_name = ccu.constraint_name "
-            f"WHERE kcu.table_schema = {self.quote_string(schema_name)} "
-            f"AND kcu.table_name = {self.quote_string(table_name)} "
-            f"AND kcu.constraint_name IN ("
-            f"  SELECT constraint_name FROM information_schema.table_constraints "
-            f"  WHERE table_schema = {self.quote_string(schema_name)} "
-            f"  AND table_name = {self.quote_string(table_name)} "
-            f"  AND constraint_type = 'FOREIGN KEY'"
-            f") "
-            f"ORDER BY kcu.constraint_name, kcu.ordinal_position"
+            f"SELECT c.conname AS constraint_name, a1.attname AS column_name, "
+            f"cl2.relname AS foreign_table_name, a2.attname AS foreign_column_name "
+            f"FROM pg_constraint c "
+            f"JOIN pg_class cl1 ON c.conrelid = cl1.oid "
+            f"JOIN pg_namespace ns1 ON cl1.relnamespace = ns1.oid "
+            f"JOIN pg_class cl2 ON c.confrelid = cl2.oid "
+            f"CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS cols(conkey, confkey, ord) "
+            f"JOIN pg_attribute a1 ON a1.attrelid = cl1.oid AND a1.attnum = cols.conkey "
+            f"JOIN pg_attribute a2 ON a2.attrelid = cl2.oid AND a2.attnum = cols.confkey "
+            f"WHERE c.contype = 'f' "
+            f"AND ns1.nspname = {self.quote_string(schema_name)} "
+            f"AND cl1.relname = {self.quote_string(table_name)} "
+            f"ORDER BY c.conname, cols.ord"
         )
 
     def load_primary_keys_sql(self, schemas_list: str, like_pattern: str) -> str:
         """Query to load all primary key columns across schemas."""
-        tab_expr = "'\"' || kcu.table_schema || '\".\"' || kcu.table_name || '\"'"
+        tab_expr = "'\"' || ns.nspname || '\".\"' || cl.relname || '\"'"
         return (
-            f"SELECT {tab_expr} as tab, kcu.column_name "
-            f"FROM information_schema.key_column_usage kcu "
-            f"JOIN information_schema.table_constraints tc "
-            f"ON kcu.constraint_name = tc.constraint_name "
-            f"AND kcu.table_schema = tc.table_schema "
-            f"WHERE kcu.table_name NOT LIKE {like_pattern} "
-            f"AND kcu.table_schema in ({schemas_list}) "
-            f"AND tc.constraint_type = 'PRIMARY KEY'"
+            f"SELECT {tab_expr} as tab, a.attname as column_name "
+            f"FROM pg_constraint c "
+            f"JOIN pg_class cl ON c.conrelid = cl.oid "
+            f"JOIN pg_namespace ns ON cl.relnamespace = ns.oid "
+            f"CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS cols(conkey, ord) "
+            f"JOIN pg_attribute a ON a.attrelid = cl.oid AND a.attnum = cols.conkey "
+            f"WHERE c.contype = 'p' "
+            f"AND cl.relname NOT LIKE {like_pattern} "
+            f"AND ns.nspname in ({schemas_list}) "
+            f"ORDER BY ns.nspname, cl.relname, cols.ord"
         )
 
     def load_foreign_keys_sql(self, schemas_list: str, like_pattern: str) -> str:
@@ -955,11 +1340,34 @@ class PostgreSQLAdapter(DatabaseAdapter):
         }
 
     def get_indexes_sql(self, schema_name: str, table_name: str) -> str:
-        """Query to get index definitions."""
+        """
+        Query to get secondary indexes, one row per key column.
+
+        Returns the same columns as the MySQL query: ``index_name``,
+        ``column_name``, ``non_unique`` and ``seq_in_index``, ordered by index
+        name and column position. The primary-key index is left out.
+
+        An expression in an index has no column in ``pg_attribute`` (its
+        ``indkey`` entry is 0), so the left join gives it a NULL
+        ``column_name``. Heading skips such entries, as it does for MySQL's
+        functional key parts. Columns added with ``INCLUDE`` are not key
+        columns and are left out.
+        """
         return (
-            f"SELECT indexname, indexdef FROM pg_indexes "
-            f"WHERE schemaname = {self.quote_string(schema_name)} "
-            f"AND tablename = {self.quote_string(table_name)}"
+            f"SELECT ic.relname AS index_name, a.attname AS column_name, "
+            f"CASE WHEN i.indisunique THEN 0 ELSE 1 END AS non_unique, "
+            f"k.ord AS seq_in_index "
+            f"FROM pg_index i "
+            f"JOIN pg_class ic ON ic.oid = i.indexrelid "
+            f"JOIN pg_class tc ON tc.oid = i.indrelid "
+            f"JOIN pg_namespace ns ON ns.oid = tc.relnamespace "
+            f"CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) "
+            f"LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
+            f"WHERE ns.nspname = {self.quote_string(schema_name)} "
+            f"AND tc.relname = {self.quote_string(table_name)} "
+            f"AND NOT i.indisprimary "
+            f"AND k.ord <= i.indnkeyatts "
+            f"ORDER BY ic.relname, k.ord"
         )
 
     def parse_column_info(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -1001,11 +1409,19 @@ class PostgreSQLAdapter(DatabaseAdapter):
             else:
                 data_type = f"decimal({num_precision})"
 
+        # PostgreSQL reports a literal default cast to the column type, e.g.
+        # 'abc'::character varying. Report the value alone, as MySQL does, so
+        # that describe() writes the default the definition declared.
+        default = row["column_default"]
+        literal = re.fullmatch(r"'((?:[^']|'')*)'::[\w\s\".\[\]()]+", default or "")
+        if literal:
+            default = literal[1].replace("''", "'")
+
         return {
             "name": row["column_name"],
             "type": data_type,
             "nullable": row["is_nullable"] == "YES",
-            "default": row["column_default"],
+            "default": default,
             "comment": row.get("column_comment"),  # Retrieved via col_description()
             "key": "",  # PostgreSQL key info retrieved separately
             "extra": "",  # PostgreSQL doesn't have auto_increment in same way
@@ -1136,7 +1552,7 @@ class PostgreSQLAdapter(DatabaseAdapter):
                 path_parts.extend(indices)
             else:
                 path_parts.append(part)
-        path_args = ", ".join(f"'{part}'" for part in path_parts)
+        path_args = ", ".join(self.quote_string(part) for part in path_parts)
         expr = f"jsonb_extract_path_text({quoted_col}, {path_args})"
         # Add cast if return type specified
         if return_type:
@@ -1278,7 +1694,7 @@ class PostgreSQLAdapter(DatabaseAdapter):
         """
         return ""  # PostgreSQL uses COMMENT ON TABLE separately
 
-    def table_comment_ddl(self, full_table_name: str, comment: str) -> str | None:
+    def table_comment_ddl(self, full_table_name: str, comment: str) -> str:
         """
         Generate COMMENT ON TABLE statement for PostgreSQL.
 
@@ -1287,11 +1703,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
         >>> adapter.table_comment_ddl('"schema"."table"', 'test comment')
         'COMMENT ON TABLE "schema"."table" IS \\'test comment\\''
         """
-        # Escape single quotes by doubling them
-        escaped_comment = comment.replace("'", "''")
-        return f"COMMENT ON TABLE {full_table_name} IS '{escaped_comment}'"
+        return f"COMMENT ON TABLE {full_table_name} IS {self.quote_comment(comment)}"
 
-    def column_comment_ddl(self, full_table_name: str, column_name: str, comment: str) -> str | None:
+    def column_comment_ddl(self, full_table_name: str, column_name: str, comment: str) -> str:
         """
         Generate COMMENT ON COLUMN statement for PostgreSQL.
 
@@ -1301,9 +1715,7 @@ class PostgreSQLAdapter(DatabaseAdapter):
         'COMMENT ON COLUMN "schema"."table"."column" IS \\'test comment\\''
         """
         quoted_col = self.quote_identifier(column_name)
-        # Escape single quotes by doubling them (PostgreSQL string literal syntax)
-        escaped_comment = comment.replace("'", "''")
-        return f"COMMENT ON COLUMN {full_table_name}.{quoted_col} IS '{escaped_comment}'"
+        return f"COMMENT ON COLUMN {full_table_name}.{quoted_col} IS {self.quote_comment(comment)}"
 
     def enum_type_ddl(self, type_name: str, values: list[str]) -> str | None:
         """
@@ -1390,6 +1802,11 @@ class PostgreSQLAdapter(DatabaseAdapter):
         Exception
             DataJoint exception or original error.
         """
+        # The client reports a lost connection without a SQLSTATE: the server closed it
+        # (OperationalError) or it is already closed on this side (InterfaceError).
+        if client is not None and isinstance(error, (client.OperationalError, client.InterfaceError)) and error.pgcode is None:
+            return errors.LostConnectionError(str(error))
+
         if not hasattr(error, "pgcode"):
             return error
 
@@ -1401,7 +1818,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
             # Integrity constraint violations
             case "23505":  # unique_violation
                 return errors.DuplicateError(str(error))
-            case "23503":  # foreign_key_violation
+            case "23503" | "23001":
+                # foreign_key_violation; PostgreSQL 19 reports a row kept by an
+                # ON DELETE/UPDATE RESTRICT reference as restrict_violation
                 return errors.IntegrityError(str(error))
             case "23502":  # not_null_violation
                 return errors.MissingAttributeError(str(error))
@@ -1419,7 +1838,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
             # Connection errors
             case "08006" | "08003" | "08000":  # connection_failure
                 return errors.LostConnectionError(str(error))
-            case "57P01":  # admin_shutdown
+            case "57P01" | "57P02" | "57P05" | "25P03":
+                # The server ended the session: admin_shutdown, crash_shutdown,
+                # idle_session_timeout, idle_in_transaction_session_timeout
                 return errors.LostConnectionError(str(error))
 
             # Access errors

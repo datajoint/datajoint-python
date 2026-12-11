@@ -73,6 +73,9 @@ __all__ = [
 # =============================================================================
 # Eager imports — core functionality needed immediately
 # =============================================================================
+# The logger's handler is attached first, so that the records emitted while the
+# settings load (which config file was read or skipped) are not lost.
+from .logging import logger
 from . import errors
 from . import migrate
 from . import deploy
@@ -90,7 +93,6 @@ from .connection import Connection
 from .errors import DataJointError, ThreadSafetyError
 from .expression import AndList, Not, Top, U
 from .instance import Instance, _ConfigProxy, _get_singleton_connection, _global_config, _check_thread_safe
-from .logging import logger
 from .objectref import ObjectRef
 from .spark import SparkAdapter
 from .storage_adapter import StorageAdapter, get_storage_adapter
@@ -134,7 +136,11 @@ def conn(
     reset : bool, optional
         If True, reset existing connection. Default False.
     use_tls : bool or dict, optional
-        TLS encryption option.
+        TLS encryption option: True (required), False (no TLS), None (from
+        config; TLS if the server supports it by default), or dict (TLS
+        required; ``ca``, ``cert``, ``key``; with ``ca``, the server
+        certificate is verified). If the singleton connection exists, it is
+        reconnected with these unless it already satisfies them.
 
     Returns
     -------
@@ -152,10 +158,12 @@ def conn(
     _check_thread_safe()
 
     # If reset requested, always recreate
-    # If credentials provided and no singleton exists, create one
-    # If credentials provided and singleton exists, return existing singleton
+    # If credentials or use_tls provided and no singleton exists, create one
+    # If credentials provided and singleton exists, return existing singleton,
+    # reconnected with use_tls unless it already satisfies use_tls
     if reset or (
-        instance_module._singleton_connection is None and (host is not None or user is not None or password is not None)
+        instance_module._singleton_connection is None
+        and (host is not None or user is not None or password is not None or use_tls is not None)
     ):
         # Use provided values or fall back to config
         host = host if host is not None else _global_config.database.host
@@ -177,6 +185,8 @@ def conn(
             )
 
         instance_module._singleton_connection = Connection(host, user, password, port, use_tls, config_override=_global_config)
+    elif instance_module._singleton_connection is not None:
+        instance_module._singleton_connection._ensure_tls(use_tls)
 
     return _get_singleton_connection()
 

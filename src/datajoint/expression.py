@@ -7,6 +7,7 @@ from itertools import count
 from .condition import (
     AndList,
     Not,
+    _RestrictionAttributes,
     Top,
     assert_join_compatibility,
     extract_column_names,
@@ -48,6 +49,7 @@ class QueryExpression:
 
     _restriction = None
     _restriction_attributes = None
+    _restriction_attributes_exact = True  # False once a string condition names the attributes
     _joins = []  # list of (is_left: bool, using_attrs: list[str]) for each join
     _original_heading = None  # heading before projections
 
@@ -59,6 +61,10 @@ class QueryExpression:
 
     # If the query will be using distinct
     _distinct = False
+
+    # Whether every table the query is built from has a primary key; see
+    # _built_from_keyed_tables. None: derived from the heading and the support.
+    _keyed = None
 
     @property
     def connection(self):
@@ -99,6 +105,32 @@ class QueryExpression:
     @property
     def primary_key(self):
         return self.heading.primary_key
+
+    def _built_from_keyed_tables(self):
+        """
+        Whether every table this query is built from has a primary key.
+
+        A table created without a primary key (by plain SQL) can hold repeated rows,
+        and so can any query built from it, whatever that query's primary key:
+        ``Heading.join`` treats an empty primary key as determined by any heading,
+        so ``Parent * keyless`` has the primary key of ``Parent``.
+
+        Checks the tables in the FROM clause and, recursively, every subquery in it,
+        including the operands of a union. Joins, aggregations and ``dj.U(...) & expr``
+        record the answer in ``_keyed``: their primary key no longer shows it.
+
+        Returns
+        -------
+        bool
+            False if any table in the query's support, or in a subquery of it,
+            has no primary key.
+        """
+        if self._keyed is not None:
+            return self._keyed
+        # A base table, and its restrictions and projections, keep the table's primary key.
+        if not self.primary_key and any(isinstance(src, str) for src in self.support):
+            return False
+        return all(src._built_from_keyed_tables() for src in self.support if isinstance(src, QueryExpression))
 
     _subquery_alias_count = count()  # count for alias names used in the FROM clause
 
@@ -237,7 +269,7 @@ class QueryExpression:
         QueryExpression
             A new QueryExpression with the restriction applied.
         """
-        attributes = set()
+        attributes = _RestrictionAttributes()
         if isinstance(restriction, Top):
             if self._top is None:
                 # No existing Top — apply new one directly
@@ -274,6 +306,7 @@ class QueryExpression:
             result._restriction = AndList(self.restriction)  # copy to preserve the original
         result.restriction.append(new_condition)
         result.restriction_attributes.update(attributes)
+        result._restriction_attributes_exact = result._restriction_attributes_exact and attributes.exact
         return result
 
     def restrict_in_place(self, restriction):
@@ -400,20 +433,23 @@ class QueryExpression:
         need_subquery1 = need_subquery2 = bool(
             (set(self.original_heading.names) & set(other.original_heading.names)) - join_attributes
         )
-        # need subquery if any of the join attributes are derived, or if an operand is limited
-        # by dj.Top: its ORDER BY/LIMIT must apply to the operand before the join
+        # need subquery if any of the join attributes are derived, or if an operand
+        # deduplicates its rows (dj.U & expr) or is limited by dj.Top: its DISTINCT
+        # or ORDER BY/LIMIT must apply to the operand before the join
         need_subquery1 = (
             need_subquery1
             or isinstance(self, Aggregation)
             or any(n in self.heading.new_attributes for n in join_attributes)
             or isinstance(self, Union)
+            or self._distinct
             or self._top is not None
         )
         need_subquery2 = (
             need_subquery2
             or isinstance(other, Aggregation)
             or any(n in other.heading.new_attributes for n in join_attributes)
-            or isinstance(self, Union)
+            or isinstance(other, Union)
+            or other._distinct
             or other._top is not None
         )
         # With USING clause (instead of NATURAL JOIN), we need subqueries when
@@ -441,6 +477,8 @@ class QueryExpression:
         result._restriction = AndList(self.restriction)
         result._restriction.append(other.restriction)
         result._original_heading = self.original_heading.join(other.original_heading, nullable_pk=nullable_pk)
+        # The joined primary key does not show a table without one: record it.
+        result._keyed = self._built_from_keyed_tables() and other._built_from_keyed_tables()
         assert len(result.support) == len(result._joins) + 1
         return result
 
@@ -586,7 +624,7 @@ class QueryExpression:
         # check that all mentioned names are present in heading
         mentions = attributes.union(replicate_map.values()).union(rename_map.values())
         try:
-            raise DataJointError("Attribute '%s' not found." % next(a for a in mentions if not self.heading.names))
+            raise DataJointError("Attribute `%s` not found." % next(a for a in mentions if a not in self.heading.names))
         except StopIteration:
             pass  # all ok
 
@@ -614,7 +652,8 @@ class QueryExpression:
             pass  # all ok
 
         # need a subquery if the projection remaps any remapped attributes
-        used = set(q for v in compute_map.values() for q in extract_column_names(v))
+        backend = self.connection.adapter.backend
+        used = set(q for v in compute_map.values() for q in extract_column_names(v, backend))
         used.update(rename_map.values())
         used.update(replicate_map.values())
         used.intersection_update(self.heading.names)
@@ -635,7 +674,7 @@ class QueryExpression:
                     if name in projected.names
                     else self.heading[name].attribute_expression is not None
                 )
-                for name in extract_column_names(ordering)
+                for name in extract_column_names(ordering, backend)
                 if name in self.heading.names
             )
 
@@ -1180,10 +1219,24 @@ class QueryExpression:
             Number of elements in the result set.
         """
         result = self.make_subquery() if self._top else copy.copy(self)
+        if not result._distinct:
+            # Without DISTINCT, the query returns one row per row of its FROM/WHERE: count them.
+            # The primary key already identifies the rows, so counting distinct keys is redundant.
+            # Without a primary key (a table created outside DataJoint), rows need not be unique,
+            # and a projection onto no attributes returns one empty row per row: count them too.
+            query = f"SELECT count(*) FROM {result.from_clause()}{result.where_clause()}"
+            return result.connection.query(query).fetchone()[0]
+        adapter = result.connection.adapter
+        if not result.primary_key:
+            if not result.heading.names:
+                # Deduplicated, with no attributes at all (``dj.U() & table``): at most one row
+                return int(bool(result))
+            # Deduplicated, with attributes (``(dj.U() & table).proj(one="1")``): count its rows
+            alias = adapter.quote_identifier(f"${next(self._subquery_alias_count):x}")
+            return result.connection.query(f"SELECT count(*) FROM ({result.make_sql()}) {alias}").fetchone()[0]
         has_left_join = any(is_left for is_left, _ in result._joins)
 
         # Build COUNT query - PostgreSQL requires different syntax for multi-column DISTINCT
-        adapter = result.connection.adapter
         if has_left_join or len(result.primary_key) > 1:
             # Use subquery with DISTINCT for multi-column primary keys (backend-agnostic)
             fields = result.heading.as_sql(result.primary_key, include_aliases=False, adapter=adapter)
@@ -1370,6 +1423,7 @@ class Aggregation(QueryExpression):
         result._heading = join.heading.set_primary_key(groupby.primary_key)
         result._support = join.support
         result._joins = join._joins
+        result._keyed = join._built_from_keyed_tables()
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
 
@@ -1381,41 +1435,40 @@ class Aggregation(QueryExpression):
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
         fields = self.heading.as_sql(fields or self.heading.names, adapter=adapter)
-        assert self._grouping_attributes or not self.restriction
-        distinct = set(self.heading.names) == set(self.primary_key)
+        # GROUP BY already returns one row per primary key; DISTINCT is needed only when
+        # dj.U & aggregation projects the result onto attributes that do not include it.
+        distinct = self._distinct
+        # Without grouping attributes (``dj.U().aggr(...)``), the whole input is one group.
+        group_by = (
+            " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes))
+            if self._grouping_attributes
+            else ""
+        )
+        conditions = ")AND(".join(str(s) for s in self.restriction)
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
-        use_subquery_for_having = adapter.backend == "postgresql" and self.restriction and self._grouping_attributes
-
-        if use_subquery_for_having:
+        if adapter.backend == "postgresql" and self.restriction:
             # Generate inner query without HAVING
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",
                 fields=fields,
                 from_=self.from_clause(),
                 where=self.where_clause(),
-                group_by=" GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes)),
+                group_by=group_by,
             )
             # Wrap in subquery with WHERE for the HAVING conditions
             subquery_alias = adapter.quote_identifier(f"_aggr{next(self._subquery_alias_count)}")
-            outer_where = " WHERE (%s)" % ")AND(".join(self.restriction)
-            return f"SELECT * FROM ({inner_sql}) AS {subquery_alias}{outer_where}{self.sorting_clauses()}"
+            return f"SELECT * FROM ({inner_sql}) AS {subquery_alias} WHERE ({conditions}){self.sorting_clauses()}"
         else:
-            # MySQL path: use HAVING directly
-            return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{sorting}".format(
+            # MySQL path: use HAVING directly, which MySQL also accepts without GROUP BY
+            return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(
                 distinct="DISTINCT " if distinct else "",
                 fields=fields,
                 from_=self.from_clause(),
                 where=self.where_clause(),
-                group_by=(
-                    ""
-                    if not self.primary_key
-                    else (
-                        " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes))
-                        + ("" if not self.restriction else " HAVING (%s)" % ")AND(".join(self.restriction))
-                    )
-                ),
+                group_by=group_by,
+                having=f" HAVING ({conditions})" if self.restriction else "",
                 sorting=self.sorting_clauses(),
             )
 
@@ -1468,10 +1521,14 @@ class Union(QueryExpression):
         fields = self.heading.names
         sql1 = arg1.join(arg2, left=True).make_sql(fields)
         sql2 = (arg2 - arg1).proj(..., **{k: "NULL" for k in arg1.heading.secondary_attributes}).make_sql(fields)
+        # The branches are disjoint (arg2 - arg1 excludes arg1's keys): no deduplication needed.
+        # An operand built from a table without a primary key can repeat rows, whatever the
+        # union's primary key: UNION removes them.
+        union = "UNION ALL" if self._built_from_keyed_tables() else "UNION"
         if self._top is not None:
             alias_quoted = self.connection.adapter.quote_identifier(f"_u{next(self.__count)}")
-            return f"SELECT * FROM (({sql1}) UNION ({sql2})) as {alias_quoted}{self.sorting_clauses()}"
-        return "({sql1})  UNION ({sql2})".format(sql1=sql1, sql2=sql2)
+            return f"SELECT * FROM (({sql1}) {union} ({sql2})) as {alias_quoted}{self.sorting_clauses()}"
+        return f"({sql1}) {union} ({sql2})"
 
     def from_clause(self):
         """The union does not use a FROM clause."""
@@ -1539,10 +1596,16 @@ class U:
             raise DataJointError("Set U can only be restricted with a QueryExpression.")
         if other._top is not None:
             other = other.make_subquery()  # apply the limit before DISTINCT
+        keyed = other._built_from_keyed_tables()
         result = copy.copy(other)
-        result._distinct = True
         result._heading = result.heading.set_primary_key(self.primary_key)
+        result._keyed = keyed  # the new primary key no longer shows whether other's tables have one
         result = result.proj()
+        # Rows repeat if a table other is built from has no primary key (such a table can hold
+        # repeated rows, whatever other's primary key) or if the new primary key leaves out
+        # part of other's primary key.
+        # Set after proj(), which may wrap other in a subquery: the DISTINCT belongs outside.
+        result._distinct = result._distinct or not keyed or not set(other.primary_key) <= set(self.primary_key)
         return result
 
     def __mul__(self, other):
@@ -1593,8 +1656,17 @@ class U:
         if missing:
             raise DataJointError(f"Attributes {missing} not found in the group expression.")
 
-        if group._top is not None:
-            group = group.make_subquery()  # apply the limit before GROUP BY
+        # The aggregation below is built from the group's tables, joins and WHERE conditions.
+        # Those describe a table, a join, or a restriction of these completely. Any other group
+        # is a subquery, so that its own GROUP BY, HAVING, UNION, computed attributes,
+        # DISTINCT (dj.U(...) & expr), or ORDER BY/LIMIT (dj.Top) apply before this GROUP BY.
+        if (
+            isinstance(group, (Aggregation, Union))
+            or group.heading.new_attributes
+            or group._distinct
+            or group._top is not None
+        ):
+            group = group.make_subquery()
 
         # Create Aggregation directly without join - just group by U's primary key
         result = Aggregation()
@@ -1602,6 +1674,7 @@ class U:
         result._heading = group.heading.set_primary_key(list(self.primary_key))
         result._support = group.support
         result._joins = group._joins
+        result._keyed = group._built_from_keyed_tables()
         result._left_restrict = group.restriction
         result._grouping_attributes = list(self.primary_key)
 
