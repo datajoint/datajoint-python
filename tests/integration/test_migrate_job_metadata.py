@@ -30,7 +30,7 @@ def _column_types(table):
 
 @pytest.fixture
 def declared_and_migrated(connection_by_backend, backend, prefix):
-    """Two Computed tables with the same definition: one declared with the
+    """Two Compute tables with the same definition: one declared with the
     columns, one declared without them and then migrated."""
     original = dj.config.jobs.add_job_metadata
 
@@ -47,7 +47,7 @@ def declared_and_migrated(connection_by_backend, backend, prefix):
         contents = [(1, 1.0)]
 
     @off
-    class Legacy(dj.Computed):
+    class Legacy(dj.Compute):
         definition = """
         -> Source
         ---
@@ -70,7 +70,7 @@ def declared_and_migrated(connection_by_backend, backend, prefix):
         contents = [(1, 1.0)]
 
     @on
-    class Fresh(dj.Computed):
+    class Fresh(dj.Compute):
         definition = """
         -> Source2
         ---

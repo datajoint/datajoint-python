@@ -42,7 +42,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 
 def _build(schema):
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = "subject_id : int32"
 
     @schema
@@ -50,18 +50,18 @@ def _build(schema):
         definition = "param_id : int32"
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = "-> Subject\nsession_id : int32"
 
         class Note(dj.Part):
             definition = "-> master\nnote_id : int32"
 
     @schema
-    class Scan(dj.Imported):
+    class Scan(dj.Ingest):
         definition = "-> Session"  # 1:1 -> thick edge
 
     @schema
-    class Analysis(dj.Computed):
+    class Analysis(dj.Compute):
         definition = "-> Scan\n-> Params"  # composite -> thin edge
 
     # Return a context so the diagram resolves nodes to class names (the normal
@@ -157,18 +157,18 @@ def test_mermaid_matches_modernized_notation(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = "subject_id : int32"
 
     @schema
-    class Scan(dj.Imported):
+    class Scan(dj.Ingest):
         definition = "-> Subject\nscan_id : int32"  # composite PK -> thin edges
 
         class Field(dj.Part):
             definition = "-> master\nfield_id : int32"
 
     @schema
-    class Analysis(dj.Computed):
+    class Analysis(dj.Compute):
         definition = "-> Scan.proj(src_scan='scan_id')"  # renamed FK, whole PK -> thick amber
 
     ctx = dict(Subject=Subject, Scan=Scan, Analysis=Analysis)

@@ -45,7 +45,7 @@ def test_trace_single_hop(schema_by_backend):
     """trace(Child & key)[Parent] returns Parent restricted via the FK."""
 
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int32
         ---
@@ -53,7 +53,7 @@ def test_trace_single_hop(schema_by_backend):
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int32
@@ -76,20 +76,20 @@ def test_trace_multi_hop(schema_by_backend):
     """trace walks through intermediate ancestors (Grandparent ← Parent ← Child)."""
 
     @schema_by_backend
-    class Grandparent(dj.Manual):
+    class Grandparent(dj.Entry):
         definition = """
         gp_id : int32
         """
 
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         -> Grandparent
         parent_id : int32
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int32
@@ -112,7 +112,7 @@ def test_trace_renamed_fk(schema_by_backend):
     """Renamed FK (.proj(...)) — the upward rule reverses the rename."""
 
     @schema_by_backend
-    class Animal(dj.Manual):
+    class Animal(dj.Entry):
         definition = """
         animal_id : int32
         ---
@@ -120,7 +120,7 @@ def test_trace_renamed_fk(schema_by_backend):
         """
 
     @schema_by_backend
-    class Observation(dj.Manual):
+    class Observation(dj.Entry):
         definition = """
         obs_id : int32
         ---
@@ -144,13 +144,13 @@ def test_trace_or_convergence_two_paths(schema_by_backend):
     """Two FK paths from child to the same ancestor → OR (union) at the ancestor."""
 
     @schema_by_backend
-    class Source(dj.Manual):
+    class Source(dj.Entry):
         definition = """
         source_id : int32
         """
 
     @schema_by_backend
-    class Downstream(dj.Manual):
+    class Downstream(dj.Entry):
         definition = """
         downstream_id : int32
         ---
@@ -179,19 +179,19 @@ def test_trace_rejects_non_ancestor(schema_by_backend):
     """Indexing into a table that isn't in the trace's subgraph raises."""
 
     @schema_by_backend
-    class A(dj.Manual):
+    class A(dj.Entry):
         definition = """
         a_id : int32
         """
 
     @schema_by_backend
-    class B(dj.Manual):
+    class B(dj.Entry):
         definition = """
         b_id : int32
         """
 
     @schema_by_backend
-    class C(dj.Manual):
+    class C(dj.Entry):
         definition = """
         -> A
         c_id : int32
@@ -216,13 +216,13 @@ def test_trace_string_indexing_returns_freetable(schema_by_backend):
     from datajoint.table import FreeTable
 
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int32
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int32
@@ -243,20 +243,20 @@ def test_trace_counts(schema_by_backend):
     """trace.counts() reports per-ancestor row counts under the seed's restriction."""
 
     @schema_by_backend
-    class Grandparent(dj.Manual):
+    class Grandparent(dj.Entry):
         definition = """
         gp_id : int32
         """
 
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         -> Grandparent
         parent_id : int32
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int32
@@ -282,20 +282,20 @@ def test_trace_multi_hop_diamond_or_convergence(schema_by_backend):
     OR arm would yield a subset here."""
 
     @schema_by_backend
-    class Root(dj.Manual):
+    class Root(dj.Entry):
         definition = """
         root_id : int32
         """
 
     @schema_by_backend
-    class Left(dj.Manual):
+    class Left(dj.Entry):
         definition = """
         -> Root
         left_id : int32
         """
 
     @schema_by_backend
-    class Right(dj.Manual):
+    class Right(dj.Entry):
         # renamed FK avoids the root_id name collision when Leaf reconverges
         definition = """
         -> Root.proj(root_id2='root_id')
@@ -303,7 +303,7 @@ def test_trace_multi_hop_diamond_or_convergence(schema_by_backend):
         """
 
     @schema_by_backend
-    class Leaf(dj.Manual):
+    class Leaf(dj.Entry):
         definition = """
         -> Left
         -> Right
@@ -341,7 +341,7 @@ def test_trace_cross_schema_ancestor(schema_by_backend, connection_by_backend):
     try:
 
         @schema_by_backend
-        class Upstream(dj.Manual):
+        class Upstream(dj.Entry):
             definition = """
             up_id : int32
             ---
@@ -349,7 +349,7 @@ def test_trace_cross_schema_ancestor(schema_by_backend, connection_by_backend):
             """
 
         @other
-        class Downstream(dj.Manual):
+        class Downstream(dj.Entry):
             # cross-schema FK: Downstream lives in `other`, Upstream in schema_by_backend
             definition = """
             -> Upstream
@@ -376,7 +376,7 @@ def test_trace_seed_with_no_ancestors(schema_by_backend):
     """Tracing from a table with no FK parents → trace contains only the seed."""
 
     @schema_by_backend
-    class Standalone(dj.Manual):
+    class Standalone(dj.Entry):
         definition = """
         std_id : int32
         """
@@ -406,13 +406,13 @@ def test_trace_stops_at_master_no_part_down_collection(schema_by_backend):
     silently."""
 
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -424,7 +424,7 @@ def test_trace_stops_at_master_no_part_down_collection(schema_by_backend):
             """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Master
         child_id : int32

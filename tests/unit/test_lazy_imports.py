@@ -57,10 +57,14 @@ def test_core_imports_available(fresh_datajoint_import):
     # Core classes should be available without triggering lazy loads
     assert hasattr(dj, "Schema")
     assert hasattr(dj, "Table")
-    assert hasattr(dj, "Manual")
+    assert hasattr(dj, "Entry")
     assert hasattr(dj, "Lookup")
-    assert hasattr(dj, "Computed")
+    assert hasattr(dj, "Ingest")
+    assert hasattr(dj, "Compute")
+    # The original names stay available as permanent aliases
+    assert hasattr(dj, "Manual")
     assert hasattr(dj, "Imported")
+    assert hasattr(dj, "Computed")
     assert hasattr(dj, "Part")
     assert hasattr(dj, "Connection")
     assert hasattr(dj, "config")

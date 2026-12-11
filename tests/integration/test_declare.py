@@ -84,7 +84,7 @@ def test_part(schema_any):
         contents = zip(("Type1", "Type2", "Type3"))
 
     @local_schema
-    class TypeMaster(dj.Manual):
+    class TypeMaster(dj.Entry):
         definition = """
         master_id : int
         """
@@ -203,18 +203,18 @@ def test_dependencies(schema_any):
 def test_descendants_only_contain_part_table(schema_any):
     """issue #927"""
 
-    class A(dj.Manual):
+    class A(dj.Entry):
         definition = """
         a: int
         """
 
-    class B(dj.Manual):
+    class B(dj.Entry):
         definition = """
         -> A
         b: int
         """
 
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         table_master: int
         """
@@ -240,7 +240,7 @@ def test_braces_in_comments(schema_any):
     """Braces in table and attribute comments are literal text, not
     str.format template fields."""
 
-    class BraceComment(dj.Manual):
+    class BraceComment(dj.Entry):
         definition = """
         # payload spec: {data, config}
         brace_id : int
@@ -255,7 +255,7 @@ def test_braces_in_comments(schema_any):
 
 
 def test_bad_attribute_name(schema_any):
-    class BadName(dj.Manual):
+    class BadName(dj.Entry):
         definition = """
         Bad_name : int
         """
@@ -267,12 +267,12 @@ def test_bad_attribute_name(schema_any):
 def test_bad_fk_rename(schema_any_fresh):
     """issue #381"""
 
-    class A(dj.Manual):
+    class A(dj.Entry):
         definition = """
         a : int
         """
 
-    class B(dj.Manual):
+    class B(dj.Entry):
         definition = """
         b -> A    # invalid, the new syntax is (b) -> A
         """
@@ -283,7 +283,7 @@ def test_bad_fk_rename(schema_any_fresh):
 
 
 def test_primary_nullable_foreign_key(schema_any):
-    class Q(dj.Manual):
+    class Q(dj.Entry):
         definition = """
         -> [nullable] Experiment
         """
@@ -293,7 +293,7 @@ def test_primary_nullable_foreign_key(schema_any):
 
 
 def test_invalid_foreign_key_option(schema_any):
-    class R(dj.Manual):
+    class R(dj.Entry):
         definition = """
         -> Experiment
         ----
@@ -305,7 +305,7 @@ def test_invalid_foreign_key_option(schema_any):
 
 
 def test_unsupported_datatype(schema_any):
-    class Q(dj.Manual):
+    class Q(dj.Entry):
         definition = """
         experiment : int
         ---
@@ -318,7 +318,7 @@ def test_unsupported_datatype(schema_any):
 
 def test_int_datatype(schema_any):
     @schema_any
-    class Owner(dj.Manual):
+    class Owner(dj.Entry):
         definition = """
         ownerid : int
         ---
@@ -327,7 +327,7 @@ def test_int_datatype(schema_any):
 
 
 def test_unsupported_int_datatype(schema_any):
-    class Driver(dj.Manual):
+    class Driver(dj.Entry):
         definition = """
         driverid : tinyint
         ---
@@ -343,7 +343,7 @@ def test_long_table_name(schema_any):
     test issue #205 -- reject table names over 64 characters in length
     """
 
-    class WhyWouldAnyoneCreateATableNameThisLong(dj.Manual):
+    class WhyWouldAnyoneCreateATableNameThisLong(dj.Entry):
         definition = """
         master : int
         """
@@ -360,7 +360,7 @@ def test_long_table_name(schema_any):
 def test_index_attribute_name(schema_any):
     """Attributes named 'index' should not be misclassified as index declarations (#1411)."""
 
-    class IndexAttribute(dj.Manual):
+    class IndexAttribute(dj.Entry):
         definition = """
         index : int
         ---
@@ -379,12 +379,12 @@ def test_table_name_with_underscores(schema_any):
     Strict CamelCase is recommended.
     """
 
-    class TableNoUnderscores(dj.Manual):
+    class TableNoUnderscores(dj.Entry):
         definition = """
         id : int
         """
 
-    class Table_With_Underscores(dj.Manual):
+    class Table_With_Underscores(dj.Entry):
         definition = """
         id : int
         """
@@ -526,7 +526,7 @@ def test_native_blob_rejects_non_bytes(schema_any):
     import numpy as np
 
     @schema_any
-    class RawBinary(dj.Manual):
+    class RawBinary(dj.Entry):
         definition = """
         id : int32
         ---
@@ -551,7 +551,7 @@ def test_bare_blob_datatype(schema_any):
     """`blob` without a size prefix is a MySQL type in its own right."""
 
     @schema_any
-    class BareBlob(dj.Manual):
+    class BareBlob(dj.Entry):
         definition = """
         id : int32
         ---
@@ -571,7 +571,7 @@ def test_decimal_with_modifiers(schema_any):
     from decimal import Decimal
 
     @schema_any
-    class Proportion(dj.Manual):
+    class Proportion(dj.Entry):
         definition = """
         id : int32
         ---

@@ -340,7 +340,7 @@ def _schema_v2(schema014, store="raw"):
     v2 = dj.Schema(f"{schema014.database}_v2", connection=schema014.connection)
 
     @v2
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = f"""
         recording_id : int32
         ---
@@ -407,7 +407,7 @@ def test_copy_table_data_refuses_other_codec(schema014, raw_store):
     v2 = dj.Schema(f"{schema014.database}_v2", connection=schema014.connection)
 
     @v2
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = """
         recording_id : int32
         ---
@@ -749,7 +749,7 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
     db = original.database
 
     @original
-    class Note(dj.Manual):
+    class Note(dj.Entry):
         definition = """
         note_id : int32
         ---
@@ -757,7 +757,7 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
         """
 
     @copy
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = """
         recording_id : int32
         ---
@@ -831,7 +831,7 @@ def test_gc_root_level_layout_normalizes_filepath_references(connection_by_backe
     db = schema.database
 
     @schema
-    class Note(dj.Manual):
+    class Note(dj.Entry):
         definition = """
         note_id : int32
         ---
@@ -868,7 +868,7 @@ def test_migrated_attachment_reads(connection_by_backend, backend, prefix, legac
     schema = dj.Schema(f"{prefix}_legacy_attach_{backend}", connection=connection_by_backend)
 
     @schema
-    class Document(dj.Manual):
+    class Document(dj.Entry):
         definition = """
         doc_id : int32
         ---

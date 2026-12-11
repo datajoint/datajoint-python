@@ -25,7 +25,7 @@ def test_simple_table_declaration(connection_by_backend, backend, prefix):
     )
 
     @schema
-    class User(dj.Manual):
+    class User(dj.Entry):
         definition = """
         user_id : int
         ---
@@ -58,7 +58,7 @@ def test_foreign_keys(connection_by_backend, backend, prefix):
     )
 
     @schema
-    class Animal(dj.Manual):
+    class Animal(dj.Entry):
         definition = """
         animal_id : int
         ---
@@ -66,7 +66,7 @@ def test_foreign_keys(connection_by_backend, backend, prefix):
         """
 
     @schema
-    class Observation(dj.Manual):
+    class Observation(dj.Entry):
         definition = """
         -> Animal
         obs_id : int
@@ -95,7 +95,7 @@ def test_data_types(connection_by_backend, backend, prefix):
     )
 
     @schema
-    class TypeTest(dj.Manual):
+    class TypeTest(dj.Entry):
         definition = """
         id : int
         ---
@@ -130,7 +130,7 @@ def test_braces_in_comments_by_backend(connection_by_backend, backend, prefix):
     )
 
     @schema
-    class BraceCommented(dj.Manual):
+    class BraceCommented(dj.Entry):
         definition = """
         # payload spec: {data, config}
         id : int
@@ -154,7 +154,7 @@ def test_table_comments(connection_by_backend, backend, prefix):
     )
 
     @schema
-    class Commented(dj.Manual):
+    class Commented(dj.Entry):
         definition = """
         # This is a test table for backend testing
         id : int  # primary key
@@ -183,7 +183,7 @@ def test_alter_adds_enum_attribute(connection_by_backend, backend, prefix):
     )
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         ---

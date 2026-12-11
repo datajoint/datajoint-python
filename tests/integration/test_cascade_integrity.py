@@ -45,13 +45,13 @@ def test_enforce_refuses_part_without_master(schema_by_backend):
     cascade is refused under enforce, and nothing is deleted."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         ext_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -82,13 +82,13 @@ def test_cascade_empty_materialization_sentinel(schema_by_backend):
     preview and delete complete without error and no master row is touched."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         ext_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -124,13 +124,13 @@ def test_upward_u3_nonprimary_master_fk(schema_by_backend):
     masters instead of the correct one — the assertion below distinguishes."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         ext_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -164,13 +164,13 @@ def _declare_probe_groups(schema):
     """
 
     @schema
-    class Probe(dj.Manual):
+    class Probe(dj.Entry):
         definition = """
         probe : int32
         """
 
     @schema
-    class Group(dj.Manual):
+    class Group(dj.Entry):
         definition = """
         group_id : int32
         ---
@@ -286,7 +286,7 @@ def test_enforce_checks_part_reached_through_renamed_master_reference(schema_by_
     deleting group 2 reaches link (1, 2) of group 1, which is kept."""
 
     @schema_by_backend
-    class Group(dj.Manual):
+    class Group(dj.Entry):
         definition = """
         group_id : int32
         """

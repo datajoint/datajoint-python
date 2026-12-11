@@ -753,7 +753,7 @@ class TestStagedInsert:
         """Ensure real part tables use the same paths and stores as insert1."""
 
         @schema_obj
-        class StagedSession(dj.Manual):
+        class StagedSession(dj.Entry):
             definition = """
             session_id: int
             """

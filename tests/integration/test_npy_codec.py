@@ -21,7 +21,7 @@ from datajoint.builtin_codecs import NpyCodec, NpyRef, SchemaCodec
 # =============================================================================
 
 
-class Recording(dj.Manual):
+class Recording(dj.Entry):
     definition = """
     recording_id : int
     ---
@@ -29,7 +29,7 @@ class Recording(dj.Manual):
     """
 
 
-class MultiArray(dj.Manual):
+class MultiArray(dj.Entry):
     definition = """
     item_id : int
     ---

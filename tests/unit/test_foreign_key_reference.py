@@ -18,7 +18,7 @@ from datajoint.errors import DataJointError
 from datajoint.table import _is_projection_name, _one_line, _quoted
 
 
-class Parent(dj.Manual):
+class Parent(dj.Entry):
     definition = """
     parent_id : int32
     """
@@ -30,7 +30,7 @@ class Parent(dj.Manual):
         """
 
 
-class Projectable(dj.Manual):
+class Projectable(dj.Entry):
     """Records the arguments of proj() instead of building a projection."""
 
     definition = """

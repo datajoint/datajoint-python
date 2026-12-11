@@ -50,23 +50,23 @@ EXPECTED_DESCRIBE = [
 ]
 
 
-class Parent(dj.Manual):
+class Parent(dj.Entry):
     definition = """
     parent_id : int32
     """
 
 
-class Other(dj.Manual):
+class Other(dj.Entry):
     definition = """
     other_id : int32
     """
 
 
-class Child(dj.Manual):
+class Child(dj.Entry):
     definition = CHILD_DEFINITION
 
 
-class ChildCopy(dj.Manual):
+class ChildCopy(dj.Entry):
     definition = CHILD_DEFINITION  # replaced by Child().describe() in the test
 
 
@@ -170,7 +170,7 @@ def test_expression_index_is_skipped(schema_indexes):
     assert lines == EXPECTED_DESCRIBE
 
 
-class Ordered(dj.Manual):
+class Ordered(dj.Entry):
     # The order of index names differs between backends: MySQL lists INDEX (a, c)
     # first and PostgreSQL lists INDEX (a_b) first. On PostgreSQL, index-name
     # order also differs from declared order.
@@ -185,7 +185,7 @@ class Ordered(dj.Manual):
     """
 
 
-class Unsorted(dj.Manual):
+class Unsorted(dj.Entry):
     # Declared index order differs from index-name order on both backends:
     # index(z) is declared first, and its name sorts after that of index(a).
     definition = """

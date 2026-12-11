@@ -6,7 +6,7 @@ import datajoint as dj
 from datajoint.blob import pack, unpack
 
 
-class Blob(dj.Manual):
+class Blob(dj.Entry):
     definition = """  # diverse types of blobs
     id : int
     -----

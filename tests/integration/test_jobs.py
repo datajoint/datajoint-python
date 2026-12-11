@@ -11,7 +11,7 @@ import datajoint as dj
 from datajoint.jobs import ERROR_MESSAGE_LENGTH, TRUNCATION_APPENDIX
 
 from tests import schema
-from tests.schema_uuid import BasicComputed
+from tests.schema_uuid import BasicResult
 
 
 def test_reserve_job(clean_jobs, subject, experiment):
@@ -222,18 +222,18 @@ def test_jobs_table_uuid_fk_derived_pk(schema_uuid):
     "Unsupported attribute type binary(16)" on first .jobs access.
     """
     # Definition must carry the DataJoint alias, not the resolved SQL type.
-    definition = BasicComputed.jobs.definition
+    definition = BasicResult.jobs.definition
     assert "uuid" in definition
     assert "binary(16)" not in definition
 
     # First .jobs access declares the ~~table; this is where the bug fired.
-    BasicComputed.jobs.refresh()
-    assert BasicComputed.jobs.is_declared
+    BasicResult.jobs.refresh()
+    assert BasicResult.jobs.is_declared
 
     # The declared PK attribute round-trips back to uuid / binary(16).
-    pk = BasicComputed.jobs.heading.primary_key
+    pk = BasicResult.jobs.heading.primary_key
     assert "item" in pk
-    assert BasicComputed.jobs.heading["item"].original_type == "uuid"
+    assert BasicResult.jobs.heading["item"].original_type == "uuid"
 
 
 # Each make() below sleeps this long between reserve() and complete()/error().
@@ -254,13 +254,13 @@ def test_completed_time_precision(schema_by_backend):
     """completed_time keeps datetime(3) precision on success, so it never precedes reserved_time (#1600)."""
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema_by_backend
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -285,13 +285,13 @@ def test_error_time_precision(schema_by_backend):
     """completed_time keeps datetime(3) precision on error, so it never precedes reserved_time (#1600)."""
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema_by_backend
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---

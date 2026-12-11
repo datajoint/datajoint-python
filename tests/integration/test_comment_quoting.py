@@ -56,7 +56,7 @@ def stored_comments(table):
 
 def test_comments_stored_as_declared(schema):
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = DEFINITION
 
     assert stored_comments(Item) == COMMENTS
@@ -67,13 +67,13 @@ def test_describe_round_trip(schema):
     """A table declared from describe() has the same comments and the same describe()."""
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = DEFINITION
 
     described = Item().describe()
 
     @schema
-    class Copy(dj.Manual):
+    class Copy(dj.Entry):
         definition = described
 
     assert stored_comments(Copy) == COMMENTS
@@ -83,7 +83,7 @@ def test_describe_round_trip(schema):
 
 def test_alter_finds_nothing_to_alter(schema, monkeypatch):
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = DEFINITION
 
     def changes_proposed(message):
@@ -95,11 +95,11 @@ def test_alter_finds_nothing_to_alter(schema, monkeypatch):
 
 def test_foreign_key_copies_comment(schema):
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = DEFINITION
 
     @schema
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Item
         child_id : int32
@@ -112,7 +112,7 @@ def test_foreign_key_copies_comment(schema):
 def test_alter_writes_comments_as_declared(schema, backend):
     # alter() leaves the primary key as it is, so it starts with the key comment
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = f"""
         item_id : int32  # {COMMENTS['item_id']}
         ---
@@ -135,7 +135,7 @@ def test_mysql_comments_without_backslash_escapes(schema, backend):
         connection.query("SET SESSION sql_mode = %s", (",".join(filter(None, [sql_mode, "NO_BACKSLASH_ESCAPES"])),))
 
         @schema
-        class Item(dj.Manual):
+        class Item(dj.Entry):
             definition = DEFINITION
 
     finally:
@@ -157,7 +157,7 @@ def test_postgresql_comments_without_standard_conforming_strings(schema, backend
         connection.query("SET standard_conforming_strings = off")
 
         @schema
-        class Item(dj.Manual):
+        class Item(dj.Entry):
             definition = DEFINITION
 
     finally:

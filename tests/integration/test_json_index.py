@@ -20,7 +20,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 
 def test_declare_json_path_index(schema_by_backend):
     @schema_by_backend
-    class Indexed(dj.Manual):
+    class Indexed(dj.Entry):
         definition = """
         item_id : int32
         ---

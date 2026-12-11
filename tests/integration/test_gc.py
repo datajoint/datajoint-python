@@ -31,7 +31,7 @@ class GcCustomObjectCodec(ObjectCodec):
 # each fixture (see schema(...) calls below).
 
 
-class GcBlobTest(dj.Manual):
+class GcBlobTest(dj.Entry):
     definition = """
     rid : int
     ---
@@ -39,7 +39,7 @@ class GcBlobTest(dj.Manual):
     """
 
 
-class GcNpyTest(dj.Manual):
+class GcNpyTest(dj.Entry):
     definition = """
     rid : int
     ---
@@ -47,7 +47,7 @@ class GcNpyTest(dj.Manual):
     """
 
 
-class GcObjectTest(dj.Manual):
+class GcObjectTest(dj.Entry):
     definition = """
     rid : int
     ---
@@ -55,7 +55,7 @@ class GcObjectTest(dj.Manual):
     """
 
 
-class GcCustomCodecTest(dj.Manual):
+class GcCustomCodecTest(dj.Entry):
     definition = """
     rid : int
     ---
@@ -108,7 +108,7 @@ class GcNpyChainCodec(dj.Codec):
         return stored
 
 
-class GcChainNote(dj.Manual):
+class GcChainNote(dj.Entry):
     definition = """
     note_id : int32
     ---
@@ -521,7 +521,7 @@ class TestCustomCodecChains:
         np.testing.assert_array_equal(np.asarray(row["waveform"]), keep["waveform"])
 
 
-class GcBareNpyTest(dj.Manual):
+class GcBareNpyTest(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -700,7 +700,7 @@ class TestDirectoryObjects:
         assert f"{dead_ref}.manifest.json" not in stored_after, "orphaned object's manifest must be reclaimed"
 
 
-class GcProbeHash(dj.Manual):
+class GcProbeHash(dj.Entry):
     """Table whose name (`gc_probe_hash`) contains the substring `_hash` —
     regression guard for the schema-path walk's hash-subtree skip."""
 
@@ -926,8 +926,8 @@ class TestPerSchemaScoping:
         a(GcBlobTest)
         a(GcObjectTest)
         # Distinct classes bound to schema b (same definitions, second schema).
-        b_blob = type("GcBlobTest", (dj.Manual,), {"definition": GcBlobTest.definition})
-        b_obj = type("GcObjectTest", (dj.Manual,), {"definition": GcObjectTest.definition})
+        b_blob = type("GcBlobTest", (dj.Entry,), {"definition": GcBlobTest.definition})
+        b_obj = type("GcObjectTest", (dj.Entry,), {"definition": GcObjectTest.definition})
         b(b_blob)
         b(b_obj)
         yield a, b, b_blob, b_obj

@@ -1,4 +1,4 @@
-"""Tests for hidden job metadata in computed tables."""
+"""Tests for hidden job metadata in Ingest and Compute tables."""
 
 import datetime
 import time
@@ -25,7 +25,7 @@ def schema_job_metadata(connection_test, prefix):
         """
         contents = [(1, 1.0), (2, 2.0), (3, 3.0)]
 
-    class ComputedWithMetadata(dj.Computed):
+    class ComputeWithMetadata(dj.Compute):
         definition = """
         -> Source
         ---
@@ -37,7 +37,7 @@ def schema_job_metadata(connection_test, prefix):
             source = (Source & key).fetch1()
             self.insert1({**key, "result": source["value"] * 2})
 
-    class ImportedWithMetadata(dj.Imported):
+    class IngestWithMetadata(dj.Ingest):
         definition = """
         -> Source
         ---
@@ -48,14 +48,14 @@ def schema_job_metadata(connection_test, prefix):
             source = (Source & key).fetch1()
             self.insert1({**key, "imported_value": source["value"] + 10})
 
-    class ManualTable(dj.Manual):
+    class EntryTable(dj.Entry):
         definition = """
         manual_id : int16
         ---
         data : float32
         """
 
-    class ComputedWithPart(dj.Computed):
+    class ComputeWithPart(dj.Compute):
         definition = """
         -> Source
         ---
@@ -77,25 +77,25 @@ def schema_job_metadata(connection_test, prefix):
 
     context = {
         "Source": Source,
-        "ComputedWithMetadata": ComputedWithMetadata,
-        "ImportedWithMetadata": ImportedWithMetadata,
-        "ManualTable": ManualTable,
-        "ComputedWithPart": ComputedWithPart,
+        "ComputeWithMetadata": ComputeWithMetadata,
+        "IngestWithMetadata": IngestWithMetadata,
+        "EntryTable": EntryTable,
+        "ComputeWithPart": ComputeWithPart,
     }
 
     schema(Source, context=context)
-    schema(ComputedWithMetadata, context=context)
-    schema(ImportedWithMetadata, context=context)
-    schema(ManualTable, context=context)
-    schema(ComputedWithPart, context=context)
+    schema(ComputeWithMetadata, context=context)
+    schema(IngestWithMetadata, context=context)
+    schema(EntryTable, context=context)
+    schema(ComputeWithPart, context=context)
 
     yield {
         "schema": schema,
         "Source": Source,
-        "ComputedWithMetadata": ComputedWithMetadata,
-        "ImportedWithMetadata": ImportedWithMetadata,
-        "ManualTable": ManualTable,
-        "ComputedWithPart": ComputedWithPart,
+        "ComputeWithMetadata": ComputeWithMetadata,
+        "IngestWithMetadata": IngestWithMetadata,
+        "EntryTable": EntryTable,
+        "ComputeWithPart": ComputeWithPart,
     }
 
     # Cleanup
@@ -106,9 +106,9 @@ def schema_job_metadata(connection_test, prefix):
 class TestHiddenJobMetadataDeclaration:
     """Test that hidden job metadata columns are added during declaration."""
 
-    def test_computed_table_has_hidden_metadata(self, schema_job_metadata):
-        """Computed tables should have hidden job metadata columns."""
-        table = schema_job_metadata["ComputedWithMetadata"]
+    def test_compute_table_has_hidden_metadata(self, schema_job_metadata):
+        """Compute tables should have hidden job metadata columns."""
+        table = schema_job_metadata["ComputeWithMetadata"]
         # Force heading to load from database
         _ = table.heading.attributes
         # Check _attributes (includes hidden)
@@ -122,18 +122,18 @@ class TestHiddenJobMetadataDeclaration:
         assert all_attrs["_job_duration"].is_hidden
         assert all_attrs["_job_version"].is_hidden
 
-    def test_imported_table_has_hidden_metadata(self, schema_job_metadata):
-        """Imported tables should have hidden job metadata columns."""
-        table = schema_job_metadata["ImportedWithMetadata"]
+    def test_ingest_table_has_hidden_metadata(self, schema_job_metadata):
+        """Ingest tables should have hidden job metadata columns."""
+        table = schema_job_metadata["IngestWithMetadata"]
         _ = table.heading.attributes  # Force load
         all_attrs = table.heading._attributes
         assert "_job_start_time" in all_attrs
         assert "_job_duration" in all_attrs
         assert "_job_version" in all_attrs
 
-    def test_manual_table_no_hidden_metadata(self, schema_job_metadata):
-        """Manual tables should NOT have hidden job metadata columns."""
-        table = schema_job_metadata["ManualTable"]
+    def test_entry_table_no_hidden_metadata(self, schema_job_metadata):
+        """Entry tables should NOT have hidden job metadata columns."""
+        table = schema_job_metadata["EntryTable"]
         _ = table.heading.attributes  # Force load
         all_attrs = table.heading._attributes
         assert "_job_start_time" not in all_attrs
@@ -151,7 +151,7 @@ class TestHiddenJobMetadataDeclaration:
 
     def test_part_table_no_hidden_metadata(self, schema_job_metadata):
         """Part tables should NOT have hidden job metadata columns."""
-        master = schema_job_metadata["ComputedWithPart"]
+        master = schema_job_metadata["ComputeWithPart"]
         part = master.Detail
         _ = part.heading.attributes  # Force load
         all_attrs = part.heading._attributes
@@ -165,7 +165,7 @@ class TestHiddenJobMetadataPopulation:
 
     def test_metadata_populated_after_make(self, schema_job_metadata):
         """Job metadata should be populated after make() completes."""
-        table = schema_job_metadata["ComputedWithMetadata"]
+        table = schema_job_metadata["ComputeWithMetadata"]
         table.populate()
 
         # Fetch hidden attributes using raw SQL since fetch() filters them
@@ -183,7 +183,7 @@ class TestHiddenJobMetadataPopulation:
 
     def test_metadata_not_in_default_fetch(self, schema_job_metadata):
         """Hidden metadata should not appear in default fetch()."""
-        table = schema_job_metadata["ComputedWithMetadata"]
+        table = schema_job_metadata["ComputeWithMetadata"]
         table.populate()
 
         result = table.to_dicts()
@@ -194,7 +194,7 @@ class TestHiddenJobMetadataPopulation:
 
     def test_hidden_attrs_not_in_heading_names(self, schema_job_metadata):
         """Hidden attributes should not appear in heading.names."""
-        table = schema_job_metadata["ComputedWithMetadata"]
+        table = schema_job_metadata["ComputeWithMetadata"]
         _ = table.heading.attributes  # Force load
         names = table.heading.names
         assert "_job_start_time" not in names
@@ -207,8 +207,8 @@ class TestHiddenAttributesExcludedFromJoins:
 
     def test_hidden_attrs_excluded_from_join(self, schema_job_metadata):
         """Hidden attributes should not participate in join matching."""
-        computed = schema_job_metadata["ComputedWithMetadata"]
-        imported = schema_job_metadata["ImportedWithMetadata"]
+        computed = schema_job_metadata["ComputeWithMetadata"]
+        imported = schema_job_metadata["IngestWithMetadata"]
 
         # Populate both tables
         computed.populate()
@@ -242,7 +242,7 @@ class TestConfigDisabled:
             """
             contents = [(1,), (2,)]
 
-        class ComputedNoMetadata(dj.Computed):
+        class ComputeNoMetadata(dj.Compute):
             definition = """
             -> Source
             ---
@@ -252,23 +252,23 @@ class TestConfigDisabled:
             def make(self, key):
                 self.insert1({**key, "result": 1.0})
 
-        context = {"Source": Source, "ComputedNoMetadata": ComputedNoMetadata}
+        context = {"Source": Source, "ComputeNoMetadata": ComputeNoMetadata}
         schema(Source, context=context)
-        schema(ComputedNoMetadata, context=context)
+        schema(ComputeNoMetadata, context=context)
 
         try:
             # Force heading to load from database
-            _ = ComputedNoMetadata.heading.attributes
+            _ = ComputeNoMetadata.heading.attributes
             # Check no hidden metadata columns
-            all_attrs = ComputedNoMetadata.heading._attributes
+            all_attrs = ComputeNoMetadata.heading._attributes
             assert all_attrs is not None
             assert "_job_start_time" not in all_attrs
             assert "_job_duration" not in all_attrs
             assert "_job_version" not in all_attrs
 
             # Populate should still work
-            ComputedNoMetadata.populate()
-            assert len(ComputedNoMetadata()) == 2
+            ComputeNoMetadata.populate()
+            assert len(ComputeNoMetadata()) == 2
         finally:
             schema.drop()
             dj.config.jobs.add_job_metadata = original_setting
@@ -321,7 +321,7 @@ def test_job_start_time_uses_server_clock(schema_by_backend, host_time_zone):
         contents = [{"source_id": 1}, {"source_id": 2}]
 
     @schema_by_backend
-    class Timed(dj.Computed):
+    class Timed(dj.Compute):
         definition = """
         -> Source
         ---

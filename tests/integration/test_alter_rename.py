@@ -27,7 +27,7 @@ def test_rename_keeps_values(schema_by_backend, db_creds_by_backend, nullable):
     default = " = null" if nullable else ""
 
     @schema_by_backend
-    class Measurement(dj.Manual):
+    class Measurement(dj.Entry):
         definition = f"""
         measurement_id : int32
         ---
@@ -60,7 +60,7 @@ def test_rename_enum_with_colon_keeps_values(schema_by_backend, db_creds_by_back
     default = " = null" if nullable else ""
 
     @schema_by_backend
-    class Slot(dj.Manual):
+    class Slot(dj.Entry):
         definition = f"""
         slot_id : int32
         ---

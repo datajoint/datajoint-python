@@ -45,7 +45,7 @@ def test_simple_cascade_delete(schema_by_backend):
     """Test basic cascade delete with foreign keys."""
 
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int
         ---
@@ -53,7 +53,7 @@ def test_simple_cascade_delete(schema_by_backend):
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int
@@ -90,7 +90,7 @@ def test_multi_level_cascade_delete(schema_by_backend):
     """Test cascade delete through multiple levels of foreign keys."""
 
     @schema_by_backend
-    class GrandParent(dj.Manual):
+    class GrandParent(dj.Entry):
         definition = """
         gp_id : int
         ---
@@ -98,7 +98,7 @@ def test_multi_level_cascade_delete(schema_by_backend):
         """
 
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         -> GrandParent
         parent_id : int
@@ -107,7 +107,7 @@ def test_multi_level_cascade_delete(schema_by_backend):
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int
@@ -145,7 +145,7 @@ def test_cascade_delete_with_renamed_attrs(schema_by_backend):
     """Test cascade delete when foreign key renames attributes."""
 
     @schema_by_backend
-    class Animal(dj.Manual):
+    class Animal(dj.Entry):
         definition = """
         animal_id : int
         ---
@@ -153,7 +153,7 @@ def test_cascade_delete_with_renamed_attrs(schema_by_backend):
         """
 
     @schema_by_backend
-    class Observation(dj.Manual):
+    class Observation(dj.Entry):
         definition = """
         obs_id : int
         ---
@@ -194,7 +194,7 @@ def test_delete_preview_with_counts(schema_by_backend):
     """Diagram.cascade().counts() previews affected rows without deleting."""
 
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int
         ---
@@ -202,7 +202,7 @@ def test_delete_preview_with_counts(schema_by_backend):
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int
@@ -251,7 +251,7 @@ def test_cascade_discovers_downstream_schema(connection_by_backend, db_creds_by_
     upstream = dj.Schema(upstream_name, connection=connection_by_backend)
 
     @upstream
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int
         ---
@@ -262,7 +262,7 @@ def test_cascade_discovers_downstream_schema(connection_by_backend, db_creds_by_
     downstream = dj.Schema(downstream_name, connection=connection_by_backend)
 
     @downstream
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int
@@ -310,7 +310,7 @@ def test_cascade_part_of_part_no_master_reference(schema_by_backend):
     """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -357,7 +357,7 @@ def test_cascade_part_of_part_renamed_fk(schema_by_backend):
     """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -400,7 +400,7 @@ def test_cascade_three_level_part_chain(schema_by_backend):
     """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -451,7 +451,7 @@ def test_cascade_part_of_part_actual_delete(schema_by_backend):
     """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -496,13 +496,13 @@ def test_cascade_two_parts_same_master_both_restrict(schema_by_backend):
     the cascade must restrict BOTH masters, not just the first Part's."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         ext_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -549,7 +549,7 @@ def test_diagram_cascade_rejects_invalid_part_integrity(schema_by_backend):
     — a typo must raise, not silently degrade to enforce/ignore behavior."""
 
     @schema_by_backend
-    class Simple(dj.Manual):
+    class Simple(dj.Entry):
         definition = """
         sid : int32
         """
@@ -565,7 +565,7 @@ def test_drop_rejects_invalid_part_integrity(schema_by_backend):
     must raise instead of silently behaving as 'ignore'. The table survives."""
 
     @schema_by_backend
-    class Keeper(dj.Manual):
+    class Keeper(dj.Entry):
         definition = """
         kid : int32
         """

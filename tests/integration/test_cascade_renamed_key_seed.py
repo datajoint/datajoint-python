@@ -27,7 +27,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def parent_child(schema_by_backend):
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         subject : varchar(16)
         ---
@@ -35,7 +35,7 @@ def parent_child(schema_by_backend):
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         trial : int32

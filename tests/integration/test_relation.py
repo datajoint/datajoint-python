@@ -49,7 +49,7 @@ def test_extra_attribute2(user):
 
 
 def test_missing_definition(schema_any):
-    class MissingDefinition(dj.Manual):
+    class MissingDefinition(dj.Entry):
         definitions = """  # misspelled definition
         id : int
         ---
@@ -273,7 +273,7 @@ def test_table_regexp(schema_any):
         except TypeError:
             return False
 
-    tiers = [dj.Imported, dj.Manual, dj.Lookup, dj.Computed]
+    tiers = [dj.Ingest, dj.Entry, dj.Lookup, dj.Compute]
     for name, rel in getmembers(schema, relation_selector):
         assert re.match(rel.tier_regexp, rel.table_name), "Regular expression does not match for {name}".format(name=name)
         for tier in tiers:

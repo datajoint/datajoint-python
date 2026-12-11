@@ -55,19 +55,19 @@ def test_line_break_in_comment_type(schema_by_backend, comment):
     schema = schema_by_backend
 
     @schema
-    class Other(dj.Manual):
+    class Other(dj.Entry):
         definition = """
         other : int32
         """
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -102,7 +102,7 @@ def test_declared_types_round_trip(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32   # subject number
         ---
@@ -110,7 +110,7 @@ def test_declared_types_round_trip(schema_by_backend):
         """
 
     @schema
-    class Sample(dj.Manual):
+    class Sample(dj.Entry):
         definition = """
         -> Subject
         sample_id : uuid
@@ -125,7 +125,7 @@ def test_declared_types_round_trip(schema_by_backend):
         """
 
     @schema
-    class Analysis(dj.Computed):
+    class Analysis(dj.Compute):
         definition = """
         -> Sample
         ---
@@ -174,7 +174,7 @@ def test_enum_with_colon_in_values(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Slot(dj.Manual):
+    class Slot(dj.Entry):
         definition = """
         slot_id : int32
         ---
