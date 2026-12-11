@@ -41,7 +41,7 @@ schema = dj.Schema(cfg["schema"])
 
 
 @schema
-class Subject(dj.Manual):
+class Subject(dj.Entry):
     definition = """
     subject_id : int32
     """
@@ -55,7 +55,7 @@ class Rig(dj.Lookup):
 
 
 @schema
-class Session(dj.Manual):
+class Session(dj.Entry):
     definition = """
     -> Subject
     session_id : int32
@@ -77,7 +77,7 @@ class Session(dj.Manual):
 
 
 @schema
-class Scan(dj.Imported):
+class Scan(dj.Ingest):
     definition = """
     -> Session
     """
@@ -96,7 +96,7 @@ class Scan(dj.Imported):
 
 
 @schema
-class Segmentation(dj.Computed):
+class Segmentation(dj.Compute):
     definition = """
     -> Scan
     """
@@ -110,7 +110,7 @@ class Segmentation(dj.Computed):
 
 
 @schema
-class Fluorescence(dj.Computed):
+class Fluorescence(dj.Compute):
     definition = """
     -> Segmentation
     """
@@ -123,7 +123,7 @@ class Fluorescence(dj.Computed):
 
 
 @schema
-class Pairing(dj.Manual):
+class Pairing(dj.Entry):
     definition = """
     -> Session
     -> Session.proj(other_subject_id="subject_id", other_session_id="session_id")

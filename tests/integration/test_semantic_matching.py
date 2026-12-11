@@ -16,7 +16,7 @@ from datajoint.errors import DataJointError
 LOCALS_SEMANTIC = {}
 
 
-class Student(dj.Manual):
+class Student(dj.Entry):
     definition = """
     student_id : int
     ---
@@ -24,7 +24,7 @@ class Student(dj.Manual):
     """
 
 
-class Course(dj.Manual):
+class Course(dj.Entry):
     definition = """
     course_id : int
     ---
@@ -32,7 +32,7 @@ class Course(dj.Manual):
     """
 
 
-class Enrollment(dj.Manual):
+class Enrollment(dj.Entry):
     definition = """
     -> Student
     -> Course
@@ -41,7 +41,7 @@ class Enrollment(dj.Manual):
     """
 
 
-class Session(dj.Manual):
+class Session(dj.Entry):
     definition = """
     session_id : int
     ---
@@ -49,7 +49,7 @@ class Session(dj.Manual):
     """
 
 
-class Trial(dj.Manual):
+class Trial(dj.Entry):
     definition = """
     -> Session
     trial_num : int
@@ -58,7 +58,7 @@ class Trial(dj.Manual):
     """
 
 
-class Response(dj.Computed):
+class Response(dj.Compute):
     definition = """
     -> Trial
     ---
@@ -67,7 +67,7 @@ class Response(dj.Computed):
 
 
 # Tables with generic 'id' attribute for collision testing
-class TableWithId1(dj.Manual):
+class TableWithId1(dj.Entry):
     definition = """
     id : int
     ---
@@ -75,7 +75,7 @@ class TableWithId1(dj.Manual):
     """
 
 
-class TableWithId2(dj.Manual):
+class TableWithId2(dj.Entry):
     definition = """
     id : int
     ---
@@ -111,7 +111,7 @@ def schema_semantic(connection_test, prefix):
     schema(Enrollment)
     schema(Session)
     schema(Trial)
-    # Skip Response for now - it's a computed table
+    # Skip Response for now - it's a Compute table
     schema(TableWithId1)
     schema(TableWithId2)
 

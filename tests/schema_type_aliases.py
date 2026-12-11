@@ -7,7 +7,7 @@ import inspect
 import datajoint as dj
 
 
-class TypeAliasTable(dj.Manual):
+class TypeAliasTable(dj.Entry):
     definition = """
     # Table with all numeric type aliases
     id : int
@@ -22,7 +22,7 @@ class TypeAliasTable(dj.Manual):
     """
 
 
-class TypeAliasPrimaryKey(dj.Manual):
+class TypeAliasPrimaryKey(dj.Entry):
     definition = """
     # Table with type alias in primary key
     pk_int32 : int32
@@ -32,7 +32,7 @@ class TypeAliasPrimaryKey(dj.Manual):
     """
 
 
-class TypeAliasNullable(dj.Manual):
+class TypeAliasNullable(dj.Entry):
     definition = """
     # Table with nullable type alias columns
     id : int

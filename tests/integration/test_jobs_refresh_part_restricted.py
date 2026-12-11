@@ -38,13 +38,13 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def pipeline(schema_by_backend):
     @schema_by_backend
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         session_id : int32
         """
 
     @schema_by_backend
-    class Profile(dj.Manual):
+    class Profile(dj.Entry):
         definition = """
         -> Session
         profile_id : int16
@@ -57,7 +57,7 @@ def pipeline(schema_by_backend):
             """
 
     @schema_by_backend
-    class Grouping(dj.Manual):
+    class Grouping(dj.Entry):
         definition = """
         -> Session
         grouping_id : int16
@@ -70,7 +70,7 @@ def pipeline(schema_by_backend):
             """
 
     @schema_by_backend
-    class Figure(dj.Computed):
+    class Figure(dj.Compute):
         definition = """
         -> Profile
         -> Grouping
@@ -163,7 +163,7 @@ def one_master(schema_by_backend):
     """A master with two part tables; key_source requires rows in both."""
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -181,7 +181,7 @@ def one_master(schema_by_backend):
             """
 
     @schema_by_backend
-    class Summary(dj.Computed):
+    class Summary(dj.Compute):
         definition = """
         -> Master
         ---
@@ -315,13 +315,13 @@ def test_refresh_removes_vanished_inexact_keys(schema_by_backend):
     """Jobs are compared with key_source by column, so inexact float32 keys are removed too."""
 
     @schema_by_backend
-    class Source(dj.Manual):
+    class Source(dj.Entry):
         definition = """
         x : float32
         """
 
     @schema_by_backend
-    class Target(dj.Computed):
+    class Target(dj.Compute):
         definition = """
         -> Source
         """

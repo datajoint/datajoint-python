@@ -38,7 +38,7 @@ def item(connection_by_backend, backend, prefix):
     schema = dj.Schema(f"{prefix}_restriction_values_{backend}", connection=connection_by_backend)
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int32
         ---
@@ -228,7 +228,7 @@ def test_json_type_in_index_declaration(connection_by_backend, backend, prefix):
     try:
 
         @schema
-        class Indexed(dj.Manual):
+        class Indexed(dj.Entry):
             definition = f"""
             item_id : int32
             ---
@@ -267,7 +267,7 @@ def test_uuid_restricted_by_non_uuid_value(connection_by_backend, backend, prefi
     try:
 
         @schema
-        class Tagged(dj.Manual):
+        class Tagged(dj.Entry):
             definition = """
             tagged_id : int32
             ---
@@ -292,7 +292,7 @@ def item_with_tags(connection_by_backend, backend, prefix):
     schema = dj.Schema(f"{prefix}_restriction_values_tags_{backend}", connection=connection_by_backend)
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int32
         ---
@@ -301,7 +301,7 @@ def item_with_tags(connection_by_backend, backend, prefix):
         """
 
     @schema
-    class Tag(dj.Manual):
+    class Tag(dj.Entry):
         definition = """
         -> Item
         tag : varchar(32)
@@ -394,20 +394,20 @@ def shift(connection_by_backend, backend, prefix):
     schema = dj.Schema(f"{prefix}_restriction_values_time_{backend}", connection=connection_by_backend)
 
     @schema
-    class Shift(dj.Manual):
+    class Shift(dj.Entry):
         definition = """
         start_time : time
         """
 
     @schema
-    class Slot(dj.Manual):
+    class Slot(dj.Entry):
         definition = """
         -> Shift
         slot : int32
         """
 
     @schema
-    class Duty(dj.Computed):
+    class Duty(dj.Compute):
         definition = """
         -> Shift
         ---
@@ -418,7 +418,7 @@ def shift(connection_by_backend, backend, prefix):
             self.insert1(dict(key, matches=len(Shift & key)))
 
     @schema
-    class PreciseShift(dj.Manual):
+    class PreciseShift(dj.Entry):
         definition = """
         start_time : time(6)
         """

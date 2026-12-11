@@ -10,7 +10,7 @@ class Parent(dj.Lookup):
     contents = [(1,)]
 
 
-class Child(dj.Computed):
+class Child(dj.Compute):
     definition = """
     -> Parent
     """
@@ -25,7 +25,7 @@ class NoAccess(dj.Lookup):
     """
 
 
-class NoAccessAgain(dj.Manual):
+class NoAccessAgain(dj.Entry):
     definition = """
     -> NoAccess
     """

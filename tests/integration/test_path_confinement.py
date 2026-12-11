@@ -14,7 +14,7 @@ import pytest
 import datajoint as dj
 
 
-class Document(dj.Manual):
+class Document(dj.Entry):
     definition = """
     doc_id : int32
     ---
@@ -23,7 +23,7 @@ class Document(dj.Manual):
     """
 
 
-class Reference(dj.Manual):
+class Reference(dj.Entry):
     definition = """
     ref_id : int32
     ---
@@ -31,7 +31,7 @@ class Reference(dj.Manual):
     """
 
 
-class Output(dj.Manual):
+class Output(dj.Entry):
     definition = """
     output_id : int32
     ---

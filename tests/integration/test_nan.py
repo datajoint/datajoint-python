@@ -4,7 +4,7 @@ import pytest
 import datajoint as dj
 
 
-class NanTest(dj.Manual):
+class NanTest(dj.Entry):
     definition = """
     id :int
     ---

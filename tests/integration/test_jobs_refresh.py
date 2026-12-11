@@ -48,7 +48,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def pipeline(schema_by_backend):
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -56,7 +56,7 @@ def pipeline(schema_by_backend):
         """
 
     @schema_by_backend
-    class Proc(dj.Computed):
+    class Proc(dj.Compute):
         definition = """
         -> Raw
         ---
@@ -136,7 +136,7 @@ def test_refresh_keeps_success_records_of_existing_rows(schema_by_backend):
     """A fresh success record stays while its row exists, even if its key leaves key_source."""
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -144,7 +144,7 @@ def test_refresh_keeps_success_records_of_existing_rows(schema_by_backend):
         """
 
     @schema_by_backend
-    class Gated(dj.Computed):
+    class Gated(dj.Compute):
         definition = """
         -> Raw
         ---

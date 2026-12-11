@@ -9,7 +9,7 @@ import pytest
 import datajoint as dj
 
 
-class SimpleTable(dj.Manual):
+class SimpleTable(dj.Entry):
     definition = """
     id : int32
     ---
@@ -18,7 +18,7 @@ class SimpleTable(dj.Manual):
     """
 
 
-class AutoIncrementTable(dj.Manual):
+class AutoIncrementTable(dj.Entry):
     definition = """
     # auto_increment requires native int type
     id : int auto_increment
@@ -440,7 +440,7 @@ class TestValidationResult:
         assert "and 10 more errors" in summary
 
 
-class AllDefaultsTable(dj.Manual):
+class AllDefaultsTable(dj.Entry):
     """Table where all attributes have defaults."""
 
     definition = """

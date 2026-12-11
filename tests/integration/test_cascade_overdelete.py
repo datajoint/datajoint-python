@@ -47,13 +47,13 @@ def test_top_seed_deletes_only_the_top_rows(schema_by_backend):
     every row of T."""
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int32
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Item
         child_id : int32
@@ -80,13 +80,13 @@ def test_top_seed_that_selects_no_rows_deletes_nothing(schema_by_backend):
     the preview counts nothing and the delete removes nothing."""
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int32
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Item
         child_id : int32
@@ -109,13 +109,13 @@ def test_top_seed_in_trace(schema_by_backend):
     """``trace`` also starts from the rows a ``Top`` selects."""
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int32
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Item
         child_id : int32
@@ -134,20 +134,20 @@ def test_nullable_fk_sharing_a_primary_key_column(schema_by_backend):
     parent keeps the rows whose foreign key is NULL: they reference nothing."""
 
     @schema_by_backend
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         """
 
     @schema_by_backend
-    class Surgery(dj.Manual):
+    class Surgery(dj.Entry):
         definition = """
         -> Subject
         surgery_id : int32
         """
 
     @schema_by_backend
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         -> Subject
         session_id : int32
@@ -177,13 +177,13 @@ def test_diamond_child_is_reached_through_its_secondary_fk(schema_by_backend):
     delete the D rows that reference the deleted C rows, whatever D's own b_id."""
 
     @schema_by_backend
-    class B(dj.Manual):
+    class B(dj.Entry):
         definition = """
         b_id : int32
         """
 
     @schema_by_backend
-    class C(dj.Manual):
+    class C(dj.Entry):
         definition = """
         c_id : int32
         ---
@@ -191,7 +191,7 @@ def test_diamond_child_is_reached_through_its_secondary_fk(schema_by_backend):
         """
 
     @schema_by_backend
-    class D(dj.Manual):
+    class D(dj.Entry):
         definition = """
         -> B
         d_id : int32
@@ -217,7 +217,7 @@ def test_part_cascade_lifts_only_masters_that_have_a_matching_part(schema_by_bac
     matching part rows. A master that has no matching part row is untouched."""
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -229,7 +229,7 @@ def test_part_cascade_lifts_only_masters_that_have_a_matching_part(schema_by_bac
             """
 
     @schema_by_backend
-    class Downstream(dj.Manual):
+    class Downstream(dj.Entry):
         definition = """
         -> Master
         d_id : int32
@@ -262,13 +262,13 @@ def test_seed_restricted_by_a_downstream_query(schema_by_backend, seed_kind):
     query selected when the delete started, with all their descendants."""
 
     @schema_by_backend
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         """
 
     @schema_by_backend
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         -> Subject
         session_id : int32
@@ -297,7 +297,7 @@ def test_seed_condition_with_a_percent_sign(schema_by_backend):
     on its own."""
 
     @schema_by_backend
-    class Label(dj.Manual):
+    class Label(dj.Entry):
         definition = """
         label_id : int32
         ---
@@ -305,7 +305,7 @@ def test_seed_condition_with_a_percent_sign(schema_by_backend):
         """
 
     @schema_by_backend
-    class Use(dj.Manual):
+    class Use(dj.Entry):
         definition = """
         -> Label
         use_id : int32
@@ -332,7 +332,7 @@ def _string_seed_schema(schema):
     ``notes`` is unrelated to its parent's."""
 
     @schema
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         subject : varchar(16)
         ---
@@ -340,7 +340,7 @@ def _string_seed_schema(schema):
         """
 
     @schema
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         trial : int32
@@ -466,7 +466,7 @@ def test_part_cascade_string_restriction_lifts_to_master(schema_by_backend):
     masters of the selected part rows and cascades to all of their parts."""
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         subject : varchar(16)
         ---

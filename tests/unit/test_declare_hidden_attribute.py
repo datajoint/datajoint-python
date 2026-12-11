@@ -113,8 +113,8 @@ class _Config:
     "table_name, expected, unexpected",
     [
         ("subject", ["_prov"], ["_job_start_time"]),  # Entry
-        ("__analysis", ["_job_start_time"], ["_prov"]),  # Computed
-        ("_ingest", ["_job_start_time"], ["_prov"]),  # Imported
+        ("__analysis", ["_job_start_time"], ["_prov"]),  # Compute
+        ("_ingest", ["_job_start_time"], ["_prov"]),  # Ingest
         ("#param", [], ["_prov", "_job_start_time"]),  # Lookup
         ("subject__detail", [], ["_prov", "_job_start_time"]),  # Part of an Entry
         ("~~analysis", [], ["_prov", "_job_start_time"]),  # job table

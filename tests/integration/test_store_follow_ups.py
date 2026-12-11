@@ -17,7 +17,7 @@ from datajoint.objectref import ObjectRef
 from datajoint.storage import StorageBackend
 
 
-class FilepathDefault(dj.Manual):
+class FilepathDefault(dj.Entry):
     definition = """
     ref_id : int32
     ---

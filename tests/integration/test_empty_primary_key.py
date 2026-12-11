@@ -45,7 +45,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def File(schema_by_backend):
     @schema_by_backend
-    class File(dj.Manual):
+    class File(dj.Entry):
         definition = """
         file_id : int32
         ---

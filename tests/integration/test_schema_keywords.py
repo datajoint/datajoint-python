@@ -3,13 +3,13 @@ import pytest
 import datajoint as dj
 
 
-class A(dj.Manual):
+class A(dj.Entry):
     definition = """
     a_id: int   # a id
     """
 
 
-class B(dj.Manual):
+class B(dj.Entry):
     source = None
     definition = """
     -> self.source

@@ -179,7 +179,7 @@ def test_populate_antijoin_overlapping_attrs(prefix, connection_test):
         ]
 
     @test_schema
-    class ProcessedSensor(dj.Computed):
+    class ProcessedSensor(dj.Compute):
         definition = """
         -> Sensor
         ---
@@ -247,7 +247,7 @@ def test_load_dependencies(prefix, connection_test):
         contents = [(0,)]
 
     @schema
-    class Image(dj.Imported):
+    class Image(dj.Ingest):
         definition = """
         -> ImageSource
         ---
@@ -260,7 +260,7 @@ def test_load_dependencies(prefix, connection_test):
     Image.populate()
 
     @schema
-    class Crop(dj.Computed):
+    class Crop(dj.Compute):
         definition = """
         -> Image
         ---
@@ -285,7 +285,7 @@ def test_make_kwargs_regular(prefix, connection_test):
         contents = [(1,), (2,)]
 
     @schema
-    class Computed(dj.Computed):
+    class Scaled(dj.Compute):
         definition = """
         -> Source
         ---
@@ -297,13 +297,13 @@ def test_make_kwargs_regular(prefix, connection_test):
             self.insert1(dict(key, multiplier=multiplier, result=key["source_id"] * multiplier))
 
     # Test without make_kwargs
-    Computed.populate(Source & "source_id = 1")
-    assert (Computed & "source_id = 1").fetch1("result") == 1
+    Scaled.populate(Source & "source_id = 1")
+    assert (Scaled & "source_id = 1").fetch1("result") == 1
 
     # Test with make_kwargs
-    Computed.populate(Source & "source_id = 2", make_kwargs={"multiplier": 10})
-    assert (Computed & "source_id = 2").fetch1("multiplier") == 10
-    assert (Computed & "source_id = 2").fetch1("result") == 20
+    Scaled.populate(Source & "source_id = 2", make_kwargs={"multiplier": 10})
+    assert (Scaled & "source_id = 2").fetch1("multiplier") == 10
+    assert (Scaled & "source_id = 2").fetch1("result") == 20
 
 
 def test_make_kwargs_tripartite(prefix, connection_test):
@@ -320,7 +320,7 @@ def test_make_kwargs_tripartite(prefix, connection_test):
         contents = [(1, 100), (2, 200)]
 
     @schema
-    class TripartiteComputed(dj.Computed):
+    class TripartiteCompute(dj.Compute):
         definition = """
         -> Source
         ---
@@ -342,14 +342,14 @@ def test_make_kwargs_tripartite(prefix, connection_test):
             self.insert1(dict(key, scale=scale, result=result))
 
     # Test without make_kwargs (scale defaults to 1)
-    TripartiteComputed.populate(Source & "source_id = 1")
-    row = (TripartiteComputed & "source_id = 1").fetch1()
+    TripartiteCompute.populate(Source & "source_id = 1")
+    row = (TripartiteCompute & "source_id = 1").fetch1()
     assert row["scale"] == 1
     assert row["result"] == 100  # 100 * 1
 
     # Test with make_kwargs (scale = 5)
-    TripartiteComputed.populate(Source & "source_id = 2", make_kwargs={"scale": 5})
-    row = (TripartiteComputed & "source_id = 2").fetch1()
+    TripartiteCompute.populate(Source & "source_id = 2", make_kwargs={"scale": 5})
+    row = (TripartiteCompute & "source_id = 2").fetch1()
     assert row["scale"] == 5
     assert row["result"] == 1000  # 200 * 5
 
@@ -373,7 +373,7 @@ def test_upstream_provides_pre_restricted_ancestor(prefix, connection_test):
         contents = [(1, "alice"), (2, "bob")]
 
     @schema
-    class Greeting(dj.Computed):
+    class Greeting(dj.Compute):
         definition = """
         -> Subject
         ---
@@ -411,7 +411,7 @@ def test_upstream_rejects_non_ancestor(prefix, connection_test):
     captured_errors: list[Exception] = []
 
     @schema
-    class Bad(dj.Computed):
+    class Bad(dj.Compute):
         definition = """
         -> Subject
         ---
@@ -452,7 +452,7 @@ def test_upstream_unset_outside_make(prefix, connection_test):
         contents = [(1,)]
 
     @schema
-    class Derived(dj.Computed):
+    class Derived(dj.Compute):
         definition = """
         -> Source
         ---
@@ -483,7 +483,7 @@ def test_upstream_cleared_after_make(prefix, connection_test):
     captured = []
 
     @schema
-    class Derived(dj.Computed):
+    class Derived(dj.Compute):
         definition = """
         -> Source
         ---
@@ -524,7 +524,7 @@ def test_upstream_cleared_after_make_raises(prefix, connection_test):
     captured = []
 
     @schema
-    class Boom(dj.Computed):
+    class Boom(dj.Compute):
         definition = """
         -> Source
         ---
@@ -564,7 +564,7 @@ def test_upstream_seen_across_tripartite_make(prefix, connection_test):
     seen = []  # (source_id, phase, id(self.upstream))
 
     @schema
-    class TriComputed(dj.Computed):
+    class TriCompute(dj.Compute):
         definition = """
         -> Source
         ---
@@ -583,9 +583,9 @@ def test_upstream_seen_across_tripartite_make(prefix, connection_test):
             seen.append((key["source_id"], "insert", id(self.upstream)))
             self.insert1({**key, "result": doubled})
 
-    TriComputed.populate()
-    assert (TriComputed & {"source_id": 1}).fetch1("result") == 200
-    assert (TriComputed & {"source_id": 2}).fetch1("result") == 400
+    TriCompute.populate()
+    assert (TriCompute & {"source_id": 1}).fetch1("result") == 200
+    assert (TriCompute & {"source_id": 2}).fetch1("result") == 400
 
     # Every phase that ran for a given key must have observed one and the same
     # self.upstream object (not None, not rebuilt per phase).

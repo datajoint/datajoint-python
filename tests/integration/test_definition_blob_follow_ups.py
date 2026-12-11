@@ -40,7 +40,7 @@ def schema_fu(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def blob_table(schema_fu):
     @schema_fu
-    class Signal(dj.Manual):
+    class Signal(dj.Entry):
         definition = """
         signal_id : int32
         ---
@@ -63,12 +63,12 @@ def test_blob_size_limit_on_fetch(blob_table):
 
 @pytest.fixture
 def projected_tables(schema_fu):
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int32  # the parent's id
         """
 
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         child_id : int32
         ---
@@ -106,12 +106,12 @@ def test_projected_name_that_is_a_python_identifier(schema_fu, new_name):
     it back from describe(), and the diagram shows the table.
     """
 
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int32
         """
 
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = f"""
         child_id : int32
         ---

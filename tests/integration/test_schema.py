@@ -97,7 +97,7 @@ def test_undecorated_table():
     Undecorated user table classes should raise an informative exception upon first use
     """
 
-    class UndecoratedClass(dj.Manual):
+    class UndecoratedClass(dj.Entry):
         definition = ""
 
     a = UndecoratedClass()
@@ -114,7 +114,7 @@ def test_non_activated_schema_heading_error():
     schema = dj.Schema()
 
     @schema
-    class TableA(dj.Manual):
+    class TableA(dj.Entry):
         definition = """
         id : int
         ---
@@ -136,7 +136,7 @@ def test_reject_decorated_part(schema_any):
     Decorating a dj.Part table should raise an informative exception.
     """
 
-    class A(dj.Manual):
+    class A(dj.Entry):
         definition = ...
 
         class B(dj.Part):
@@ -167,7 +167,7 @@ def test_overlapping_name(connection_test, prefix):
     test_schema = dj.Schema(prefix + "_overlapping_schema", connection=connection_test)
 
     @test_schema
-    class Unit(dj.Manual):
+    class Unit(dj.Entry):
         definition = """
         id:  int     # simple id
         """
@@ -176,7 +176,7 @@ def test_overlapping_name(connection_test, prefix):
     locals()
 
     @test_schema
-    class Cell(dj.Manual):
+    class Cell(dj.Entry):
         definition = """
         type:  varchar(32)    # type of cell
         """
@@ -236,7 +236,7 @@ def test_uppercase_schema(db_creds_root):
     schema1 = dj.Schema("Schema_A")
 
     @schema1
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         name: varchar(32)
         """
@@ -246,7 +246,7 @@ def test_uppercase_schema(db_creds_root):
     schema2 = dj.Schema("schema_b")
 
     @schema2
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = """
         -> Schema_A.Subject
         id: smallint

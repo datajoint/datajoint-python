@@ -46,7 +46,7 @@ def parts_schema(connection_by_backend, db_creds_by_backend, request):
         contents = [{"stim_id": 1, "monitor_id": 1}, {"stim_id": 2, "monitor_id": 1}]
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         session_id : int32
         """

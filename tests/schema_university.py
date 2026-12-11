@@ -3,7 +3,7 @@ import inspect
 import datajoint as dj
 
 
-class Student(dj.Manual):
+class Student(dj.Entry):
     definition = """
     student_id : int64   # university-wide ID number
     ---
@@ -19,7 +19,7 @@ class Student(dj.Manual):
     """
 
 
-class Department(dj.Manual):
+class Department(dj.Entry):
     definition = """
     dept : varchar(6)   # abbreviated department name, e.g. BIOL
     ---
@@ -29,7 +29,7 @@ class Department(dj.Manual):
     """
 
 
-class StudentMajor(dj.Manual):
+class StudentMajor(dj.Entry):
     definition = """
     -> Student
     ---
@@ -38,7 +38,7 @@ class StudentMajor(dj.Manual):
     """
 
 
-class Course(dj.Manual):
+class Course(dj.Entry):
     definition = """
     -> Department
     course  : int64   # course number, e.g. 1010
@@ -48,14 +48,14 @@ class Course(dj.Manual):
     """
 
 
-class Term(dj.Manual):
+class Term(dj.Entry):
     definition = """
     term_year : year
     term      : enum('Spring', 'Summer', 'Fall')
     """
 
 
-class Section(dj.Manual):
+class Section(dj.Entry):
     definition = """
     -> Course
     -> Term
@@ -65,7 +65,7 @@ class Section(dj.Manual):
     """
 
 
-class CurrentTerm(dj.Manual):
+class CurrentTerm(dj.Entry):
     definition = """
     omega=0 : tinyint
     ---
@@ -73,7 +73,7 @@ class CurrentTerm(dj.Manual):
     """
 
 
-class Enroll(dj.Manual):
+class Enroll(dj.Entry):
     definition = """
     -> Student
     -> Section
@@ -101,7 +101,7 @@ class LetterGrade(dj.Lookup):
     ]
 
 
-class Grade(dj.Manual):
+class Grade(dj.Entry):
     definition = """
     -> Enroll
     ---

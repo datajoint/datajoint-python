@@ -39,7 +39,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def tables(schema_by_backend):
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int32
         ---
@@ -47,7 +47,7 @@ def tables(schema_by_backend):
         """
 
     @schema_by_backend
-    class Note(dj.Manual):
+    class Note(dj.Entry):
         definition = """
         -> Parent
         ---
@@ -113,7 +113,7 @@ def test_restrict_by_union_without_common_attributes(tables, schema_by_backend):
     Parent, Note = tables
 
     @schema_by_backend
-    class Other(dj.Manual):
+    class Other(dj.Entry):
         definition = """
         other_id : int32
         """
