@@ -302,6 +302,41 @@ def test_part_of_a_singleton_master(schema_singleton_refs, tables):
     assert len(Single.Item()) == 0
 
 
+def test_part_of_a_singleton_master_through_another_part(schema_singleton_refs):
+    """A part may reach a singleton master through another part's required reference."""
+
+    @schema_singleton_refs
+    class Rig(dj.Lookup):
+        definition = """
+        ---
+        name : varchar(16)
+        """
+
+        class Channel(dj.Part):
+            definition = """
+            channel : int32
+            ---
+            -> master
+            """
+
+        class Gain(dj.Part):
+            definition = """
+            -> Rig.Channel
+            setting : int32
+            ---
+            gain : float64
+            """
+
+    assert declared_key(Rig.Gain) == ["channel", "setting"]
+    Rig.insert1({"name": "a"})
+    Rig.Channel.insert([{"channel": 1}, {"channel": 2}])
+    Rig.Gain.insert([{"channel": 1, "setting": 0, "gain": 1.0}, {"channel": 2, "setting": 0, "gain": 2.0}])
+    with pytest.raises(dj.DataJointError):
+        (Rig.Gain & "channel = 1").delete(prompt=False)
+    (Rig.Gain & "channel = 1").delete(prompt=False, part_integrity="cascade")
+    assert len(Rig()) == 0 and len(Rig.Channel()) == 0 and len(Rig.Gain()) == 0
+
+
 def test_singleton_lookup_with_contents(schema_singleton_refs, tables):
     """A singleton Lookup is filled from its contents, which inserts with skip_duplicates."""
     defaults = type("Defaults", (dj.Lookup,), {"definition": "---\nlevel : int32", "contents": [{"level": 1}]})
