@@ -250,6 +250,8 @@ class QueryExpression:
         common attributes.
         All shared attributes must be in the primary key of either rel or arg or both or an error
         will be raised.
+        A universal set is not a restriction condition: ``rel & dj.U(...)`` raises an error.
+        Write ``dj.U(...) & rel`` to get the distinct values of attributes in rel.
 
         QueryExpression.restrict is the only access point that modifies restrictions. All other
         operators must ultimately call restrict().
@@ -1560,6 +1562,8 @@ class U:
     >>> dj.U('contrast', 'brightness') & stimulus
 
     This yields all unique combinations of contrast and brightness in ``stimulus``.
+    Each attribute must be in the heading of ``stimulus``; otherwise a
+    ``DataJointError`` names the attributes that are not.
 
     **Aggregation** - Summary calculations over an entire set:
 
@@ -1571,15 +1575,15 @@ class U:
 
     >>> dj.U('attr1', 'attr2').aggr(expr, n='count(*)')  # Count per group
 
-    **Joins** - Promote attributes to primary key:
+    **Not supported** - A universal set cannot be a restriction condition or join operand:
 
-    If ``expr`` has attributes ``attr1`` and ``attr2``, then
-    ``expr * dj.U('attr1', 'attr2')`` yields the same result as ``expr``
-    but with ``attr1`` and ``attr2`` promoted to the primary key.
-
-    .. note::
-        The ``*`` operator with ``dj.U`` has been removed in DataJoint 2.0.
-        This pattern is no longer necessary with the new semantic matching system.
+    - ``expr & dj.U(...)`` and ``expr - dj.U(...)``, including ``dj.U`` inside a list, an
+      ``AndList``, ``dj.Not``, or ``expr.restrict(...)``, raise ``DataJointError``.
+      Write ``dj.U(...) & expr`` to restrict the universal set by ``expr``.
+    - ``expr * dj.U(...)`` and ``dj.U(...) * expr`` raise ``DataJointError``. The join that
+      promoted attributes to the primary key was removed in DataJoint 2.0;
+      ``dj.U(...) & expr`` makes the named attributes the primary key of its result.
+    - ``dj.U(...) - expr`` raises ``DataJointError``: it would be an infinite set.
     """
 
     def __init__(self, *primary_key):
@@ -1594,6 +1598,12 @@ class U:
             other = other()  # instantiate if a class
         if not isinstance(other, QueryExpression):
             raise DataJointError("Set U can only be restricted with a QueryExpression.")
+        missing = [attr for attr in self.primary_key if attr not in other.heading.names]
+        if missing:
+            raise DataJointError(
+                f"Cannot restrict dj.U({', '.join(map(repr, self.primary_key))}) by the expression: "
+                f"attributes {missing} are not in its heading."
+            )
         if other._top is not None:
             other = other.make_subquery()  # apply the limit before DISTINCT
         keyed = other._built_from_keyed_tables()
@@ -1654,7 +1664,10 @@ class U:
         # Verify U's primary key attributes exist in group
         missing = [attr for attr in self.primary_key if attr not in group.heading.names]
         if missing:
-            raise DataJointError(f"Attributes {missing} not found in the group expression.")
+            raise DataJointError(
+                f"Cannot aggregate dj.U({', '.join(map(repr, self.primary_key))}) over the group expression: "
+                f"attributes {missing} are not in its heading."
+            )
 
         # The aggregation below is built from the group's tables, joins and WHERE conditions.
         # Those describe a table, a join, or a restriction of these completely. Any other group
