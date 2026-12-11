@@ -90,20 +90,20 @@ def test_part_reached_through_two_parent_tables(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class S(dj.Manual):
+    class S(dj.Entry):
         definition = """
         s_id : int32
         """
 
     @schema
-    class X(dj.Manual):
+    class X(dj.Entry):
         definition = """
         -> S
         x_id : int32
         """
 
     @schema
-    class Y(dj.Manual):
+    class Y(dj.Entry):
         definition = """
         y_id : int32
         ---
@@ -111,7 +111,7 @@ def test_part_reached_through_two_parent_tables(schema_by_backend):
         """
 
     @schema
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         m_id : int32
         """
@@ -149,13 +149,13 @@ def _declare_renamed_refs(schema, dependents):
     Q(-> M.P) and C(-> M), D(-> C)."""
 
     @schema
-    class S(dj.Manual):
+    class S(dj.Entry):
         definition = """
         s : int32
         """
 
     @schema
-    class X(dj.Manual):
+    class X(dj.Entry):
         definition = """
         -> S
         x : int32
@@ -164,7 +164,7 @@ def _declare_renamed_refs(schema, dependents):
     if not dependents:
 
         @schema
-        class M(dj.Manual):
+        class M(dj.Entry):
             definition = """
             m : int32
             """
@@ -181,7 +181,7 @@ def _declare_renamed_refs(schema, dependents):
         return S, X, M
 
     @schema
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         m : int32
         """
@@ -202,14 +202,14 @@ def _declare_renamed_refs(schema, dependents):
             """
 
     @schema
-    class C(dj.Manual):
+    class C(dj.Entry):
         definition = """
         -> M
         c : int32
         """
 
     @schema
-    class D(dj.Manual):
+    class D(dj.Entry):
         definition = """
         -> C
         d : int32
@@ -243,13 +243,13 @@ def test_part_reached_through_two_references_to_one_table(schema_by_backend):
     src and one as dst; both masters are deleted."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         ext_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -280,20 +280,20 @@ def test_part_with_renamed_master_reference(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class S(dj.Manual):
+    class S(dj.Entry):
         definition = """
         s : int32
         """
 
     @schema
-    class X(dj.Manual):
+    class X(dj.Entry):
         definition = """
         -> S
         x : int32
         """
 
     @schema
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         a : int32
         b : int32
@@ -330,13 +330,13 @@ def test_float_master_key_terminates(schema_by_backend):
     master 0.1 with its part or raises before deleting anything."""
 
     @schema_by_backend
-    class S(dj.Manual):
+    class S(dj.Entry):
         definition = """
         s : int32
         """
 
     @schema_by_backend
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         mf : float32
         """
@@ -398,13 +398,13 @@ def test_master_without_reached_part_stays(schema_by_backend):
     """T8: a master that owns no reached part row is not added (#1591)."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         ext_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -429,13 +429,13 @@ def _declare_string_master(schema):
     """S, and M with a string primary key and a part P(-> master, -> S)."""
 
     @schema
-    class S(dj.Manual):
+    class S(dj.Entry):
         definition = """
         s : int32
         """
 
     @schema
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         name : varchar(16)
         """
@@ -501,13 +501,13 @@ def test_bulk_planning_sends_each_master_key_at_most_once(schema_by_backend):
     base = 7_000_000  # distinctive key values, to find them in the SQL text
 
     @schema
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         e : int32
         """
 
     @schema
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         m : int32
         """
@@ -519,7 +519,7 @@ def test_bulk_planning_sends_each_master_key_at_most_once(schema_by_backend):
             """
 
     @schema
-    class C(dj.Manual):
+    class C(dj.Entry):
         definition = """
         -> M
         c : int32
@@ -558,13 +558,13 @@ def test_part_without_master_reference(schema_by_backend):
     reached rows are deleted and the master is untouched, as before #1785."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         e : int32
         """
 
     @schema_by_backend
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         m : int32
         """
@@ -592,13 +592,13 @@ def test_enforce_counts_masters_through_renamed_reference(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class S(dj.Manual):
+    class S(dj.Entry):
         definition = """
         s : int32
         """
 
     @schema
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         a : int32
         b : int32
@@ -625,13 +625,13 @@ def test_final_assertion_reports_planning_failure(schema_by_backend, monkeypatch
     schema = schema_by_backend
 
     @schema
-    class S(dj.Manual):
+    class S(dj.Entry):
         definition = """
         s : int32
         """
 
     @schema
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         m : int32
         """
@@ -659,7 +659,7 @@ def _run_master_chain(schema, M, parts, n):
     rows. Deleting master 1 deletes masters 1..n, one link per round."""
 
     @schema
-    class C(dj.Manual):
+    class C(dj.Entry):
         definition = """
         -> M
         c : int32
@@ -685,7 +685,7 @@ def test_chain_of_masters_through_one_part(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         m : int32
         """
@@ -706,7 +706,7 @@ def test_chain_of_masters_through_three_parts(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class M(dj.Manual):
+    class M(dj.Entry):
         definition = """
         m : int32
         """
