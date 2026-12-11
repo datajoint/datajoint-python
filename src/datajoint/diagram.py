@@ -211,8 +211,11 @@ def _reference_edge(graph, parent, child):
     """
     Return ``(key, props)`` of the foreign key from ``parent`` to ``child`` in
     ``graph``, or ``None`` if there is none. Among parallel foreign keys, a
-    primary, unrenamed one is preferred, then a primary one: the reference by
-    which a part belongs to its master.
+    primary, unrenamed one is preferred, then a primary one. A part belongs to
+    its master through a chain of required (not nullable) foreign keys, each in
+    its primary key or among its secondary attributes; the dependency graph
+    does not record which foreign keys are nullable, so this preference only
+    picks one when a part has several foreign keys to the same parent.
     """
     data = graph.get_edge_data(parent, child)
     if not data:
@@ -1238,10 +1241,12 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         its master.
 
         ``nx.shortest_path`` returns *one* path, and among parallel foreign
-        keys ``_reference_edge`` prefers a primary, unrenamed one. A part that
-        belongs to its master through a different chain (e.g. through a
-        sibling part, while also referencing a second master row) lifts
-        through the shortest one.
+        keys ``_reference_edge`` prefers a primary, unrenamed one. A part
+        belongs to its master through a chain of required foreign keys,
+        primary or secondary, directly or through other parts. A part that
+        belongs to its master through a sibling part and also references a
+        second master row directly lifts through the shortest path, that
+        direct reference.
         """
         paths = self._master_paths
         if part_node not in paths:
@@ -1299,7 +1304,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         Return the FK edge properties for a direct ``parent → child`` foreign
         key, or ``None`` if there is no such edge. Among parallel foreign keys
         between the pair, a primary, unrenamed one is preferred, then a
-        primary one: the reference by which a part belongs to its master.
+        primary one (see ``_reference_edge``).
         """
         edge = _reference_edge(self, parent, child)
         return edge and edge[1]
