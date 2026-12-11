@@ -80,7 +80,7 @@ class AutoPopulate:
     """
     Mixin class that adds automated population to Table classes.
 
-    Auto-populated tables (Computed, Imported) inherit from both Table and
+    Auto-populated tables (Ingest and Compute) inherit from both Table and
     AutoPopulate. They must implement the ``make()`` method that computes
     and inserts data for one primary key.
 
@@ -193,8 +193,8 @@ class AutoPopulate:
         """
         Validate FK-only primary key constraint for auto-populated tables.
 
-        Auto-populated tables (Computed/Imported) must derive all primary key
-        attributes from foreign key references. This ensures proper job granularity
+        Auto-populated tables (Ingest and Compute) must inherit all primary key
+        attributes through foreign keys. This ensures proper job granularity
         for distributed populate operations.
 
         Parameters
@@ -221,8 +221,8 @@ class AutoPopulate:
             raise DataJointError(
                 f"Auto-populated table `{self.full_table_name}` has non-FK primary key "
                 f"attribute(s): {', '.join(native_pk_attrs)}. "
-                f"Computed and Imported tables must derive all primary key attributes "
-                f"from foreign key references. The make() method is called once per entity "
+                f"Ingest and Compute tables must inherit all primary key attributes "
+                f"through foreign keys. The make() method is called once per entity "
                 f"(row) in the table. If you need to compute multiple entities per job, "
                 f"define a Part table to store them. "
                 f"To bypass this restriction, set: dj.config.jobs.allow_new_pk_fields_in_computed_tables = True"
