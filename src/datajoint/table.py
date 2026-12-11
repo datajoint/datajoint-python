@@ -16,7 +16,7 @@ import numpy as np
 import pandas
 
 from . import provenance
-from .condition import make_condition
+from .condition import AndList, make_condition
 from .declare import alter, declare, parse_foreign_key_reference
 from .dependencies import extract_master
 from .errors import (
@@ -390,6 +390,34 @@ class Table(QueryExpression):
                     self.__class__._heading = Heading(table_info=self.heading.table_info)
                     if prompt:
                         logger.info("Table altered")
+
+    def _copy_for_projection(self):
+        """
+        Return the plain query expression that ``proj()`` modifies.
+
+        A projection of a table is a query, never a table: it has none of the
+        table's methods, such as ``insert`` or ``delete``. The fields are copied
+        through their properties, so a lazily loaded heading is loaded, and the
+        restriction list is a new list, not shared with the table.
+
+        Returns
+        -------
+        QueryExpression
+            A query expression with the table's heading, restriction and limit.
+        """
+        result = QueryExpression()
+        result._connection = self.connection
+        result._support = [self.full_table_name]
+        result._heading = self.heading
+        result._original_heading = self._original_heading
+        result._restriction = AndList(self.restriction)
+        result._restriction_attributes = set(self.restriction_attributes)
+        result._restriction_attributes_exact = self._restriction_attributes_exact
+        result._joins = list(self._joins)
+        result._top = self._top
+        result._distinct = self._distinct
+        result._keyed = self._keyed
+        return result
 
     def from_clause(self, fields=None):
         """
