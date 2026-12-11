@@ -340,8 +340,9 @@ class TestRestrictionLiterals:
         from datajoint.condition import Not
 
         cond = make_condition(_fake_expression(backend), Not({"name": "' OR 1=1 --"}), set())
-        assert cond.startswith("NOT ")
-        assert _literal_value(backend, cond[4:], _quoted(backend, "name")) == "' OR 1=1 --"
+        # NOT applies to the whole conjunction: NOT ( (`name`=...))
+        assert cond.startswith("NOT (") and cond.endswith(")")
+        assert _literal_value(backend, cond[5:-1], _quoted(backend, "name")) == "' OR 1=1 --"
 
 
 @pytest.mark.parametrize("value", SPECIAL_CHARACTER_STRINGS)
