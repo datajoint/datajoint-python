@@ -197,7 +197,7 @@ def test_stray_delete_after_timeout_does_not_remove_a_reused_file(schemas, settl
 # --------------------------------------------------------------------------- #
 # Review follow-ups
 # --------------------------------------------------------------------------- #
-class Gc2ObjectOther(dj.Manual):
+class Gc2ObjectOther(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -205,7 +205,7 @@ class Gc2ObjectOther(dj.Manual):
     """
 
 
-class Gc2BlobFlat(dj.Manual):
+class Gc2BlobFlat(dj.Entry):
     definition = """
     rid : int32
     ---

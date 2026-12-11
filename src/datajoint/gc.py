@@ -1636,7 +1636,7 @@ class GarbageCollector:
 
 def collect_jobs_tables(*schemas: "Schema", dry_run: bool = True) -> dict[str, Any]:
     """
-    Drop jobs tables (``~~name``) whose Compute (Computed) or Ingest (Imported) table no longer exists.
+    Drop jobs tables (``~~name``) whose Compute (dj.Computed) or Ingest (dj.Imported) table no longer exists.
 
     A jobs table holds only scheduling state, which ``populate()`` rebuilds, so
     no labels are needed.

@@ -26,7 +26,7 @@ from datajoint.hash_registry import get_store_backend
 pytestmark = pytest.mark.filterwarnings("ignore:grace_seconds=0")
 
 
-class Gc2Blob(dj.Manual):
+class Gc2Blob(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -34,7 +34,7 @@ class Gc2Blob(dj.Manual):
     """
 
 
-class Gc2Object(dj.Manual):
+class Gc2Object(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -42,7 +42,7 @@ class Gc2Object(dj.Manual):
     """
 
 
-class Gc2BlobOther(dj.Manual):
+class Gc2BlobOther(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -50,7 +50,7 @@ class Gc2BlobOther(dj.Manual):
     """
 
 
-class Gc2ObjectCopy(dj.Manual):
+class Gc2ObjectCopy(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -58,7 +58,7 @@ class Gc2ObjectCopy(dj.Manual):
     """
 
 
-class Gc2BlobCopy(dj.Manual):
+class Gc2BlobCopy(dj.Entry):
     definition = """
     rid : int32
     ---

@@ -20,7 +20,7 @@ from datajoint.hash_registry import get_store_backend
 from datajoint.errors import DataJointError
 
 
-class GcwBlob(dj.Manual):
+class GcwBlob(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -28,7 +28,7 @@ class GcwBlob(dj.Manual):
     """
 
 
-class GcwObject(dj.Manual):
+class GcwObject(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -36,7 +36,7 @@ class GcwObject(dj.Manual):
     """
 
 
-class GcwObjectCopy(dj.Manual):
+class GcwObjectCopy(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -44,7 +44,7 @@ class GcwObjectCopy(dj.Manual):
     """
 
 
-class GcwBlobCopy(dj.Manual):
+class GcwBlobCopy(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -52,7 +52,7 @@ class GcwBlobCopy(dj.Manual):
     """
 
 
-class GcwPlain(dj.Manual):
+class GcwPlain(dj.Entry):
     definition = """
     -> GcwObject
     ---
@@ -145,7 +145,7 @@ def test_encode_context_carries_connection(schemas):
     seen = _PROBE_SEEN
     seen.clear()
 
-    class GcwProbe(dj.Manual):
+    class GcwProbe(dj.Entry):
         definition = """
         rid : int32
         ---
