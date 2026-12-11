@@ -1045,7 +1045,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                 restrictions.setdefault(child_node, []).append(child_item)
             else:
                 restrictions.setdefault(child_node, AndList()).append(child_item)
-            child_attrs = set(attr_map.values())
+            child_attrs = set(attr_map.keys())
 
         self._restriction_attrs.setdefault(child_node, set()).update(child_attrs)
 
@@ -1112,7 +1112,10 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             # ``proj()`` already returns the PK. For non-primary FKs this
             # explicitly carries the FK columns into the projection so the
             # subsequent restriction on the parent joins on the right columns.
-            parent_item = child_ft.proj(*attr_map.keys())
+            # A part of a singleton master references it through a hidden attribute,
+            # which a projection cannot name and which needs no matching: the
+            # master's one row is selected when any selected part row references it.
+            parent_item = child_ft.proj(*(name for name in attr_map if not name.startswith("_")))
             if mode == "cascade":
                 restrictions.setdefault(parent_node, []).append(parent_item)
             else:
