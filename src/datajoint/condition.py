@@ -377,6 +377,31 @@ def _not_exists(adapter, operand: QueryExpression, attributes: list[str]) -> str
     )
 
 
+def _refuse_hidden_keys(query_expression: QueryExpression, names) -> None:
+    """
+    Raise if a mapping restriction names a hidden attribute of the table it restricts.
+
+    A hidden attribute (``_job_version``, ``_prov``, ...) is a column of the table
+    but not of its heading, so the key would otherwise be ignored and the
+    restriction would select every row. The table's ``unhide()`` makes it visible.
+    Other query expressions carry no hidden attributes, so for them such a key is
+    absent and ignored, like any absent key.
+    """
+    from .table import Table
+
+    if not isinstance(query_expression, Table):
+        return
+    hidden = query_expression._hidden_columns
+    if not hidden:
+        return
+    name = next((n for n in names if n in hidden), None)
+    if name is not None:
+        raise DataJointError(
+            f"Restriction names hidden attribute `{name}`. "
+            f'Restrict {query_expression.class_name}.unhide("{name}") instead.'
+        )
+
+
 def make_condition(
     query_expression: QueryExpression,
     condition: Any,
@@ -550,6 +575,7 @@ def make_condition(
 
     # restrict by a mapping/dict -- convert to an AndList of string equality conditions
     if isinstance(condition, collections.abc.Mapping):
+        _refuse_hidden_keys(query_expression, (c.split(".", 1)[0] for c in condition))
         common_attributes = set(c.split(".", 1)[0] for c in condition).intersection(query_expression.heading.names)
         if not common_attributes:
             return not negate  # no matching attributes -> evaluates to True
@@ -565,6 +591,7 @@ def make_condition(
 
     # restrict by a numpy record -- convert to an AndList of string equality conditions
     if isinstance(condition, numpy.void):
+        _refuse_hidden_keys(query_expression, condition.dtype.fields)
         common_attributes = set(condition.dtype.fields).intersection(query_expression.heading.names)
         if not common_attributes:
             return not negate  # no matching attributes -> evaluate to True
@@ -601,6 +628,10 @@ def make_condition(
     # restrict by pandas.DataFrames
     if isinstance(condition, pandas.DataFrame):
         condition = condition.to_records()  # convert to numpy.recarray and move on
+
+    # a structured array's fields are checked once, so an empty one is refused too
+    if isinstance(condition, numpy.ndarray) and condition.dtype.names:
+        _refuse_hidden_keys(query_expression, condition.dtype.names)
 
     # if iterable (but not a string, a QueryExpression, or an AndList), treat as an OrList
     try:
@@ -735,7 +766,8 @@ def extract_column_names(sql_expression: str, backend: str = "mysql") -> set[str
 
     1. Quoted identifiers: names in backticks (``\`column\```) on MySQL and in double
        quotes (``"column"``) on PostgreSQL
-    2. Bare identifiers not followed by ``(`` (excludes functions)
+    2. Bare identifiers, with or without a leading underscore, not followed by ``(``
+       (excludes functions)
     3. Excludes SQL reserved words (IS, IN, AND, OR, etc.)
 
     Conditions are read with DataJoint's default session settings (MySQL without
@@ -749,8 +781,9 @@ def extract_column_names(sql_expression: str, backend: str = "mysql") -> set[str
     # remove space before parentheses
     s = re.sub(r"\s*\(", "(", s)
     # remove tokens followed by ( since they must be functions
-    s = re.sub(r"(\b[a-z][a-z_0-9]*)\(", "(", s)
-    remaining_tokens = set(re.findall(r"\b[a-z][a-z_0-9]*\b", s))
+    s = re.sub(r"(\b_?[a-z][a-z_0-9]*)\(", "(", s)
+    # a leading underscore is allowed: an unhidden attribute keeps it (``_job_version``)
+    remaining_tokens = set(re.findall(r"\b_?[a-z][a-z_0-9]*\b", s))
     # update result removing reserved words
     result.update(
         remaining_tokens

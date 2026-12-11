@@ -722,3 +722,10 @@ def test_json_object_value_keeps_non_ascii_text(backend):
     lhs = _json_lhs(backend, "sub")
     cond = _condition(backend, {"car.sub": {"name": "Zoë 名前"}})
     assert _literal_value(backend, cond, lhs) == '{"name": "Zoë 名前"}'
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_extract_column_names_keeps_a_leading_underscore(backend):
+    """An unhidden attribute keeps its leading underscore in a condition string."""
+    assert extract_column_names("_job_duration > 1 AND score < 2", backend) == {"_job_duration", "score"}
+    assert extract_column_names("_f(x) > 1", backend) == {"x"}
