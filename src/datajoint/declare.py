@@ -657,13 +657,13 @@ PROV_DEFINITION = "_prov = null : json # extrinsic provenance for a row that ent
 
 def _tier_attributes(table_name: str | None, config) -> tuple[str, ...]:
     """The platform-managed attributes a tier receives, in DataJoint notation."""
-    from .user_tables import Computed, Imported, Manual, is_tier
+    from .user_tables import Compute, Entry, Ingest, is_tier
 
     if table_name is None:  # `alter` compares two definitions; neither declares these
         return ()
-    if config.jobs.add_job_metadata and (is_tier(table_name, Computed) or is_tier(table_name, Imported)):
+    if config.jobs.add_job_metadata and (is_tier(table_name, Compute) or is_tier(table_name, Ingest)):
         return JOB_METADATA_DEFINITION
-    if config.provenance.capture and is_tier(table_name, Manual):
+    if config.provenance.capture and is_tier(table_name, Entry):
         return (PROV_DEFINITION,)
     return ()
 

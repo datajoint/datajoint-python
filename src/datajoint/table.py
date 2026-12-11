@@ -113,8 +113,21 @@ class Table(QueryExpression):
     def class_name(self):
         return self.__class__.__name__
 
-    # Base tier class names that should not raise errors when heading is None
-    _base_tier_classes = frozenset({"Table", "UserTable", "Lookup", "Manual", "Imported", "Computed", "Part"})
+    @property
+    def tier(self):
+        """
+        The table's tier: ``"Lookup"``, ``"Entry"``, ``"Ingest"`` or ``"Compute"``.
+
+        A part table has its master's tier. ``Manual``, ``Imported`` and
+        ``Computed`` are aliases of ``Entry``, ``Ingest`` and ``Compute``, so a
+        table declared with an old name reports the new one. Also available on
+        the class, as in ``Session.tier``. ``None`` when the table has no tier.
+        """
+        from .user_tables import UserTable, _tier_of_class, _tier_of_table_name
+
+        if isinstance(self, UserTable):
+            return _tier_of_class(type(self))
+        return _tier_of_table_name(self._table_name)
 
     @property
     def heading(self):
@@ -123,12 +136,16 @@ class Table(QueryExpression):
 
         Overrides QueryExpression.heading to provide a clear error message
         when the table is not properly associated with an activated schema.
-        For base tier classes (Lookup, Manual, etc.), returns None to support
-        introspection (e.g., help()).
+        For the library's base classes (Lookup, Entry, etc.), returns None to
+        support introspection (e.g., help()).
         """
         if self._heading is None:
-            # Don't raise error for base tier classes - they're used for introspection
-            if self.__class__.__name__ in self._base_tier_classes:
+            from .user_tables import _base_tier_classes
+
+            # Don't raise for the library's own base classes -- they're used for
+            # introspection. Compared by class, not by name, so a user table
+            # named like a tier still gets the error.
+            if type(self) in _base_tier_classes:
                 return None
             raise DataJointError(
                 f"Table `{self.__class__.__name__}` is not properly configured. "

@@ -175,8 +175,18 @@ def test_mermaid_matches_modernized_notation(schema_by_backend):
     mmd = dj.Diagram(schema, context=ctx).make_mermaid()
 
     # shared light-theme palette (classDefs), not the old bright colors
-    assert "classDef manual fill:#E8F0E9,stroke:#3E7A52" in mmd
-    assert "classDef computed fill:#FFEDE5,stroke:#FF5113" in mmd
+    assert "classDef entry fill:#E8F0E9,stroke:#3E7A52" in mmd
+    assert "classDef compute fill:#FFEDE5,stroke:#FF5113" in mmd
+    assert "classDef ingest fill:#E0F4FC,stroke:#00A0DF" in mmd
+    assert "classDef lookup fill:#F0F0F1,stroke:#808285" in mmd
+    # classDefs carry the tier names; tables declared with the aliases get them too
+    for old in ("manual", "imported", "computed"):
+        assert f"classDef {old} " not in mmd
+        assert f":::{old}" not in mmd
+    # shapes: Entry a box, Ingest and Compute stadiums
+    assert "Subject[Subject]:::entry" in mmd
+    assert "Scan([Scan]):::ingest" in mmd
+    assert "Analysis([Analysis]):::compute" in mmd
     assert "#90EE90" not in mmd, "old bright palette must be gone"
 
     # cardinality edge weights via linkStyle: thick 1:1 and thin one-to-many both present

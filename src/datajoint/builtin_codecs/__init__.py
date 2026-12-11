@@ -49,7 +49,7 @@ Example - Creating a Custom Codec:
 
         # Now use in table definitions:
         @schema
-        class Networks(dj.Manual):
+        class Networks(dj.Entry):
             definition = '''
             network_id : int
             ---

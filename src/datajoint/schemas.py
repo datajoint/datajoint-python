@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 from .heading import Heading
 from .jobs import Job
 from .table import FreeTable, lookup_class_name
-from .user_tables import Computed, Imported, Lookup, Manual, Part, _get_tier, is_tier
+from .user_tables import Compute, Entry, Ingest, Lookup, Part, _get_tier, is_tier
 from .utils import to_camel_case, user_choice
 
 logger = logging.getLogger(__name__.split(".")[0])
@@ -78,7 +78,7 @@ class _Schema:
     --------
     >>> schema = dj.Schema('my_schema')
     >>> @schema
-    ... class Session(dj.Manual):
+    ... class Session(dj.Entry):
     ...     definition = '''
     ...     session_id : int
     ...     '''
@@ -348,7 +348,7 @@ class _Schema:
         Create Python table classes for tables in the schema.
 
         Introspects the database schema and creates appropriate Python classes
-        (Lookup, Manual, Imported, Computed, Part) for tables that don't have
+        (Lookup, Entry, Ingest, Compute, Part) for tables that don't have
         corresponding classes in the target namespace.
 
         Parameters
@@ -372,7 +372,7 @@ class _Schema:
             for row in self.connection.query(adapter.list_tables_sql(self.database))
             if lookup_class_name(adapter.make_full_table_name(self.database, row[0]), into, 0) is None
         ]
-        master_classes = (Lookup, Manual, Imported, Computed)
+        master_classes = (Lookup, Entry, Ingest, Compute)
         part_tables = []
         for table_name in tables:
             class_name = to_camel_case(table_name)
@@ -531,7 +531,7 @@ class _Schema:
             full_name = adapter.make_full_table_name(self.database, table_name)
             table = FreeTable(self.connection, full_name)
             tier = _get_tier(table.full_table_name)
-            if tier in (Computed, Imported):
+            if tier in (Ingest, Compute):
                 # Compute expected job table name: ~~base_name
                 base_name = table_name.lstrip("_")
                 job_table_name = f"~~{base_name}"
@@ -566,7 +566,7 @@ class _Schema:
         """
         Find the actual SQL table name for a given base name.
 
-        Handles tier prefixes: Manual (none), Lookup (#), Imported (_), Computed (__).
+        Handles tier prefixes: Entry (none), Lookup (#), Ingest (_), Compute (__).
 
         Parameters
         ----------

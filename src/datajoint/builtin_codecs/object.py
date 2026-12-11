@@ -33,7 +33,7 @@ class ObjectCodec(SchemaCodec):
     Example::
 
         @schema
-        class Analysis(dj.Computed):
+        class Analysis(dj.Compute):
             definition = '''
             -> Recording
             ---
