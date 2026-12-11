@@ -49,7 +49,7 @@ def _declare_subject(conn, schema_name):
     schema = dj.Schema(schema_name, connection=conn)
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         """
