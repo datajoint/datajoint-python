@@ -6,7 +6,9 @@ build-backend = "hatchling.build"
 name = "datajoint"
 dynamic = ["version"]
 dependencies = [
-  "numpy>=1.22.4",
+  # numpy 1.23.2 is the first release with Python 3.11 wheels, and pandas
+  # 2.2.2 requires it on 3.11.
+  "numpy>=1.23.2",
   # pymysql 1.0 adds the ssl_disabled connection option; 1.1.1 fixes
   # CVE-2024-36039. Without TLS (use_tls=False), MySQL 8 logins with
   # caching_sha2_password or sha256_password need cryptography, which the rsa
@@ -35,7 +37,7 @@ dependencies = [
   "packaging>=22.0",
 ]
 
-requires-python = ">=3.10,<3.16"
+requires-python = ">=3.11,<3.16"
 authors = [
   {name = "Dimitri Yatsenko", email = "dimitri@datajoint.com"},
   {name = "Thinh Nguyen", email = "thinh@datajoint.com"},
@@ -73,7 +75,6 @@ keywords = [
 # https://pypi.org/classifiers/
 classifiers = [
   "Programming Language :: Python",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
@@ -118,7 +119,8 @@ test = [
 s3 = ["s3fs>=2023.1.0"]
 gcs = ["gcsfs>=2023.1.0"]
 azure = ["adlfs>=2026.2.0"]
-postgres = ["psycopg2-binary>=2.9.0"]
+# psycopg2-binary 2.9.5 is the first release with Python 3.11 wheels.
+postgres = ["psycopg2-binary>=2.9.5"]
 polars = ["polars>=0.20.0"]
 arrow = ["pyarrow>=14.0.0"]
 viz = ["matplotlib", "ipython"]
@@ -131,7 +133,7 @@ test = [
   "ipython",
   "s3fs>=2023.1.0",
   "testcontainers[mysql,postgres]>=4.0",
-  "psycopg2-binary>=2.9.0",
+  "psycopg2-binary>=2.9.5",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
 ]
@@ -149,7 +151,7 @@ dev = [
 [tool.ruff]
 # Equivalent to flake8 configuration
 line-length = 127
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 # Enable specific rule sets equivalent to flake8 configuration
@@ -182,7 +184,7 @@ indent-style = "space"
 line-ending = "auto"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 ignore_missing_imports = true
 # Start with lenient settings, gradually enable stricter checks
 warn_return_any = false
@@ -283,8 +285,8 @@ datajoint = { path = ".", editable = true, extras = ["dev", "test"] }
 # Pin the interpreter for the min/max supported versions so CI can exercise
 # both ends of the requires-python range, plus the previous newest release
 # (see .github/workflows/test.yaml).
-[tool.pixi.feature.py310.dependencies]
-python = "3.10.*"
+[tool.pixi.feature.py311.dependencies]
+python = "3.11.*"
 
 [tool.pixi.feature.py314.dependencies]
 python = "3.14.*"
@@ -298,7 +300,7 @@ dev = { features = ["dev"], solve-group = "default" }
 test = { features = ["test"], solve-group = "default" }
 # Version-pinned test environments (each solves independently — a solve-group
 # cannot span different Python versions).
-test-py310 = { features = ["test", "py310"] }
+test-py311 = { features = ["test", "py311"] }
 test-py314 = { features = ["test", "py314"] }
 test-py315 = { features = ["test", "py315"] }
 
@@ -312,7 +314,7 @@ services-down = "docker compose down"
 test-external = { cmd = "DJ_USE_EXTERNAL_CONTAINERS=1 pytest tests/", depends-on = ["services-up"] }
 
 [tool.pixi.dependencies]
-python = ">=3.10,<3.16"
+python = ">=3.11,<3.16"
 graphviz = ">=13.1.2,<14"
 
 [tool.pixi.activation]

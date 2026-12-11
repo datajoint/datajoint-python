@@ -150,6 +150,8 @@ def test_postgresql_comments_without_standard_conforming_strings(schema, backend
     if backend != "postgresql":
         pytest.skip("standard_conforming_strings is PostgreSQL-specific")
     connection = schema.connection
+    if int(connection.query("SHOW server_version_num").fetchone()[0]) >= 190000:
+        pytest.skip("PostgreSQL 19 no longer accepts standard_conforming_strings = off")
     setting = connection.query("SHOW standard_conforming_strings").fetchone()[0]
     try:
         connection.query("SET standard_conforming_strings = off")

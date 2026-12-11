@@ -891,7 +891,7 @@ class StorageBackend:
         files = []
         total_size = 0
 
-        # Use os.walk for Python 3.10 compatibility (Path.walk() requires 3.12+)
+        # Use os.walk: Path.walk() requires Python 3.12+
         import os
 
         for root, dirs, filenames in os.walk(local_path):
