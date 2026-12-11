@@ -334,6 +334,51 @@ def build_object_path(
     return "/".join(parts), token
 
 
+def _gcs_request_timeout(call_limit_seconds: float):
+    """
+    The per-request timeout that ends a ``gcs`` call, its retries included, within the limit.
+
+    gcsfs retries a failed request a fixed number of times (``GCSFileSystem.retries``
+    attempts in all, set when the class is defined), waiting up to
+    ``min(1 + 2**(n - 1), 32)`` seconds before retry ``n``. The attempts and the
+    waits together get 80% of the limit; each attempt gets a total timeout.
+    """
+    import aiohttp
+    import gcsfs
+
+    attempts = max(1, int(getattr(gcsfs.GCSFileSystem, "retries", 6)))
+    waits = sum(min(1 + 2 ** (n - 1), 32) for n in range(1, attempts))
+    per_attempt = (0.8 * float(call_limit_seconds) - waits) / attempts
+    if per_attempt < 1:
+        raise errors.DataJointError(f"A {call_limit_seconds} s limit leaves no time for {attempts} gcs request attempts.")
+    return aiohttp.ClientTimeout(total=per_attempt)
+
+
+def _bound_azure_client(fs, call_limit_seconds: float) -> None:
+    """
+    Replace an adlfs filesystem's service client with one whose calls end within the limit.
+
+    adlfs passes no retry options to its client, so the client is built
+    again from the same endpoint and credential, with two attempts in all, a
+    connect timeout of 40% of the limit divided by three, a read timeout of
+    the rest of that 40%, and a wait of at most 5 seconds between attempts. The read timeout limits the time
+    between bytes received, not a whole response. Container and blob clients
+    made from it share its retry policy and transport.
+    """
+    attempt = 0.4 * float(call_limit_seconds)
+    client = fs.service_client
+    fs.service_client = type(client)(
+        account_url=client.url,
+        credential=client.credential,
+        connection_timeout=attempt / 3,
+        read_timeout=2 * attempt / 3,
+        retry_total=1,
+        initial_backoff=2,
+        increment_base=2,
+        random_jitter_range=1,
+    )
+
+
 class StorageBackend:
     """
     Unified storage backend using fsspec.
@@ -420,8 +465,20 @@ class StorageBackend:
             raise errors.DataJointError(f"Unsupported storage protocol: {self.protocol}")
         return adapter
 
-    def _create_filesystem(self) -> fsspec.AbstractFileSystem:
-        """Create fsspec filesystem based on protocol."""
+    def _create_filesystem(self, *, call_limit_seconds: float | None = None) -> fsspec.AbstractFileSystem:
+        """
+        Create fsspec filesystem based on protocol.
+
+        Parameters
+        ----------
+        call_limit_seconds : float, optional
+            For the ``s3``, ``gcs`` and ``azure`` protocols: bound the client's
+            request timeouts and its retries so that one call, retries and the
+            waits between them included, ends well within this many seconds.
+            Garbage collection uses it for its delete calls. The filesystem is
+            then an instance of its own, not shared with other users of fsspec.
+            None keeps the client's defaults.
+        """
         if self.protocol == "file":
             return fsspec.filesystem("file", auto_mkdir=True)
 
@@ -439,27 +496,53 @@ class StorageBackend:
             # drops them and botocore falls through to the default chain. A
             # forwarded "" is NOT equivalent: it survives s3fs's None-filter and
             # botocore reads it as an explicit (invalid) credential.
-            return fsspec.filesystem(
+            limits = {}
+            if call_limit_seconds is not None:
+                # Two attempts in all, with connect and read timeouts adding to 40% of the limit each,
+                # leave room for the backoff between them (the read timeout limits the time between bytes).
+                attempt = 0.4 * float(call_limit_seconds)
+                limits = dict(
+                    config_kwargs={
+                        "connect_timeout": attempt / 3,
+                        "read_timeout": 2 * attempt / 3,
+                        "retries": {"max_attempts": 2, "mode": "standard"},
+                    },
+                )
+            fs = fsspec.filesystem(
                 "s3",
                 key=self.spec.get("access_key") or None,
                 secret=self.spec.get("secret_key") or None,
                 client_kwargs={"endpoint_url": endpoint_url},
+                **limits,
             )
+            if limits:
+                fs.retries = 1  # no s3fs-level retry on top of botocore's (an instance of its own: its arguments differ)
+            return fs
 
         elif self.protocol == "gcs":
+            limits = {}
+            if call_limit_seconds is not None:
+                limits = dict(requests_timeout=_gcs_request_timeout(call_limit_seconds))
             return fsspec.filesystem(
                 "gcs",
                 token=self.spec.get("token"),
                 project=self.spec.get("project"),
+                **limits,
             )
 
         elif self.protocol == "azure":
-            return fsspec.filesystem(
+            # A bounded client is an instance of its own: its client is replaced below.
+            own = dict(skip_instance_cache=True) if call_limit_seconds is not None else {}
+            fs = fsspec.filesystem(
                 "abfs",
                 account_name=self.spec.get("account_name"),
                 account_key=self.spec.get("account_key"),
                 connection_string=self.spec.get("connection_string"),
+                **own,
             )
+            if call_limit_seconds is not None:
+                _bound_azure_client(fs, call_limit_seconds)
+            return fs
 
         else:
             return self._require_adapter().create_filesystem(self.spec)

@@ -218,6 +218,9 @@ class Connection:
             use_tls = self._config["database.use_tls"]
         self._set_use_tls(use_tls)
         self._conn = None
+        self._gc_session_handle = None
+        # Schemas whose ~gc_mark table is known to exist (absence is never cached).
+        self._gc_mark_tables: set[str] = set()
         self._query_cache = None
         self._is_closed = True  # Mark as closed until connect() succeeds
 
@@ -345,9 +348,40 @@ class Connection:
 
     def close(self) -> None:
         """Close the database connection."""
+        if self._gc_session_handle is not None:
+            self._gc_session_handle.close()
+            self._gc_session_handle = None
         if self._conn is not None:
             self._conn.close()
         self._is_closed = True
+
+    def _gc_session(self):
+        """
+        The clearing session: a second database session with the same credentials.
+
+        Writes that reuse a store unit clear the unit's garbage collection label
+        on this session, each statement committed at once, so the cleared label
+        is visible to a purge while this connection's own transaction may stay
+        open. Opened on first need; reopened if it was lost. Its statements
+        never reconnect. Like the connection itself, it is not thread-safe.
+
+        Returns
+        -------
+        GcSession
+            The open session.
+        """
+        from .gc_lock import GcSession
+
+        handle = self._gc_session_handle
+        if handle is None or handle.lost:
+            if handle is not None:
+                handle.close()
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", ".*deprecated.*")
+                raw = self.adapter.connect(**self._build_connect_kwargs())
+            handle = GcSession(raw, self.adapter)
+            self._gc_session_handle = handle
+        return handle
 
     def __enter__(self) -> "Connection":
         """

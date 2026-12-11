@@ -16,6 +16,20 @@ from datajoint.codecs import get_codec
 from datajoint.errors import DataJointError
 
 
+@pytest.fixture(autouse=True)
+def no_grace_period():
+    """
+    Collection runs in two phases: collect(dry_run=False) labels unreferenced
+    units, then purges labels at least gc.grace_seconds old. With a zero grace
+    period, one call deletes what it labels, as a 2.3 collect did; these tests
+    check what is kept and what is deleted, not the timing.
+    """
+    original = dj.config["gc.grace_seconds"]
+    dj.config["gc.grace_seconds"] = 0
+    yield
+    dj.config["gc.grace_seconds"] = original
+
+
 class GcCustomObjectCodec(ObjectCodec):
     """A custom schema-addressed codec — a ``SchemaCodec`` subclass with a
     non-built-in name, mirroring the user's NetCDF codec in #1469. Registered
@@ -171,11 +185,14 @@ class TestHashReferencedPaths:
 
         assert refs == [("_hash/schema/def456", None)]
 
-    def test_returns_empty_for_invalid_json(self):
-        assert get_codec("hash").referenced_paths("not json") == []
+    def test_raises_for_invalid_json(self):
+        # A value that cannot be parsed is a scan error, never "no references"
+        with pytest.raises(DataJointError, match="not valid JSON"):
+            get_codec("hash").referenced_paths("not json")
 
-    def test_returns_empty_for_dict_without_path(self):
-        assert get_codec("hash").referenced_paths({"hash": "abc123"}) == []
+    def test_raises_for_dict_without_path(self):
+        with pytest.raises(DataJointError, match="not store metadata"):
+            get_codec("hash").referenced_paths({"hash": "abc123"})
 
 
 class TestAttributeIsSchemaObject:
@@ -222,17 +239,40 @@ class TestSchemaReferencedPaths:
 
         assert refs == [("a/b/c", "local")]
 
-    def test_returns_empty_for_dict_without_path(self):
-        assert get_codec("object").referenced_paths({"other": "data"}) == []
+    def test_raises_for_dict_without_path(self):
+        with pytest.raises(DataJointError, match="not store metadata"):
+            get_codec("object").referenced_paths({"other": "data"})
+
+
+_SPEC = {"protocol": "file", "location": "/x", "hash_prefix": "_hash", "schema_prefix": "_schema"}
+_H1, _H2, _H3 = ("_hash/s/" + c * 26 for c in "abc")
 
 
 def _mock_collector(store="test_store"):
-    """A GarbageCollector wired to mocks (no real store), for logic-only tests.
-    The backend is resolved eagerly at construction, so patch it out."""
+    """A GarbageCollector wired to mocks (no real store or database), for
+    logic-only tests. The backend is resolved eagerly at construction, so
+    patch it out."""
     cfg = MagicMock()
-    cfg.get_store_spec.return_value = {"hash_prefix": "_hash", "schema_prefix": "_schema"}
+    cfg.get_store_spec.return_value = {
+        "protocol": "file",
+        "location": "/store",
+        "hash_prefix": "_hash",
+        "schema_prefix": "_schema",
+    }
+    cfg.gc.grace_seconds = 0
+    schema = MagicMock()
+    schema.database = "s"
+    schema.connection.in_transaction = False
+    schema.connection.adapter.backend = "mysql"
     with patch("datajoint.gc.get_store_backend", return_value=MagicMock()):
-        return gc.GarbageCollector(MagicMock(), store=store, config=cfg)
+        return gc.GarbageCollector(schema, store=store, config=cfg)
+
+
+def _own(refs, collector):
+    """References into the collector's own schemas' files. The scan reads every
+    schema on the server, so other tests' rows may reference the shared store."""
+    names = {s.database for s in collector.schemas}
+    return {r for r in refs if names & set(r.split("/"))}
 
 
 def _gc(schema, store="local"):
@@ -245,27 +285,81 @@ class TestGarbageCollectorConstruction:
 
     def test_resolves_store_at_construction(self):
         cfg = MagicMock()
-        cfg.get_store_spec.return_value = {"hash_prefix": "_hash", "schema_prefix": "_schema"}
-        with patch("datajoint.gc.get_store_backend", return_value="BACKEND") as mock_backend:
-            collector = gc.GarbageCollector(MagicMock(), store="mystore", config=cfg)
+        cfg.get_store_spec.return_value = {
+            "protocol": "file",
+            "location": "/x",
+            "hash_prefix": "_hash",
+            "schema_prefix": "_schema",
+        }
+        backend = MagicMock()
+        schema = MagicMock()
+        with patch("datajoint.gc.get_store_backend", return_value=backend) as mock_backend:
+            collector = gc.GarbageCollector(schema, store="mystore", config=cfg)
         mock_backend.assert_called_once_with("mystore", config=cfg)  # eager
         assert collector.store == "mystore"
-        assert collector.backend == "BACKEND"
+        assert collector.backend is backend
+        assert collector.connection is schema.connection
         assert collector._hash_prefix == "_hash" and collector._schema_prefix == "_schema"
+
+    def test_schemas_must_share_one_connection(self):
+        cfg = MagicMock()
+        cfg.get_store_spec.return_value = {
+            "protocol": "file",
+            "location": "/x",
+            "hash_prefix": "_hash",
+            "schema_prefix": "_schema",
+        }
+        with patch("datajoint.gc.get_store_backend", return_value=MagicMock()):
+            with pytest.raises(DataJointError, match="share one connection"):
+                gc.GarbageCollector(MagicMock(), MagicMock(), config=cfg)
+
+    def test_filesystem_without_needed_operations_raises(self):
+        cfg = MagicMock()
+        cfg.get_store_spec.return_value = {
+            "protocol": "file",
+            "location": "/x",
+            "hash_prefix": "_hash",
+            "schema_prefix": "_schema",
+        }
+        backend = MagicMock()
+        backend.fs = MagicMock(spec=["ls", "exists", "info", "isdir"])  # no rm_file
+        with patch("datajoint.gc.get_store_backend", return_value=backend):
+            with pytest.raises(DataJointError, match="rm_file"):
+                gc.GarbageCollector(MagicMock(), config=cfg)
+
+    def test_reference_schemas_warns(self):
+        cfg = MagicMock()
+        cfg.get_store_spec.return_value = {
+            "protocol": "file",
+            "location": "/x",
+            "hash_prefix": "_hash",
+            "schema_prefix": "_schema",
+        }
+        with patch("datajoint.gc.get_store_backend", return_value=MagicMock()):
+            with pytest.warns(UserWarning, match="reference_schemas"):
+                collector = gc.GarbageCollector(MagicMock(), config=cfg, reference_schemas=["a", "b"])
+        assert collector.reference_schemas == ["a", "b"]
 
 
 class TestCollect:
     """Tests for GarbageCollector.collect (dry_run=True is the read-only scan)."""
 
-    # Fixtures patched onto the four data-gathering methods so the orphan set is
-    # fixed: hashes path1,path2 referenced but path1,path3 stored → path3
-    # orphaned; schema pk1 referenced but pk1,pk2 stored → pk2 orphaned.
+    # Fixtures patched onto the data-gathering methods so the orphan set is
+    # fixed: hashes H1,H2 referenced but H1,H3 stored → H3 orphaned; object
+    # k=1 referenced but k=1,k=2 stored → k=2 orphaned.
     def _patch_data(self):
+        refs = {"hash": {_H1, _H2}, "schema": {"_schema/s/t/k=1/f_tok"}, "filepath": set()}
         return [
-            patch.object(gc.GarbageCollector, "hash_references", return_value={"_hash/s/path1", "_hash/s/path2"}),
-            patch.object(gc.GarbageCollector, "schema_references", return_value={"s/t/pk1/f"}),
-            patch.object(gc.GarbageCollector, "list_hash_paths", return_value={"_hash/s/path1": 100, "_hash/s/path3": 200}),
-            patch.object(gc.GarbageCollector, "list_schema_paths", return_value={"s/t/pk1/f": 500, "s/t/pk2/f": 300}),
+            patch.object(gc.GarbageCollector, "_open_session", return_value=MagicMock()),
+            patch.object(gc.GarbageCollector, "_db_now", return_value=1000),
+            patch.object(gc.GarbageCollector, "_scan", return_value=refs),
+            patch.object(gc.GarbageCollector, "_labels", return_value=[]),
+            patch.object(gc.GarbageCollector, "list_hash_paths", return_value={_H1: 100, _H3: 200}),
+            patch.object(
+                gc.GarbageCollector,
+                "list_schema_paths",
+                return_value={"_schema/s/t/k=1/f_tok": 500, "_schema/s/t/k=2/f_tok": 300},
+            ),
         ]
 
     def test_requires_at_least_one_schema(self):
@@ -274,42 +368,35 @@ class TestCollect:
             gc.GarbageCollector(store="test_store")
 
     def test_dry_run_reports_stats_and_deletes_nothing(self):
-        """dry_run=True (default) returns the full orphan report without deleting."""
+        """dry_run=True (default) returns the full report without changing anything."""
         with ExitStack() as es:
             for p in self._patch_data():
                 es.enter_context(p)
-            mock_delete = es.enter_context(patch("datajoint.gc.delete_path"))
-            stats = _mock_collector().collect()  # dry_run defaults True
+            collector = _mock_collector()
+            stats = collector.collect()  # dry_run defaults True
 
         assert stats["dry_run"] is True
         assert stats["deleted"] == 0 and stats["bytes_freed"] == 0
-        mock_delete.assert_not_called()
+        collector.backend.fs.rm_file.assert_not_called()
         # full report is present
-        assert stats["hash_paths_orphaned"] == 1 and stats["orphaned_hash_paths"] == ["_hash/s/path3"]
+        assert stats["hash_paths_orphaned"] == 1 and stats["orphaned_hash_paths"] == [_H3]
         assert stats["hash_paths_orphaned_bytes"] == 200
-        assert stats["schema_paths_orphaned"] == 1 and stats["orphaned_schema_paths"] == ["s/t/pk2/f"]
+        assert stats["schema_paths_orphaned"] == 1 and stats["orphaned_schema_paths"] == ["_schema/s/t/k=2/f_tok"]
         assert stats["schema_paths_orphaned_bytes"] == 300
+        # what mark would label: both orphan units, none labeled yet
+        assert stats["marked"] == 2 and stats["marked_bytes"] == 500
+        for key in ("unmarked", "skipped_locked", "missing", "delete_errors", "pending", "claimed", "next_purge_at"):
+            assert key in stats
         # no combined totals
         for k in ("referenced", "stored", "orphaned", "orphaned_bytes"):
             assert k not in stats
 
-    def test_delete_removes_orphans_via_bound_store(self):
-        """dry_run=False deletes each section's orphans, sized from the same scan."""
-        with ExitStack() as es:
-            for p in self._patch_data():
-                es.enter_context(p)
-            mock_delete_hash = es.enter_context(patch("datajoint.gc.delete_path", return_value=True))
-            mock_delete_schema = es.enter_context(patch.object(gc.GarbageCollector, "delete_schema_path", return_value=True))
-            collector = _mock_collector()
-            stats = collector.collect(dry_run=False)
-
-        assert stats["hash_paths_deleted"] == 1 and stats["schema_paths_deleted"] == 1
-        assert stats["deleted"] == 2
-        assert stats["bytes_freed"] == 500  # 200 (hash path3) + 300 (schema pk2)
-        assert stats["dry_run"] is False
-        # hash deleted via the collector's own store/config (not threaded params)
-        mock_delete_hash.assert_called_once_with("_hash/s/path3", collector.store, config=collector.config)
-        mock_delete_schema.assert_called_once_with("s/t/pk2/f")
+    def test_phase_inside_transaction_raises(self):
+        collector = _mock_collector()
+        collector.connection.in_transaction = True
+        for phase in (collector.mark, collector.purge, collector.restore):
+            with pytest.raises(DataJointError, match="transaction open"):
+                phase(dry_run=False)
 
 
 class TestScanWithLiveData:
@@ -426,7 +513,7 @@ class TestScanWithLiveData:
         GcCustomCodecTest.insert1({"rid": 1, "payload": b"live-payload"})
 
         collector = _gc(schema_custom)
-        refs = collector.schema_references()
+        refs = _own(collector.schema_references(), collector)
         assert refs, "custom codec's live reference must be discovered (#1469)"
         live_path = next(iter(refs))
 
@@ -441,13 +528,13 @@ class TestScanWithLiveData:
         GcCustomCodecTest.insert1({"rid": 2, "payload": b"row-two"})
 
         collector = _gc(schema_custom)
-        refs_all = collector.schema_references()
+        refs_all = _own(collector.schema_references(), collector)
         assert len(refs_all) == 2, f"both live rows should be referenced; got {refs_all}"
 
         # Delete one row — its file becomes a genuine orphan (delete-then-GC).
         (GcCustomCodecTest & {"rid": 1}).delete(prompt=False)
 
-        refs_live = collector.schema_references()
+        refs_live = _own(collector.schema_references(), collector)
         assert len(refs_live) == 1, f"one live row should remain referenced; got {refs_live}"
         live_path = next(iter(refs_live))
         deleted_paths = refs_all - refs_live
@@ -657,7 +744,7 @@ class TestDirectoryObjects:
         GcObjectTest.insert1({"rid": 1, "results": str(self._make_store_dir(tmp_path, "live.zarr"))})
 
         collector = _gc(schema_dirobj)
-        refs = collector.schema_references()
+        refs = _own(collector.schema_references(), collector)
         assert len(refs) == 1
         ref = next(iter(refs))
 
@@ -679,11 +766,11 @@ class TestDirectoryObjects:
         GcObjectTest.insert1({"rid": 2, "results": str(self._make_store_dir(tmp_path, "kept.zarr"))})
 
         collector = _gc(schema_dirobj)
-        refs_all = collector.schema_references()
+        refs_all = _own(collector.schema_references(), collector)
         assert len(refs_all) == 2
 
         (GcObjectTest & {"rid": 1}).delete(prompt=False)
-        refs_live = collector.schema_references()
+        refs_live = _own(collector.schema_references(), collector)
         assert len(refs_live) == 1
         live_ref = next(iter(refs_live))
         dead_ref = next(iter(refs_all - refs_live))
@@ -734,7 +821,7 @@ class TestHashSubstringTableName:
         GcProbeHash.insert1({"rid": 2, "results": b"drop"})
 
         collector = _gc(schema_probe)
-        refs = collector.schema_references()
+        refs = _own(collector.schema_references(), collector)
         assert len(refs) == 2
         stored = set(collector.list_schema_paths(schema_probe.database))
         missing = refs - stored
@@ -744,7 +831,7 @@ class TestHashSubstringTableName:
         )
 
         (GcProbeHash & {"rid": 2}).delete(prompt=False)
-        refs_live = collector.schema_references()
+        refs_live = _own(collector.schema_references(), collector)
         dead_ref = next(iter(refs - refs_live))
 
         collector.collect(dry_run=False)
@@ -823,9 +910,9 @@ class TestPrefixSettingsHonored:
 
         # Writers honored the configured sections (metadata records the real paths)
         collector = _gc(schema_prefixed)
-        hash_refs = collector.hash_references()
+        hash_refs = _own(collector.hash_references(), collector)
         assert hash_refs and all(r.startswith("content/") for r in hash_refs), hash_refs
-        obj_refs = collector.schema_references()
+        obj_refs = _own(collector.schema_references(), collector)
         assert len(obj_refs) == 2 and all(r.startswith("objects/") for r in obj_refs), obj_refs
 
         # GC scans the same sections: everything referenced, nothing falsely orphaned
@@ -838,7 +925,7 @@ class TestPrefixSettingsHonored:
         (GcObjectTest & {"rid": 2}).delete(prompt=False)
         collector.collect(dry_run=False)
         stored_after = set(collector.list_schema_paths(schema_prefixed.database))
-        live = collector.schema_references()
+        live = _own(collector.schema_references(), collector)
         assert live <= stored_after, "live object under custom section must survive"
         assert not ((obj_refs - live) & stored_after), "orphan under custom section must be reclaimed"
 
@@ -876,7 +963,7 @@ class TestHashObjectsOutsideCurrentSection:
             # (content) prefix. The reference is the metadata path, recorded
             # when the object was written under _hash — unaffected by the flip.
             collector = _gc(schema_pfx)
-            hash_ref = next(iter(collector.hash_references()))
+            hash_ref = next(iter(_own(collector.hash_references(), collector)))
             assert hash_ref.startswith("_hash/")
 
             # Read still works via the metadata path.
@@ -969,7 +1056,7 @@ class TestPerSchemaScoping:
         b_blob.insert1({"rid": 1, "payload": np.arange(4, dtype="uint8")})
         b_obj.insert1({"rid": 1, "results": b"b-live"})
 
-        a_orphan = next(iter(collector.schema_references()))
+        a_orphan = next(iter(_own(collector.schema_references(), collector)))
         (GcObjectTest & {"rid": 1}).delete(prompt=False)
 
         b_hashes_before = set(collector.list_hash_paths(b.database))
@@ -989,81 +1076,84 @@ class TestScanErrorGuard:
     """A walk failure during list_*_paths (anything other than FileNotFoundError,
     which just means the section doesn't exist yet) leaves the stored listing
     partial. Comparing partial listings against complete reference sets would
-    classify live files as orphaned — silent data loss under dry_run=False.
-    The scan-error guard captures such errors and refuses to delete."""
+    classify live files as orphaned. The scan-error guard records such errors,
+    and mark() and purge() refuse to change anything."""
 
-    def test_scan_errors_reset_between_collect_calls(self):
-        """_scan_errors is reset at the start of each collect() call, so an
-        error from a prior collect() never carries over into the next report."""
+    def _patches(self, refs=None):
+        refs = refs or {"hash": set(), "schema": set(), "filepath": set()}
+        return [
+            patch.object(gc.GarbageCollector, "_open_session", return_value=MagicMock()),
+            patch.object(gc.GarbageCollector, "_db_now", return_value=1000),
+            patch.object(gc.GarbageCollector, "_scan", return_value=refs),
+            patch.object(gc.GarbageCollector, "_labels", return_value=[]),
+            patch.object(gc.GarbageCollector, "list_schema_paths", return_value={}),
+        ]
+
+    def test_scan_errors_reset_between_runs(self):
+        """_scan_errors is reset at the start of each run, so an error from a
+        prior run never carries over into the next report."""
         with ExitStack() as es:
             for p in TestCollect._patch_data(TestCollect):
                 es.enter_context(p)
-            es.enter_context(patch("datajoint.gc.delete_path"))
             collector = _mock_collector()
-            # Simulate a leftover error from a previous run.
             collector._scan_errors = ["stale error from previous call"]
-
             stats = collector.collect()  # dry_run=True
 
         assert stats["scan_errors"] == [], "scan_errors must be reset at the start of collect()"
         assert collector._scan_errors == [], "the collector's _scan_errors must be cleared for the new run"
 
-    def test_dry_run_false_raises_when_scan_errors_present(self):
-        """collect(dry_run=False) must refuse to delete when list_*_paths hit a
-        non-FileNotFoundError walk failure — partial listing means live files
-        could be misclassified as orphans."""
-        # Real walk failure: mock fs.walk on list_hash_paths to raise a
-        # non-FileNotFoundError, exercising the outer except that records the
-        # scan error.
+    @pytest.mark.parametrize("phase", ["mark", "purge", "collect"])
+    def test_changing_run_raises_when_scan_errors_present(self, phase):
+        """mark/purge/collect(dry_run=False) refuse to change anything when
+        list_*_paths hit a non-FileNotFoundError walk failure."""
         with ExitStack() as es:
-            es.enter_context(patch.object(gc.GarbageCollector, "hash_references", return_value=set()))
-            es.enter_context(patch.object(gc.GarbageCollector, "schema_references", return_value=set()))
-
-            # Real list_hash_paths runs and hits fs.walk failure; list_schema_paths
-            # is stubbed to a clean empty listing so only the hash walk errors.
-            es.enter_context(patch.object(gc.GarbageCollector, "list_schema_paths", return_value={}))
-
+            for p in self._patches():
+                es.enter_context(p)
             collector = _mock_collector()
-            collector.backend.fs.walk.side_effect = PermissionError("s3 access denied")
+            collector.backend.fs.ls.side_effect = PermissionError("s3 access denied")
             collector.backend._full_path.return_value = "/root"
+            ensure = es.enter_context(patch("datajoint.gc.ensure_gc_mark_table"))
+            with pytest.raises(DataJointError, match="Refusing to"):
+                getattr(collector, phase)(dry_run=False)
 
-            mock_delete = es.enter_context(patch("datajoint.gc.delete_path"))
-            with pytest.raises(DataJointError, match="Refusing to delete"):
-                collector.collect(dry_run=False)
-
-            # And no deletion happened.
-            mock_delete.assert_not_called()
+        ensure.assert_not_called()
+        collector.backend.fs.rm_file.assert_not_called()
 
     def test_scan_errors_in_stats_dict(self):
         """The returned stats dict always includes a 'scan_errors' key: empty
         list on a clean scan, list of "<method>(<schema>): <exception>" strings
         when a walk failed."""
-        # Clean case — scan_errors is an empty list.
         with ExitStack() as es:
             for p in TestCollect._patch_data(TestCollect):
                 es.enter_context(p)
-            es.enter_context(patch("datajoint.gc.delete_path"))
             stats = _mock_collector().collect()
 
         assert "scan_errors" in stats
         assert stats["scan_errors"] == []
 
-        # Error case — list of strings identifying which listing failed.
         with ExitStack() as es:
-            es.enter_context(patch.object(gc.GarbageCollector, "hash_references", return_value=set()))
-            es.enter_context(patch.object(gc.GarbageCollector, "schema_references", return_value=set()))
-            es.enter_context(patch.object(gc.GarbageCollector, "list_schema_paths", return_value={}))
-
+            for p in self._patches():
+                es.enter_context(p)
             collector = _mock_collector()
-            collector.schemas[0].database = "s"
-            collector.backend.fs.walk.side_effect = PermissionError("s3 access denied")
+            collector.backend.fs.ls.side_effect = PermissionError("s3 access denied")
             collector.backend._full_path.return_value = "/root"
-
             stats = collector.collect()  # dry_run=True → returns rather than raising
 
         assert len(stats["scan_errors"]) == 1
         assert stats["scan_errors"][0].startswith("list_hash_paths(s):")
         assert "s3 access denied" in stats["scan_errors"][0]
+
+    def test_size_error_is_a_scan_error(self):
+        """A file that cannot be sized leaves the byte counts wrong and is reported."""
+        with ExitStack() as es:
+            for p in self._patches():
+                es.enter_context(p)
+            collector = _mock_collector()
+            collector.backend._full_path.side_effect = lambda p: f"/root/{p}".rstrip("/")
+            collector.backend.fs.ls.return_value = [{"name": "/root/_hash/s/" + "a" * 26, "type": "file"}]
+            collector.backend.fs.size.side_effect = OSError("no size")
+            stats = collector.collect()
+        assert any("could not size" in e for e in stats["scan_errors"])
 
 
 class TestReferenceScanErrorGuard:
@@ -1101,22 +1191,24 @@ class TestReferenceScanErrorGuard:
         GcBlobTest.insert1({"rid": 1, "payload": np.arange(64, dtype="uint8")})
         GcBlobTest.insert1({"rid": 2, "payload": np.arange(128, dtype="uint8")})
         collector = _gc(schema_blob)
-        refs_all = collector.hash_references()
+        refs_all = _own(collector.hash_references(), collector)
         assert len(refs_all) == 2
         (GcBlobTest & {"rid": 1}).delete(prompt=False)
-        live = collector.hash_references()
+        live = _own(collector.hash_references(), collector)
         (dead,) = refs_all - live
         (live,) = live
 
         codec_cls = type(GcBlobTest.heading.attributes["payload"].codec)
         with patch.object(codec_cls, "referenced_paths", side_effect=RuntimeError("codec failure")):
             stats = collector.collect()  # dry run
-            with pytest.raises(DataJointError, match="Refusing to delete"):
+            with pytest.raises(DataJointError, match="Refusing to mark"):
                 collector.collect(dry_run=False)
 
-        assert len(stats["scan_errors"]) == 1
-        error = stats["scan_errors"][0]
-        assert error.startswith(f"hash_references({schema_blob.database}.") and ".payload): codec failure" in error
+        # The scan reads every schema on the server; keep this schema's errors.
+        errors = [e for e in stats["scan_errors"] if schema_blob.database in e]
+        assert len(errors) == 1
+        error = errors[0]
+        assert error.startswith(f"references({schema_blob.database}.") and ".payload): codec failure" in error
         assert live in stats["orphaned_hash_paths"]  # the partial set inflates orphans
         stored = set(collector.list_hash_paths(schema_blob.database))
         assert {live, dead} <= stored, "a refused collect() must delete nothing"
@@ -1127,27 +1219,32 @@ class TestReferenceScanErrorGuard:
         assert live in stored and dead not in stored
 
     def test_table_scan_error_blocks_deletion(self, schema_object):
-        """Loading the table fails: every reference from it is missing, so
-        nothing is deleted and the errors name the table."""
+        """Reading the table fails: every reference from it is missing, so
+        nothing is labeled or deleted and the error names the column."""
         from pathlib import Path
 
         GcObjectTest.insert1({"rid": 1, "results": b"live"})
         collector = _gc(schema_object)
-        (live,) = collector.schema_references()
+        (live,) = _own(collector.schema_references(), collector)
         store_root = Path(schema_object.connection._config.get_store_spec("local")["location"])
+        db = schema_object.database
+        original = gc.GarbageCollector._column_values
 
-        with patch.object(schema_object, "get_table", side_effect=RuntimeError("table unavailable")):
+        def failing(self, session, database, table, column):
+            if database == db:
+                raise RuntimeError("table unavailable")
+            return original(self, session, database, table, column)
+
+        with patch.object(gc.GarbageCollector, "_column_values", failing):
             stats = collector.collect()  # dry run
-            with pytest.raises(DataJointError, match="Refusing to delete"):
+            with pytest.raises(DataJointError, match="Refusing to mark"):
                 collector.collect(dry_run=False)
 
-        # Both reference scans load the table, so each records the failure.
-        db = schema_object.database
-        assert sorted(e.split("(")[0] for e in stats["scan_errors"]) == ["hash_references", "schema_references"]
-        for error in stats["scan_errors"]:
-            assert error.split("(", 1)[1].startswith(f"{db}.") and error.endswith("): table unavailable")
+        errors = [e for e in stats["scan_errors"] if db in e]
+        assert errors == [f"references({db}.gc_object_test.results): table unavailable"]
         assert live in stats["orphaned_schema_paths"]  # the partial set inflates orphans
         assert (store_root / live).exists(), "a refused collect() must delete nothing"
+        assert collector.status()["pending"] == 0, "a refused mark must label nothing"
 
         stats = collector.collect(dry_run=False)
         assert stats["scan_errors"] == [] and live not in stats["orphaned_schema_paths"]
@@ -1198,29 +1295,30 @@ class TestDeleteSchemaPathPruning:
         store_root = Path(cfg.get_store_spec("local")["location"])
 
         # Sanity: both pk-dirs exist on disk pre-delete.
-        refs_all = collector.schema_references()
+        refs_all = _own(collector.schema_references(), collector)
         assert len(refs_all) == 2
         for ref in refs_all:
             assert (store_root / ref).exists(), f"expected {ref} to exist pre-delete"
 
         # Orphan rid=1 and reclaim.
         (GcObjectTest & {"rid": 1}).delete(prompt=False)
-        refs_live = collector.schema_references()
+        refs_live = _own(collector.schema_references(), collector)
         live_ref = next(iter(refs_live))
         dead_ref = next(iter(refs_all - refs_live))
 
         stats = collector.collect(dry_run=False)
         assert stats["schema_paths_deleted"] >= 1
 
-        # The orphaned file is gone.
+        # The orphaned file is gone; purge leaves its empty folder in place.
         assert not (store_root / dead_ref).exists(), f"orphaned schema file must be deleted; still present at {dead_ref}"
-        # The pruning loop must have removed the now-empty pk-dir.
         dead_pk_dir = (store_root / dead_ref).parent
-        assert not dead_pk_dir.exists(), (
-            f"parent pk-directory must be pruned when its last file is removed; "
-            f"still present at {dead_pk_dir} — deleting the pruning loop at "
-            f"gc.py:293-302 would make this test fail"
-        )
+        assert dead_pk_dir.exists(), "purge leaves empty folders in place"
+
+        # The deprecated delete_schema_path() still prunes empty parents.
+        (dead_pk_dir / "stray").write_bytes(b"x")
+        with pytest.warns(DeprecationWarning, match="delete_schema_path"):
+            assert collector.delete_schema_path(str((dead_pk_dir / "stray").relative_to(store_root)))
+        assert not dead_pk_dir.exists(), "delete_schema_path() prunes the now-empty pk-directory"
 
         # The sibling pk-dir with a live file must be preserved.
         live_pk_dir = (store_root / live_ref).parent

@@ -204,19 +204,29 @@ def _note_heading(**extra):
 
 def _collector(heading, row):
     """A collector over one mock schema ``s`` holding one table ``note`` with ``heading``
-    and a single ``row``; the store ``local`` is the default store."""
-    table = MagicMock()
-    table.heading = heading
-    table.proj.side_effect = lambda name: MagicMock(cursor=MagicMock(return_value=[{name: row[name]}]))
+    and a single ``row``; the store ``local`` is the default store. The scan reads
+    each column's declared type from its comment, as it does from the database catalog."""
     schema = MagicMock()
     schema.database = "s"
-    schema.list_tables.return_value = ["note"]
-    schema.get_table.return_value = table
     config = MagicMock()
     config.stores = {"default": "local"}
-    config.get_store_spec.return_value = {"hash_prefix": "_hash", "schema_prefix": "_schema"}
+    config.get_store_spec.return_value = {
+        "protocol": "file",
+        "location": "/store",
+        "hash_prefix": "_hash",
+        "schema_prefix": "_schema",
+    }
     with patch("datajoint.gc.get_store_backend", return_value=MagicMock()):
-        return GarbageCollector(schema, store="local", config=config)
+        collector = GarbageCollector(schema, store="local", config=config)
+    session = MagicMock()
+    session.backend = "mysql"
+    session.lost = False
+    columns = [("s", "note", name, f":{attr.type}:") for name, attr in heading.attributes.items() if attr.codec]
+    collector._open_session = lambda: session
+    collector._is_replica = lambda s: False
+    collector._store_columns = lambda s: columns
+    collector._column_values = lambda s, db, table, column: [row[column]]
+    return collector
 
 
 class TestReferenceScanByCodecChain:
@@ -232,20 +242,22 @@ class TestReferenceScanByCodecChain:
         assert _collector(_note_heading(), NOTE_ROW).hash_references() == NOTE_PATHS
 
     def test_collect_keeps_objects_of_custom_codecs(self):
-        """collect(dry_run=False) deletes no object that a row references, whatever codec stored it."""
+        """No object that a row references is an orphan, whatever codec stored it."""
         collector = _collector(_note_heading(), NOTE_ROW)
+        collector.connection.in_transaction = False
+        collector.config.gc.grace_seconds = 604800
         stored = {path: 10 for path in NOTE_PATHS}
         with (
             patch.object(GarbageCollector, "list_hash_paths", return_value=stored),
             patch.object(GarbageCollector, "list_schema_paths", return_value={}),
-            patch("datajoint.gc.delete_path") as delete_path,
+            patch.object(GarbageCollector, "_db_now", return_value=0),
+            patch.object(GarbageCollector, "_labels", return_value=[]),
         ):
-            stats = collector.collect(dry_run=False)
+            stats = collector.collect()
 
         assert stats["hash_paths_referenced"] == 3
         assert stats["orphaned_hash_paths"] == []
-        assert stats["deleted"] == 0
-        delete_path.assert_not_called()
+        assert stats["marked"] == 0 and stats["deleted"] == 0
 
     def test_missing_codec_column_scan_fails_without_hiding_other_columns(self, caplog):
         """A column whose codec is not installed is scanned, and its scan fails

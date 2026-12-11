@@ -563,6 +563,27 @@ class ProvenanceSettings(BaseSettings):
         return value
 
 
+class GcSettings(BaseSettings):
+    """Garbage collection of object-store files."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="DJ_GC_",
+        case_sensitive=False,
+        extra="forbid",
+        validate_assignment=True,
+    )
+
+    grace_seconds: int = Field(
+        default=604800,
+        ge=0,
+        description="Default grace period, in seconds, for GarbageCollector.purge() and collect(): a file "
+        "labeled as unreferenced is deleted only once its label is this old. Also the age at which a "
+        "temporary file left by an interrupted local-store write counts as abandoned. It must exceed "
+        "the longest write to the store, from the start of the transaction that writes a row to its "
+        "commit. Default 7 days. *New in 2.4.*",
+    )
+
+
 class Config(BaseSettings):
     """
     Main DataJoint configuration.
@@ -601,6 +622,7 @@ class Config(BaseSettings):
     jobs: JobsSettings = Field(default_factory=JobsSettings)
     provenance: ProvenanceSettings = Field(default_factory=ProvenanceSettings)
     blob: BlobSettings = Field(default_factory=BlobSettings)
+    gc: GcSettings = Field(default_factory=GcSettings)
 
     # Unified stores configuration (replaces external and object_storage)
     # ``validation_alias`` redirects pydantic-settings' env source away from the
@@ -1231,6 +1253,9 @@ class Config(BaseSettings):
                         "protocol": "file",
                         "location": "/data/my-project/raw",
                     },
+                },
+                "gc": {
+                    "grace_seconds": 604800,
                 },
                 "loglevel": "INFO",
                 "safemode": True,

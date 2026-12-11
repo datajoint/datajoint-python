@@ -4468,8 +4468,8 @@ packages:
   requires_python: '>=3.8'
 - pypi: ./
   name: datajoint
-  version: 2.3.8.dev3+g8d45348da.d20261205
-  sha256: d27aa4bfad6ac2796baf17f870fffd2b365ca8c452ab9409824a6cdcaa45bdae
+  version: 2.3.8.dev15+gb87840b38.d20261211
+  sha256: 6faf6021d8dd03e7c4156910d596a6dd53498d5493162540c35d1961039c0d83
   requires_dist:
   - deepdiff<9 ; python_full_version >= '3.15'
   - deepdiff>=6.6.0
@@ -4484,7 +4484,7 @@ packages:
   - pyparsing>=3.1.1
   - tqdm>=4.66.3
   - pyarrow>=14.0.0 ; extra == 'arrow'
-  - adlfs>=2023.1.0 ; extra == 'azure'
+  - adlfs>=2026.2.0 ; extra == 'azure'
   - codespell ; extra == 'dev'
   - polars>=0.20.0 ; extra == 'dev'
   - pre-commit ; extra == 'dev'

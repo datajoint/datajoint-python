@@ -1997,6 +1997,12 @@ def create_parallel_schema(
     >>> result = create_parallel_schema('my_pipeline', 'my_pipeline_v20')
     >>> print(f"Created {result['tables_created']} tables")
 
+    Raises
+    ------
+    DataJointError
+        If ``dest`` contains ``=`` or ``/``, which new schema names must not
+        contain.
+
     Notes
     -----
     The copy is made with foreign key checks off for the session, because
@@ -2011,7 +2017,9 @@ def create_parallel_schema(
     copy_table_data : Copy data between schemas
     """
     from . import conn as get_conn
+    from .schemas import check_new_schema_name
 
+    check_new_schema_name(dest)
     if connection is None:
         connection = get_conn()
 
