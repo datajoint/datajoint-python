@@ -166,3 +166,46 @@ def test_matlab_blob_through_size_checks(monkeypatch, use_32bit_dims):
         wrong = PREFIX + np.array(declared, dtype=dims_dtype).tobytes() + zlib.compress(payload)
         with pytest.raises(DataJointError, match="size mismatch"):
             unpack(wrong)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"", b"garbage\0data", b"no terminator here", b"mYm", b"dj0", b"\xff\xfe\0data", b"mYmX", b"dj0X"],
+)
+@pytest.mark.parametrize("compressed", [False, True], ids=["raw", "compressed"])
+def test_unknown_blob_format_is_rejected(payload, compressed):
+    if compressed:
+        payload = compressed_blob(payload)
+    with pytest.raises(DataJointError, match="Unknown blob format"):
+        unpack(payload)
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["raw", "compressed"])
+def test_unknown_blob_format_from_memoryview_is_rejected(compressed):
+    payload = b"garbage\0data"
+    if compressed:
+        payload = compressed_blob(payload)
+    with pytest.raises(DataJointError, match="Unknown blob format"):
+        unpack(memoryview(payload))
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["raw", "compressed"])
+def test_blob_codec_rejects_unknown_format(compressed):
+    payload = b"garbage\0data"
+    if compressed:
+        payload = compressed_blob(payload)
+    with pytest.raises(DataJointError, match="Unknown blob format"):
+        BlobCodec().decode(payload, context={"config": Config()})
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["raw", "compressed"])
+def test_serialized_none_is_still_valid(compressed):
+    payload = pack(None, compress=False)
+    assert payload.startswith(b"dj0\0")
+    if compressed:
+        payload = compressed_blob(payload)
+    assert unpack(payload) is None
+
+
+def test_database_null_is_still_valid():
+    assert unpack(None) is None
