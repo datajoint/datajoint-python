@@ -42,7 +42,7 @@ def tables(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         ---
@@ -50,14 +50,14 @@ def tables(schema_by_backend):
         """
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         -> Subject
         session_id : int32
         """
 
     @schema
-    class Trial(dj.Manual):
+    class Trial(dj.Entry):
         definition = """
         -> Session
         trial_id : int32
