@@ -1867,9 +1867,9 @@ def _own_jobs_table(table):
         The jobs table, or None if ``table`` is not auto-populated, the jobs table
         is not declared, or another table shares it.
     """
-    from .user_tables import Computed, Imported, _get_tier
+    from .user_tables import Compute, Ingest, _get_tier
 
-    if _get_tier(table.full_table_name) not in (Computed, Imported):
+    if _get_tier(table.full_table_name) not in (Compute, Ingest):
         return None
     base_name = table.table_name.lstrip("_")
     jobs = FreeTable(table.connection, table.adapter.make_full_table_name(table.database, "~~" + base_name))

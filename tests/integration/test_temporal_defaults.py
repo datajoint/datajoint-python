@@ -32,7 +32,7 @@ moment = "2020-01-02 03:04:05" : datetime
 
 def test_describe_declares_again(schema):
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = DEFINITION
 
     attrs = Item.heading.attributes
@@ -44,7 +44,7 @@ def test_describe_declares_again(schema):
     described = Item.describe(printout=False)
 
     @schema
-    class Copy(dj.Manual):
+    class Copy(dj.Entry):
         definition = described
 
     Copy.insert1({"item_id": 1})
