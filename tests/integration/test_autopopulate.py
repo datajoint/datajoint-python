@@ -251,14 +251,14 @@ def test_progress_composite_key_with_separator(progress_schema):
     """progress() counts composite keys that differ only in where a '|' falls (#1769)."""
 
     @progress_schema
-    class Pair(dj.Manual):
+    class Pair(dj.Entry):
         definition = """
         left_part : varchar(16)
         right_part : varchar(16)
         """
 
     @progress_schema
-    class PairResult(dj.Computed):
+    class PairResult(dj.Compute):
         definition = """
         -> Pair
         ---
@@ -296,13 +296,13 @@ def test_progress_single_attribute_key(progress_schema):
     """progress() counts a single-attribute key exactly, with and without restrictions."""
 
     @progress_schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : varchar(16)
         """
 
     @progress_schema
-    class ItemResult(dj.Computed):
+    class ItemResult(dj.Compute):
         definition = """
         -> Item
         ---
