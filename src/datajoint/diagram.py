@@ -1112,7 +1112,10 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             # ``proj()`` already returns the PK. For non-primary FKs this
             # explicitly carries the FK columns into the projection so the
             # subsequent restriction on the parent joins on the right columns.
-            parent_item = child_ft.proj(*attr_map.keys())
+            # A reference to a singleton table carries only the hidden
+            # `_singleton`, which a projection cannot name and which needs no
+            # matching: the parent has one row.
+            parent_item = child_ft.proj(*(name for name in attr_map if not name.startswith("_")))
             if mode == "cascade":
                 restrictions.setdefault(parent_node, []).append(parent_item)
             else:

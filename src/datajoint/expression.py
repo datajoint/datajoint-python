@@ -25,6 +25,18 @@ from .preview import preview, repr_html
 logger = logging.getLogger(__name__.split(".")[0])
 
 
+def _select_list(heading, fields, adapter) -> str:
+    """
+    The SELECT list for ``fields``.
+
+    An expression without attributes, such as the projection of a singleton
+    table onto its (hidden) primary key, selects the constant 1: MySQL rejects
+    an empty SELECT list. Rows are read by attribute name, so the constant is
+    never returned.
+    """
+    return heading.as_sql(fields, adapter=adapter) if fields else "1"
+
+
 class QueryExpression:
     """
     QueryExpression implements query operators to derive new entity set from its input.
@@ -192,7 +204,7 @@ class QueryExpression:
         """
         return "SELECT {distinct}{fields} FROM {from_}{where}{sorting}".format(
             distinct="DISTINCT " if self._distinct else "",
-            fields=self.heading.as_sql(fields or self.heading.names, adapter=self.connection.adapter),
+            fields=_select_list(self.heading, fields or self.heading.names, self.connection.adapter),
             from_=self.from_clause(),
             where=self.where_clause(),
             sorting=self.sorting_clauses(),
@@ -1138,6 +1150,9 @@ class QueryExpression:
 
             if not rows:
                 return np.array([], dtype=heading.as_dtype)
+            if not heading.names:
+                # No attributes (see `_select_list`): one empty record per row
+                return np.empty(len(rows), dtype=heading.as_dtype)
 
             # Build dtype, detecting blob types from first row
             import numbers
@@ -1434,7 +1449,7 @@ class Aggregation(QueryExpression):
 
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
-        fields = self.heading.as_sql(fields or self.heading.names, adapter=adapter)
+        fields = _select_list(self.heading, fields or self.heading.names, adapter)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct

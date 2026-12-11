@@ -782,8 +782,8 @@ class AutoPopulate:
 
         # Get primary key attributes from key_source for join condition
         # These are the "job keys" - the granularity at which populate() works
+        # (empty when the table's key is only references to singleton tables)
         pk_attrs = todo.primary_key
-        assert pk_attrs, "key_source must have a primary key"
 
         # Find common attributes between key_source and self for the join
         # This handles cases where self has additional PK attributes

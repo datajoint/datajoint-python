@@ -565,13 +565,28 @@ def compile_foreign_key(
     ):
         raise DataJointError('Dependency "%s" is not supported (yet). Use a base table or its projection.' % result.ref_table)
 
-    # A table without a declared primary key holds at most one row, and its key
-    # (`_singleton`) is hidden: there is nothing for a reference to inherit.
+    # A singleton table (one declared without a primary key) holds at most one
+    # row, keyed by its hidden `_singleton` attribute. A reference to it
+    # inherits that hidden attribute.
     if not ref.primary_key:
-        raise DataJointError(
-            f'Cannot declare the reference "{line.strip()}": the referenced table {ref.support[0]} '
-            "declares no primary key, so there are no attributes to inherit."
+        _compile_singleton_reference(
+            line,
+            ref,
+            context,
+            attributes,
+            primary_key,
+            attr_sql,
+            foreign_key_sql,
+            index_sql,
+            adapter,
+            is_nullable=is_nullable,
+            is_unique=is_unique,
+            fk_attribute_map=fk_attribute_map,
+            fk_index_candidates=fk_index_candidates,
+            column_comments=column_comments,
+            columns=columns,
         )
+        return
 
     # declare new foreign key attributes
     for attr in ref.primary_key:
@@ -641,6 +656,80 @@ def compile_foreign_key(
         fk_index_candidates.append(fk_attrs)
 
 
+def _compile_singleton_reference(
+    line: str,
+    ref,
+    context: dict,
+    attributes: list[str],
+    primary_key: list[str] | None,
+    attr_sql: list[str],
+    foreign_key_sql: list[str],
+    index_sql: list[str],
+    adapter,
+    *,
+    is_nullable: bool,
+    is_unique: bool,
+    fk_attribute_map: dict[str, tuple[str, str]] | None,
+    fk_index_candidates: list[list[str]] | None,
+    column_comments: dict[str, str] | None,
+    columns: dict[str, dict] | None,
+) -> None:
+    """
+    Declare a reference to a singleton table, a table without a declared primary key.
+
+    The reference inherits the parent's hidden ``_singleton`` attribute, declared
+    with its default so that inserts need not name it. Two references to
+    singleton tables share the one ``_singleton`` attribute, with a foreign key
+    to each parent. A nullable reference is refused: the hidden attribute
+    cannot be set by an insert, so a reference that defaults to NULL could
+    never be made to point at the parent's row.
+    """
+    from .table import FreeTable
+
+    parent_name = ref.support[0]
+    parent = FreeTable(ref.connection, parent_name)
+    parent.heading.attributes  # load the heading  # noqa: B018
+    if SINGLETON_ATTRIBUTE not in parent.heading._attributes:
+        raise DataJointError(
+            f'Cannot declare the reference "{line.strip()}": the referenced table {parent_name} '
+            "has no primary key, so there are no attributes to inherit."
+        )
+    if is_nullable:
+        raise DataJointError(
+            f'Cannot declare the reference "{line.strip()}": the referenced table {parent_name} is a singleton '
+            "table, and a reference to it cannot be nullable. Its key is hidden, so an insert could not "
+            "set a nullable reference to the one row."
+        )
+
+    if SINGLETON_ATTRIBUTE not in attributes:
+        column = {}
+        in_key = primary_key is not None
+        name, sql, _, comment = compile_attribute(
+            SINGLETON_REFERENCE_DEFINITION, in_key, foreign_key_sql, context, adapter, column=column
+        )
+        attributes.append(name)
+        if in_key:
+            primary_key.append(name)
+        attr_sql.append(sql)
+        if comment and column_comments is not None:
+            column_comments[name] = comment
+        if columns is not None:
+            columns[name] = column
+    if fk_attribute_map is not None:
+        fk_attribute_map[SINGLETON_ATTRIBUTE] = (parent_name, SINGLETON_ATTRIBUTE)
+
+    parts = adapter.split_full_table_name(parent_name)
+    ref_table_name = adapter.make_full_table_name(parts[0], parts[1])
+    column_name = adapter.quote_identifier(SINGLETON_ATTRIBUTE)
+    foreign_key_sql.append(
+        f"FOREIGN KEY ({column_name}) REFERENCES {ref_table_name} ({column_name}) ON UPDATE CASCADE ON DELETE RESTRICT"
+    )
+    if is_unique:
+        index_sql.append(f"UNIQUE INDEX ({column_name})")
+    elif not adapter.auto_indexes_foreign_keys and fk_index_candidates is not None:
+        fk_index_candidates.append([SINGLETON_ATTRIBUTE])
+
+
 # =============================================================================
 # Platform-managed attributes
 #
@@ -651,6 +740,12 @@ def compile_foreign_key(
 
 #: Primary key for a table that declares none of its own.
 SINGLETON_DEFINITION = "_singleton = 1 : bool # singleton primary key"
+
+#: The hidden attribute that keys a singleton table's one row.
+SINGLETON_ATTRIBUTE = "_singleton"
+
+#: The attribute a reference to a singleton table inherits: the parent's, with its default.
+SINGLETON_REFERENCE_DEFINITION = "_singleton = 1 : bool # reference to a singleton table"
 
 #: Per-row execution record on the auto-populated tiers.
 JOB_METADATA_DEFINITION = (

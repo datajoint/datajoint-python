@@ -149,7 +149,9 @@ class Job(Table):
         """
         pk_attrs = self._get_fk_derived_pk_attrs()
 
-        if not pk_attrs:
+        # A target whose key is only references to singleton tables holds one row:
+        # its jobs table is then a singleton table too, with one job.
+        if not pk_attrs and self._target.heading.primary_key:
             raise DataJointError(
                 f"Cannot create jobs table for {self._target.full_table_name}: no FK-derived primary key attributes found."
             )

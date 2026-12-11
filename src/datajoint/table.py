@@ -534,6 +534,17 @@ class Table(QueryExpression):
         return [FreeTable(self.connection, c) for c in nodes] if as_objects else nodes
 
     @property
+    def _declared_primary_key(self):
+        """
+        The primary key as declared in the database, hidden attributes included.
+
+        A singleton table and a table that references one have the hidden
+        ``_singleton`` in their primary key, which ``primary_key`` leaves out.
+        """
+        self.heading.attributes  # load the heading  # noqa: B018
+        return [name for name, attr in self.heading._attributes.items() if attr.in_key]
+
+    @property
     def is_declared(self):
         """
         Check if the table is declared in the schema.
@@ -908,7 +919,7 @@ class Table(QueryExpression):
 
             # Duplicate handling (backend-agnostic)
             if skip_duplicates:
-                duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self.primary_key)
+                duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self._declared_primary_key)
             else:
                 duplicate = ""
 
@@ -959,7 +970,7 @@ class Table(QueryExpression):
 
                 # Build duplicate clause (backend-agnostic)
                 if skip_duplicates:
-                    duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self.primary_key)
+                    duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self._declared_primary_key)
                 else:
                     duplicate = ""
 
@@ -1437,7 +1448,13 @@ class Table(QueryExpression):
         attributes_declared = set()
         unreadable = []  # projected names written as is, which the parser does not read back
         indexes = self.heading.indexes.copy() if self.heading.indexes else {}
-        for attr in self.heading.attributes.values():
+        # Hidden attributes are skipped, except one inherited through a foreign key:
+        # a reference to a singleton table carries only its hidden `_singleton`.
+        fk_attributes = {name for _, fk_props in parents for name in fk_props["attr_map"]}
+        self.heading.attributes  # load the heading  # noqa: B018
+        for attr in self.heading._attributes.values():
+            if attr.is_hidden and attr.name not in fk_attributes:
+                continue
             if in_key and not attr.in_key:
                 definition += "---\n"
                 in_key = False
@@ -1451,7 +1468,7 @@ class Table(QueryExpression):
                         fk_options = []
 
                         # Check if FK is nullable (any FK attribute has nullable=True)
-                        is_nullable = any(self.heading.attributes[attr_name].nullable for attr_name in fk_props["attr_map"])
+                        is_nullable = any(self.heading._attributes[attr_name].nullable for attr_name in fk_props["attr_map"])
                         if is_nullable:
                             fk_options.append("nullable")
 
