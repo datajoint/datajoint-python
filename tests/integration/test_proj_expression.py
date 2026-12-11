@@ -55,7 +55,7 @@ def subject(two_schemas):
     schema, _ = two_schemas
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         ---
@@ -249,7 +249,7 @@ def test_renamed_foreign_keys(two_schemas):
     first, second = two_schemas
 
     @first
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         session_id : int32
         ---
@@ -257,14 +257,14 @@ def test_renamed_foreign_keys(two_schemas):
         """
 
     @first
-    class Pair(dj.Manual):
+    class Pair(dj.Entry):
         definition = """
         -> Session
         -> Session.proj(other_session="session_id")
         """
 
     @first
-    class Group(dj.Manual):
+    class Group(dj.Entry):
         definition = """
         group_id : int32
         """
@@ -276,7 +276,7 @@ def test_renamed_foreign_keys(two_schemas):
             """
 
     @second
-    class Remote(dj.Manual):
+    class Remote(dj.Entry):
         definition = """
         -> Session.proj(remote_id="session_id")
         """
@@ -322,19 +322,19 @@ def test_renamed_foreign_keys_with_enum_parent_key(two_schemas, caplog):
         contents = [("a", 1), ("b", 1)]
 
     @first
-    class Same(dj.Manual):
+    class Same(dj.Entry):
         definition = """
         -> Kind.proj(other_kind="kind")
         """
 
     @first
-    class Plain(dj.Manual):
+    class Plain(dj.Entry):
         definition = """
         -> Kind.proj()
         """
 
     @first
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         kind : enum('x', 'y')
         """
@@ -346,7 +346,7 @@ def test_renamed_foreign_keys_with_enum_parent_key(two_schemas, caplog):
             """
 
     @second
-    class Remote(dj.Manual):
+    class Remote(dj.Entry):
         definition = """
         -> Kind.proj(r_kind="kind")
         """
@@ -407,7 +407,7 @@ def test_projection_then_attribute_is_refused(two_schemas):
     first, _ = two_schemas
 
     @first
-    class Owner(dj.Manual):
+    class Owner(dj.Entry):
         definition = """
         owner_id : int32
         """
@@ -421,7 +421,7 @@ def test_projection_then_attribute_is_refused(two_schemas):
     with pytest.raises(DataJointError, match="no attribute Part"):
 
         @first
-        class Bad(dj.Manual):
+        class Bad(dj.Entry):
             definition = """
             -> Owner.proj(x="owner_id").Part
             """
@@ -431,7 +431,7 @@ def test_restricted_reference_is_refused(two_schemas):
     first, _ = two_schemas
 
     @first
-    class Base(dj.Manual):
+    class Base(dj.Entry):
         definition = """
         base_id : int32
         """
@@ -439,7 +439,7 @@ def test_restricted_reference_is_refused(two_schemas):
     with pytest.raises(DataJointError):
 
         @first
-        class Bad(dj.Manual):
+        class Bad(dj.Entry):
             definition = """
             -> (Base & "base_id = 1").proj()
             """
@@ -459,7 +459,7 @@ def test_limited_reference_is_refused(two_schemas, reference):
     first, _ = two_schemas
 
     @first
-    class Base(dj.Manual):
+    class Base(dj.Entry):
         definition = """
         base_id : int32
         """
@@ -468,7 +468,7 @@ def test_limited_reference_is_refused(two_schemas, reference):
     with pytest.raises(DataJointError, match="is not supported"):
 
         @first
-        class Bad(dj.Manual):
+        class Bad(dj.Entry):
             definition = """
             -> Limited
             """
