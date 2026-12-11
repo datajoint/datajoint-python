@@ -30,7 +30,7 @@ class HashCodec(Codec):
     Example::
 
         @schema
-        class RawContent(dj.Manual):
+        class RawContent(dj.Entry):
             definition = '''
             content_id : int
             ---

@@ -29,7 +29,7 @@ from .condition import AndList, quoted_identifiers, strip_literals
 from .dependencies import extract_master, topo_sort
 from .errors import DataJointError
 from .table import Table, lookup_class_name
-from .user_tables import Computed, Imported, Lookup, Manual, Part, _get_tier
+from .user_tables import Compute, Entry, Ingest, Lookup, Part, _get_tier
 
 try:
     from matplotlib import pyplot as plt
@@ -55,10 +55,10 @@ logger = logging.getLogger(__name__.split(".")[0])
 _scale = 1.2
 _TIER_STRUCTURE = {
     None: dict(shape="circle", fontsize=round(_scale * 8), size=0.4 * _scale, fixed=False, rounded=False),
-    Manual: dict(shape="box", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=True),
+    Entry: dict(shape="box", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=True),
     Lookup: dict(shape="box", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=True),
-    Computed: dict(shape="ellipse", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=False),
-    Imported: dict(shape="ellipse", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=False),
+    Compute: dict(shape="ellipse", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=False),
+    Ingest: dict(shape="ellipse", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=False),
     # A part inherits its master's tier and so has no tier-shape of its own;
     # historically it was drawn boxless. It nonetheless gets a neutral subtle box
     # (not a tier shape) so that on the platform each part is a clickable target
@@ -75,10 +75,10 @@ _DIAGRAM_THEMES = {
         bg=None,
         palette={
             None: ("#FFFDE7", "#C9BC5B", "#6B6420"),
-            Manual: ("#E8F0E9", "#3E7A52", "#28513A"),
+            Entry: ("#E8F0E9", "#3E7A52", "#28513A"),
             Lookup: ("#F0F0F1", "#808285", "#5A5C5F"),
-            Computed: ("#FFEDE5", "#FF5113", "#B23200"),
-            Imported: ("#E0F4FC", "#00A0DF", "#00537A"),
+            Compute: ("#FFEDE5", "#FF5113", "#B23200"),
+            Ingest: ("#E0F4FC", "#00A0DF", "#00537A"),
             # Part text is #55585C rather than Lookup's #5A5C5F only so every
             # light color maps to exactly one role (the adaptive block requires
             # a collision-free mapping); visually identical.
@@ -98,10 +98,10 @@ _DIAGRAM_THEMES = {
         bg="#161A21",
         palette={
             None: ("#3A3620", "#C9BC5B", "#EBE3A0"),
-            Manual: ("#16281F", "#6BBF94", "#BCE6CF"),
+            Entry: ("#16281F", "#6BBF94", "#BCE6CF"),
             Lookup: ("#242832", "#9DA0A4", "#C9CFD9"),
-            Computed: ("#331B12", "#FF7A47", "#FFC7AE"),
-            Imported: ("#0F2433", "#33B8E8", "#BEE7F9"),
+            Compute: ("#331B12", "#FF7A47", "#FFC7AE"),
+            Ingest: ("#0F2433", "#33B8E8", "#BEE7F9"),
             Part: ("#1E232C", "#8F959D", "#C8CED8"),
             "collapsed": ("#242730", "#8890A0", "#C7CDD6"),
         },
@@ -2061,12 +2061,12 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         --------
         >>> print(dj.Diagram(schema).make_mermaid())
         flowchart TB
-            classDef manual fill:#E8F0E9,stroke:#3E7A52,color:#28513A
+            classDef entry fill:#E8F0E9,stroke:#3E7A52,color:#28513A
             ...
             subgraph my_pipeline["my_pipeline"]
-                Mouse[Mouse]:::manual
-                Session[Session]:::manual
-                Neuron([Neuron]):::computed
+                Mouse[Mouse]:::entry
+                Session[Session]:::entry
+                Neuron([Neuron]):::compute
             end
             Mouse --> Session
             Session --> Neuron
@@ -2110,10 +2110,10 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         # two renderers speak one palette. Each tuple is (fill, stroke, text).
         theme = _DIAGRAM_THEMES["light"]
         tier_class = {
-            Manual: "manual",
+            Entry: "entry",
             Lookup: "lookup",
-            Computed: "computed",
-            Imported: "imported",
+            Ingest: "ingest",
+            Compute: "compute",
             Part: "part",
             None: "other",
         }
@@ -2124,13 +2124,13 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         lines.append(f"    classDef collapsed fill:{cf},stroke:{cs},color:{ct}")
         lines.append("")
 
-        # Shape mapping: Manual/Lookup/Part = box, Computed/Imported = stadium.
+        # Shape mapping: Entry/Lookup/Part = box, Ingest/Compute = stadium.
         shape_map = {
-            Manual: ("[", "]"),
+            Entry: ("[", "]"),
             Lookup: ("[", "]"),
             Part: ("[", "]"),
-            Computed: ("([", "])"),
-            Imported: ("([", "])"),
+            Ingest: ("([", "])"),
+            Compute: ("([", "])"),
             None: ("((", "))"),
         }
 

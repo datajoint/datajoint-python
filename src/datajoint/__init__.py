@@ -32,14 +32,14 @@ __all__ = [
     "FreeTable",
     "AutoPopulate",
     "Job",
-    "Manual",
-    "Entry",
     "Lookup",
-    "Imported",
+    "Entry",
     "Ingest",
-    "Computed",
     "Compute",
     "Part",
+    "Manual",
+    "Imported",
+    "Computed",
     "Not",
     "AndList",
     "Top",
@@ -100,7 +100,8 @@ from .schemas import _Schema, VirtualModule, list_schemas, virtual_schema
 from .autopopulate import AutoPopulate
 from .jobs import Job
 from .table import FreeTable as _FreeTable, Table, ValidationResult
-from .user_tables import Compute, Computed, Entry, Imported, Ingest, Lookup, Manual, Part
+from .user_tables import Compute, Entry, Ingest, Lookup, Part
+from .user_tables import Computed, Imported, Manual  # permanent aliases
 from .version import __version__
 
 # =============================================================================
@@ -223,7 +224,7 @@ class Schema(_Schema):
     --------
     >>> schema = dj.Schema('my_schema')
     >>> @schema
-    ... class Session(dj.Manual):
+    ... class Session(dj.Entry):
     ...     definition = '''
     ...     session_id : int
     ...     '''

@@ -36,7 +36,7 @@ class FilepathCodec(Codec):
     Example::
 
         @schema
-        class Recordings(dj.Manual):
+        class Recordings(dj.Entry):
             definition = '''
             recording_id : int
             ---
