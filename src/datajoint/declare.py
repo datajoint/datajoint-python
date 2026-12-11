@@ -551,8 +551,6 @@ def compile_foreign_key(
             raise DataJointError('Invalid foreign key option "{opt}"'.format(opt=opt))
     is_nullable = "NULLABLE" in options
     is_unique = "UNIQUE" in options
-    if is_nullable and primary_key is not None:
-        raise DataJointError('Primary dependencies cannot be nullable in line "{line}"'.format(line=line))
 
     if isinstance(ref, type) and issubclass(ref, Table):
         ref = ref()
@@ -571,6 +569,7 @@ def compile_foreign_key(
         _compile_singleton_reference(
             line.strip(),
             ref,
+            is_projection=_is_projection(result.ref_table),
             in_key=primary_key is not None,
             is_nullable=is_nullable,
             is_unique=is_unique,
@@ -583,6 +582,9 @@ def compile_foreign_key(
             columns=columns,
         )
         return
+
+    if is_nullable and primary_key is not None:
+        raise DataJointError('Primary dependencies cannot be nullable in line "{line}"'.format(line=line))
 
     # declare new foreign key attributes
     for attr in ref.primary_key:
@@ -652,6 +654,17 @@ def compile_foreign_key(
         fk_index_candidates.append(fk_attrs)
 
 
+def _is_projection(ref_table: str) -> bool:
+    """Whether the reference text of a foreign key line is a projection, ``Parent.proj(...)``."""
+    return any(step[0] == "proj" for step in parse_foreign_key_reference(ref_table.strip()))
+
+
+def _reserved_attributes() -> set[str]:
+    """The hidden attributes the library declares itself, which a singleton reference may not take."""
+    definitions = (SINGLETON_DEFINITION, *JOB_METADATA_DEFINITION, PROV_DEFINITION)
+    return {definition.split("=", 1)[0].strip() for definition in definitions}
+
+
 def _singleton_reference_attribute(table_name: str) -> str:
     """
     The hidden attribute that stores a reference to the singleton table ``table_name``.
@@ -666,6 +679,7 @@ def _compile_singleton_reference(
     line: str,
     ref,
     *,
+    is_projection: bool,
     in_key: bool,
     is_nullable: bool,
     is_unique: bool,
@@ -692,31 +706,34 @@ def _compile_singleton_reference(
     in the primary key, a nullable or unique reference, a projection, and a
     second reference to the same table.
     """
-    from .table import FreeTable
 
     database, table_name = adapter.split_full_table_name(ref.support[0])
     parent = ".".join(to_camel_case(name) for name in table_name.lstrip("#_").split("__"))
     prefix = f'Cannot declare "{line}": {parent} is a singleton table, whose primary key is empty.'
+    if is_nullable:
+        raise DataJointError(
+            f"{prefix} Every row of a table that references it references its one row, so the reference "
+            f"cannot be nullable. To model an optional dependency, declare a separate table, keyed by this one, "
+            f"that references {parent}, or decide in make() whether to use {parent}."
+        )
     if in_key:
         raise DataJointError(
             f"{prefix} A reference to it would add no attributes to the primary key, so it is declared "
             'among the secondary attributes, below the "---" separator.'
         )
-    table = FreeTable(ref.connection, ref.support[0])
-    if ref.heading.names != table.heading.names or any(ref.heading[n].original_name != n for n in ref.heading.names):
+    if is_projection:
         raise DataJointError(f'{prefix} A projection has nothing to rename. Write "-> {parent}".')
-    if is_nullable:
-        raise DataJointError(
-            f"{prefix} Every row of a table that references it references its one row, so the reference "
-            f"cannot be nullable. To model an optional dependency, declare a separate table, keyed by this one, "
-            f"that references {parent}, or decide in make() whether to use the settings."
-        )
     if is_unique:
         raise DataJointError(
             f"{prefix} A unique reference to it would allow this table one row. A table that holds at most "
             'one row is declared with an empty primary key: start its definition with "---".'
         )
     name = _singleton_reference_attribute(table_name)
+    if name in _reserved_attributes():
+        raise DataJointError(
+            f"{prefix} A reference to it would be stored in the hidden attribute {name}, which DataJoint "
+            f"reserves for its own use. Rename the table {parent} to reference it."
+        )
     if name in attributes:
         raise DataJointError(
             f"{prefix} A reference to it is stored in the hidden attribute {name}, which this definition already "

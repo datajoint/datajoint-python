@@ -978,6 +978,12 @@ class Table(QueryExpression):
                     duplicate = ""
 
                 command = "REPLACE" if replace else "INSERT"
+                if not field_list and self.adapter.backend == "postgresql":
+                    # PostgreSQL has no empty column list; a row of defaults is
+                    # inserted with DEFAULT VALUES, one statement per row.
+                    for _ in rows:
+                        self.connection.query(f"{command} INTO {self.from_clause()} DEFAULT VALUES{duplicate}")
+                    return
                 placeholders = ",".join("(" + ",".join(row["placeholders"]) + ")" for row in rows)
                 query = f"{command} INTO {self.from_clause()}{fields_clause} VALUES {placeholders}{duplicate}"
                 self.connection.query(

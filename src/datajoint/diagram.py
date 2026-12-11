@@ -1045,7 +1045,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                 restrictions.setdefault(child_node, []).append(child_item)
             else:
                 restrictions.setdefault(child_node, AndList()).append(child_item)
-            child_attrs = set(attr_map.values())
+            child_attrs = set(attr_map.keys())
 
         self._restriction_attrs.setdefault(child_node, set()).update(child_attrs)
 

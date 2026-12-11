@@ -197,6 +197,8 @@ def test_grandchildren_have_nothing_from_the_singleton(tables):
         ("run : int32\n---\n-> [unique] Settings", "empty primary key"),
         ("run : int32\n---\n-> Settings.proj()", "nothing to rename"),
         ("run : int32\n---\n-> Settings.proj(lvl='level')", "nothing to rename"),
+        ("run : int32\n---\n-> Settings.proj('level')", "nothing to rename"),
+        ("-> [nullable] Settings\nrun : int32", "cannot be nullable"),
     ],
 )
 def test_refused_references(schema_singleton_refs, tables, definition, message):
@@ -206,9 +208,40 @@ def test_refused_references(schema_singleton_refs, tables, definition, message):
     assert "refused" not in schema_singleton_refs.list_tables()
 
 
-def test_nullable_primary_reference_is_refused(schema_singleton_refs, tables):
-    with pytest.raises(dj.DataJointError, match="cannot be nullable"):
-        declare(schema_singleton_refs, tables, "Refused", "-> [nullable] Settings\nrun : int32")
+@pytest.mark.parametrize("parent", ["Singleton", "JobStartTime", "JobDuration", "JobVersion", "Prov"])
+@pytest.mark.parametrize("tier", [dj.Entry, dj.Compute])
+def test_reserved_attribute_names_are_refused(schema_singleton_refs, parent, tier):
+    # A reference to a singleton table named Singleton would be stored in `_singleton`,
+    # the hidden key of a table with an empty primary key; JobStartTime in the job
+    # metadata column `_job_start_time`; and so on.
+    singleton = type(parent, (dj.Lookup,), {"definition": "---\nvalue : int32"})
+    schema_singleton_refs(singleton, context={})
+    definition = "---\n-> Parent\nv : int32" if tier is dj.Entry else "-> Parent\n---\nv : int32"
+    context = {"Parent": singleton}
+    if tier is dj.Compute:
+        source = type("Source", (dj.Lookup,), {"definition": "s : int32"})
+        schema_singleton_refs(source, context={})
+        context["Source"] = source
+        definition = "-> Source\n---\n-> Parent\nv : int32"
+    child = type("Child", (tier,), {"definition": definition})
+    with pytest.raises(dj.DataJointError, match="reserves for its own use"):
+        schema_singleton_refs(child, context=context)
+    assert "child" not in schema_singleton_refs.list_tables()
+    assert "__child" not in schema_singleton_refs.list_tables()
+
+
+def test_singleton_child_with_only_a_reference(schema_singleton_refs, tables):
+    # A table whose only attribute is the reference gets its row from defaults alone.
+    Settings = tables["Settings"]
+    Flag = declare(schema_singleton_refs, tables, "Flag", "---\n-> Settings")
+    Settings.insert1({"level": 1})
+    Flag.insert1({})
+    Flag.insert1({}, skip_duplicates=True)
+    assert len(Flag()) == 1
+    with pytest.raises(dj.errors.DuplicateError):
+        Flag.insert1({})
+    (Settings & "level = 1").delete(prompt=False)
+    assert len(Flag()) == 0
 
 
 def test_two_singleton_tables_with_one_name_are_refused(schema_singleton_refs, tables):
