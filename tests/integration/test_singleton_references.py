@@ -80,7 +80,7 @@ def declare_tables(schema):
         """
 
     @schema
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Subject
         -> Settings
@@ -93,7 +93,7 @@ def declare_tables(schema):
             self.insert1({**key, "score": key["subject"] * level})
 
     @schema
-    class Summary(dj.Computed):
+    class Summary(dj.Compute):
         definition = """
         -> Settings
         ---
@@ -148,7 +148,7 @@ def declare_tables(schema):
         """
 
     @schema
-    class Score(dj.Computed):
+    class Score(dj.Compute):
         definition = """
         -> Result
         ---
