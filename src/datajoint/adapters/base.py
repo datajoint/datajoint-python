@@ -269,9 +269,82 @@ class DatabaseAdapter(ABC):
         Returns
         -------
         str
-            Backend name: 'mysql' or 'postgresql'.
+            Backend name: 'mysql', 'postgresql', or 'duckdb'.
         """
         ...
+
+    @property
+    def connects_to_server(self) -> bool:
+        """
+        Whether the backend is a database server reached with credentials.
+
+        True for MySQL and PostgreSQL. False for the in-memory backend, whose
+        database lives in the process: it takes no host, user, or password, and
+        a closed connection cannot be reopened.
+
+        Returns
+        -------
+        bool
+            True for server backends.
+        """
+        return True
+
+    @property
+    def records_foreign_keys(self) -> bool:
+        """
+        Whether DataJoint records and checks foreign keys itself.
+
+        False for MySQL and PostgreSQL, which declare and enforce them. True for
+        the in-memory backend, whose engine cannot serve foreign keys across
+        schemas or cascading deletes: DataJoint keeps the foreign keys in a
+        hidden table and checks them on insert, update, delete, and drop (see
+        ``datajoint.foreign_key_catalog``).
+
+        Returns
+        -------
+        bool
+            False for server backends.
+        """
+        return False
+
+    def validate_schema_name(self, schema_name: str) -> None:
+        """
+        Raise if the backend cannot hold a schema of this name.
+
+        Parameters
+        ----------
+        schema_name : str
+            Name of the schema to activate.
+
+        Raises
+        ------
+        DataJointError
+            If the name is reserved by the backend. The servers reserve none.
+        """
+
+    def adapt_insert_value(self, attr: Any, value: Any) -> Any:
+        """
+        Adjust a value to insert where the backend would store it differently from
+        the servers, or accept a value they refuse.
+
+        Parameters
+        ----------
+        attr : Attribute
+            The attribute inserted into.
+        value : Any
+            The value, not None.
+
+        Returns
+        -------
+        Any
+            The value to insert. The servers take every value as given.
+
+        Raises
+        ------
+        DataJointError
+            If the value is refused.
+        """
+        return value
 
     @abstractmethod
     def get_cursor(self, connection: Any, as_dict: bool = False) -> Any:
@@ -644,6 +717,22 @@ class DatabaseAdapter(ABC):
         """
         ...
 
+    def add_column_clause(self, column_sql: str) -> str:
+        """
+        The ALTER TABLE clause that adds a column.
+
+        Parameters
+        ----------
+        column_sql : str
+            The compiled column declaration (``format_column_definition``).
+
+        Returns
+        -------
+        str
+            ``ADD COLUMN`` followed by the declaration.
+        """
+        return f"ADD COLUMN {column_sql}"
+
     @abstractmethod
     def add_comment_sql(
         self,
@@ -810,6 +899,50 @@ class DatabaseAdapter(ABC):
         ...
 
     @property
+    def supports_savepoints(self) -> bool:
+        """
+        Whether the backend has ``SAVEPOINT``, used to undo a refused replacing insert inside a transaction.
+
+        Without savepoints, a refused statement must abort the open transaction,
+        as DuckDB's does, so that nothing of it can be committed.
+        """
+        return True
+
+    @property
+    def copies_replace_source(self) -> bool:
+        """
+        Whether ``insert(query, replace=True)`` copies the query's rows to a session-private table.
+
+        Otherwise the rows are fetched to the client and written back, which
+        needs no privilege beyond reading and writing the table.
+        """
+        return True
+
+    def replace_source_table(self, schema_name: str) -> str:
+        """
+        Quoted name of the session-private table holding the rows of ``insert(query, replace=True)``.
+
+        A replacing insert deletes the rows it replaces before inserting, so rows
+        taken from a query are first copied here: the query may read the very
+        rows that are deleted. This default names a table in PostgreSQL's
+        session schema ``pg_temp``.
+
+        Parameters
+        ----------
+        schema_name : str
+            Schema of the table inserted into.
+        """
+        return f"pg_temp.{self.quote_identifier('_dj_replace_source')}"
+
+    def create_temporary_table_sql(self, name: str, select_sql: str) -> str:
+        """SQL creating the session-private table ``name`` from the rows of ``select_sql``."""
+        return f"CREATE TEMPORARY TABLE {name} AS {select_sql}"
+
+    def drop_temporary_table_sql(self, name: str) -> str:
+        """SQL dropping the session-private table ``name`` if it exists."""
+        return f"DROP TABLE IF EXISTS {name}"
+
+    @property
     def supports_inline_indexes(self) -> bool:
         """
         Whether this backend supports inline INDEX in CREATE TABLE.
@@ -830,7 +963,9 @@ class DatabaseAdapter(ABC):
         clearing the pending list as it reads.
 
         Backends that spell column types inline (MySQL) have none. PostgreSQL
-        overrides this to emit CREATE TYPE for enums registered while parsing.
+        overrides this to emit CREATE TYPE for enums registered while parsing,
+        and DuckDB to emit CREATE SEQUENCE for ``auto_increment`` columns: the
+        name is historical, and the hook covers any object a column needs.
 
         Parameters
         ----------
@@ -858,6 +993,10 @@ class DatabaseAdapter(ABC):
             True for MySQL, False for PostgreSQL.
         """
         return True  # Default for MySQL, override in PostgreSQL
+
+    #: Whether ``Table.alter()`` can change a declared table. The in-memory
+    #: backend refuses it: its schemas are revised by declaring them again.
+    supports_alter = True
 
     @property
     def supports_transactional_ddl(self) -> bool:

@@ -47,19 +47,21 @@ class Instance:
 
     Parameters
     ----------
-    host : str
-        Database hostname.
-    user : str
-        Database username.
-    password : str
-        Database password.
+    host : str, optional
+        Database hostname. Required for a server backend.
+    user : str, optional
+        Database username. Required for a server backend.
+    password : str, optional
+        Database password. Required for a server backend.
     port : int, optional
         Database port. Defaults to 3306 for MySQL, 5432 for PostgreSQL.
     use_tls : bool or dict, optional
         TLS configuration. Default from ``database.use_tls`` in this
         instance's config.
     backend : str, optional
-        Database backend: ``"mysql"`` or ``"postgresql"``. Default from config.
+        Database backend: ``"mysql"``, ``"postgresql"``, or ``"duckdb"``.
+        Default from config. With ``"duckdb"``, the instance opens its own
+        in-memory database and takes no host, user, password, port, or use_tls.
     **kwargs : Any
         Additional config overrides applied to this instance's config.
 
@@ -75,16 +77,18 @@ class Instance:
     >>> inst = dj.Instance(host="localhost", user="root", password="secret")
     >>> inst.config.safemode = False
     >>> schema = inst.Schema("my_schema")
+
+    >>> memory = dj.Instance(backend="duckdb")  # a private in-memory database
     """
 
     def __init__(
         self,
-        host: str,
-        user: str,
-        password: str,
+        host: str | None = None,
+        user: str | None = None,
+        password: str | None = None,
         port: int | None = None,
         use_tls: bool | dict | None = None,
-        backend: Literal["mysql", "postgresql"] | None = None,
+        backend: Literal["mysql", "postgresql", "duckdb"] | None = None,
         **kwargs: Any,
     ) -> None:
         # Create fresh config with defaults loaded from env/file
@@ -94,7 +98,7 @@ class Instance:
         if backend is not None:
             self.config.database.backend = backend
             # Re-derive port default since _create_config resolved it before backend was set
-            if port is None and "database__port" not in kwargs:
+            if port is None and "database__port" not in kwargs and backend != "duckdb":
                 self.config.database.port = 5432 if backend == "postgresql" else 3306
 
         # Apply any config overrides from kwargs
@@ -109,8 +113,8 @@ class Instance:
                     obj = getattr(obj, part)
                 setattr(obj, parts[-1], value)
 
-        # Determine port
-        if port is None:
+        # Determine port (an in-memory database has none)
+        if port is None and self.config.database.backend != "duckdb":
             port = self.config.database.port
 
         # Create connection with this instance's config and backend
@@ -230,7 +234,10 @@ def _get_singleton_connection() -> Connection:
 
     _check_thread_safe()
 
-    if _singleton_connection is None:
+    if _singleton_connection is None and _global_config.database.backend == "duckdb":
+        # An in-memory database takes no credentials
+        _singleton_connection = Connection(backend="duckdb", config_override=_global_config)
+    elif _singleton_connection is None:
         from .errors import DataJointError
 
         host = _global_config.database.host

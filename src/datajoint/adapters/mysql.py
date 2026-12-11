@@ -833,6 +833,14 @@ class MySQLAdapter(DatabaseAdapter):
         quoted_pk = self.quote_identifier(primary_key[0])
         return f" ON DUPLICATE KEY UPDATE {quoted_pk}={full_table_name}.{quoted_pk}"
 
+    @property
+    def copies_replace_source(self) -> bool:
+        """
+        No: creating a temporary table needs the ``CREATE TEMPORARY TABLES``
+        privilege, which accounts granted only data manipulation lack.
+        """
+        return False
+
     # =========================================================================
     # Introspection
     # =========================================================================

@@ -152,6 +152,11 @@ class TestMySQLAdapter:
         assert "INSERT INTO" in sql
         assert "ON DUPLICATE KEY UPDATE" in sql
 
+    def test_replace_source_not_copied(self, adapter):
+        """A replacing insert from a query fetches the rows, needing no temporary-table privilege."""
+        assert not adapter.copies_replace_source
+        assert adapter.supports_savepoints
+
     def test_update_sql(self, adapter):
         """Test UPDATE statement."""
         sql = adapter.update_sql("users", ["name"], ["id"])
@@ -311,6 +316,15 @@ class TestPostgreSQLAdapter:
         # Skip if psycopg2 not installed
         pytest.importorskip("psycopg2")
         return PostgreSQLAdapter()
+
+    def test_replace_source_table(self, adapter):
+        """A replacing insert from a query copies the rows to a table in the session schema."""
+        name = adapter.replace_source_table("lab")
+        assert name == 'pg_temp."_dj_replace_source"'
+        assert adapter.create_temporary_table_sql(name, "SELECT 1") == f"CREATE TEMPORARY TABLE {name} AS SELECT 1"
+        assert adapter.drop_temporary_table_sql(name) == f"DROP TABLE IF EXISTS {name}"
+        assert adapter.supports_savepoints
+        assert adapter.copies_replace_source
 
     def test_default_port(self, adapter):
         """Test PostgreSQL default port is 5432."""

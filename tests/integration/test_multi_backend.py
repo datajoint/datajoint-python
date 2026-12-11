@@ -170,6 +170,7 @@ def test_table_comments(connection_by_backend, backend, prefix):
 
 
 @pytest.mark.backend_agnostic
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 def test_alter_adds_enum_attribute(connection_by_backend, backend, prefix):
     """Altering a table to add an enum attribute works on both backends.
 
@@ -226,3 +227,254 @@ def test_alter_adds_enum_attribute(connection_by_backend, backend, prefix):
     assert "note" in Subject().heading.names
 
     schema.drop()
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace(connection_by_backend, backend, prefix):
+    """insert(replace=True) replaces rows with the same primary key on every backend."""
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_replace", connection=connection_by_backend)
+
+    @schema
+    class Probe(dj.Entry):
+        definition = """
+        probe_id : int32
+        ---
+        label : varchar(16)
+        gain = 7 : int32
+        unique index(label)
+        """
+
+    @schema
+    class Tag(dj.Lookup):
+        definition = """
+        tag : varchar(8)
+        """
+
+    try:
+        Probe.insert([dict(probe_id=1, label="a", gain=1), dict(probe_id=2, label="b", gain=2)])
+        Probe.insert1(dict(probe_id=1, label="c", gain=3), replace=True)
+        assert (Probe & "probe_id = 1").fetch1("label", "gain") == ("c", 3)
+        # An attribute the insert leaves out takes its default
+        Probe.insert1(dict(probe_id=1, label="d"), replace=True)
+        assert (Probe & "probe_id = 1").fetch1("label", "gain") == ("d", 7)
+        # A new primary key is inserted
+        Probe.insert1(dict(probe_id=3, label="e"), replace=True)
+        assert len(Probe()) == 3
+        # Rows from a query
+        Probe.insert(Probe.proj(label="concat(label, 'x')", gain="gain + 1"), replace=True)
+        assert sorted(Probe.to_arrays("label").tolist()) == ["bx", "dx", "ex"]
+        # A table with only primary key attributes
+        Tag.insert1(dict(tag="x"))
+        Tag.insert1(dict(tag="x"), replace=True)
+        assert len(Tag()) == 1
+    finally:
+        schema.drop(prompt=False)
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace_and_skip_without_declared_key(connection_by_backend, backend, prefix):
+    """A table that declares no primary key holds one row, which replace=True and skip_duplicates=True respect."""
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_singleton", connection=connection_by_backend)
+
+    @schema
+    class Setting(dj.Lookup):
+        definition = """
+        ---
+        value : int32
+        """
+
+    try:
+        Setting.insert1(dict(value=3))
+        Setting.insert1(dict(value=5), skip_duplicates=True)
+        assert Setting.to_dicts() == [dict(value=3)]
+        Setting.insert1(dict(value=5), replace=True)
+        assert Setting.to_dicts() == [dict(value=5)]
+    finally:
+        schema.drop(prompt=False)
+
+
+def _replace_schema(connection, backend, prefix, name):
+    """Probe (unique label) and Session, which refers to Probe."""
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_{name}", connection=connection)
+
+    @schema
+    class Probe(dj.Entry):
+        definition = """
+        probe_id : int32
+        ---
+        label : varchar(16)
+        gain = 7 : int32
+        unique index(label)
+        """
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        -> Probe
+        session : int32
+        """
+
+    return schema, Probe, Session
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace_refuses_a_referenced_row(connection_by_backend, backend, prefix):
+    """Replacing a row that other rows refer to raises IntegrityError on every backend, and writes nothing."""
+    schema, Probe, Session = _replace_schema(connection_by_backend, backend, prefix, "replace_ref")
+    try:
+        Probe.insert([dict(probe_id=1, label="a"), dict(probe_id=2, label="b")])
+        Session.insert1(dict(probe_id=1, session=1))
+        with pytest.raises(dj.errors.IntegrityError):
+            Probe.insert1(dict(probe_id=1, label="c"), replace=True)
+        # The whole call is refused, including the row nothing refers to
+        with pytest.raises(dj.errors.IntegrityError):
+            Probe.insert([dict(probe_id=2, label="d"), dict(probe_id=1, label="c")], replace=True)
+        with pytest.raises(dj.errors.IntegrityError):
+            Probe.insert(Probe.proj(label="concat(label, 'x')", gain="gain + 1"), replace=True)
+        assert Probe.to_dicts(order_by="probe_id") == [
+            dict(probe_id=1, label="a", gain=7),
+            dict(probe_id=2, label="b", gain=7),
+        ]
+        assert len(Session()) == 1
+        # Inside a transaction the refused replace leaves the transaction usable
+        with connection_by_backend.transaction:
+            with pytest.raises(dj.errors.IntegrityError):
+                Probe.insert1(dict(probe_id=1, label="c"), replace=True)
+            Probe.insert1(dict(probe_id=2, label="e"), replace=True)
+        assert Probe.to_dicts(order_by="probe_id") == [
+            dict(probe_id=1, label="a", gain=7),
+            dict(probe_id=2, label="e", gain=7),
+        ]
+        # A row of the referring table is itself replaced
+        Session.insert1(dict(probe_id=1, session=1), replace=True)
+        assert len(Session()) == 1
+    finally:
+        schema.drop(prompt=False)
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace_refuses_a_repeated_key(connection_by_backend, backend, prefix):
+    """
+    The same primary key twice in one replacing insert (DuplicateError), or a key
+    left out (DataJointError), is refused before anything is written.
+    """
+    schema, Probe, _ = _replace_schema(connection_by_backend, backend, prefix, "replace_twice")
+    try:
+        Probe.insert1(dict(probe_id=1, label="a"))
+        with pytest.raises(dj.errors.DuplicateError, match="more than once"):
+            Probe.insert([dict(probe_id=1, label="b"), dict(probe_id=1, label="c")], replace=True)
+        with pytest.raises(dj.errors.DuplicateError, match="more than once"):
+            Probe.insert([dict(probe_id=2, label="b"), dict(probe_id=2, label="c")], replace=True)
+        with pytest.raises(dj.DataJointError, match="probe_id"):
+            Probe.insert1(dict(label="b"), replace=True)
+        assert Probe.to_dicts() == [dict(probe_id=1, label="a", gain=7)]
+    finally:
+        schema.drop(prompt=False)
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace_refuses_a_unique_index_match(connection_by_backend, backend, prefix):
+    """A new row matching a different row on a unique index raises DuplicateError; no row is deleted."""
+    schema, Probe, _ = _replace_schema(connection_by_backend, backend, prefix, "replace_unique")
+    try:
+        Probe.insert([dict(probe_id=1, label="a", gain=1), dict(probe_id=2, label="b", gain=2)])
+        expected = [dict(probe_id=1, label="a", gain=1), dict(probe_id=2, label="b", gain=2)]
+        with pytest.raises(dj.errors.DuplicateError):
+            Probe.insert1(dict(probe_id=1, label="b"), replace=True)
+        with pytest.raises(dj.errors.DuplicateError):
+            Probe.insert1(dict(probe_id=3, label="a"), replace=True)
+        with pytest.raises(dj.errors.DuplicateError):
+            Probe.insert((Probe & "probe_id = 1").proj(label="'b'", gain="gain + 0"), replace=True)
+        assert Probe.to_dicts(order_by="probe_id") == expected
+        # The row keeps its own unique value when it is overwritten
+        Probe.insert1(dict(probe_id=1, label="a", gain=5), replace=True)
+        expected[0]["gain"] = 5
+        assert Probe.to_dicts(order_by="probe_id") == expected
+        # Two rows may trade unique values in one call: each overwrites only its own row
+        Probe.insert([dict(probe_id=1, label="b"), dict(probe_id=2, label="a")], replace=True)
+        assert Probe.to_dicts(order_by="probe_id") == [
+            dict(probe_id=1, label="b", gain=7),
+            dict(probe_id=2, label="a", gain=7),
+        ]
+        # Inside a transaction the refusal undoes the delete that preceded it
+        try:
+            with connection_by_backend.transaction:
+                with pytest.raises(dj.errors.DuplicateError):
+                    Probe.insert1(dict(probe_id=1, label="a"), replace=True)
+                if backend != "duckdb":  # the in-memory backend aborts the transaction instead
+                    assert len(Probe & "probe_id = 1") == 1
+                raise RuntimeError("roll back")
+        except RuntimeError:
+            pass
+        assert Probe.to_dicts(order_by="probe_id") == [
+            dict(probe_id=1, label="b", gain=7),
+            dict(probe_id=2, label="a", gain=7),
+        ]
+    finally:
+        schema.drop(prompt=False)
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace_resets_job_metadata(connection_by_backend, backend, prefix):
+    """An overwritten row's hidden _job_* attributes take their defaults, like every attribute left out."""
+    original = dj.config.jobs.add_job_metadata
+    dj.config.jobs.add_job_metadata = True
+    connection_by_backend._config.jobs.add_job_metadata = True
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_replace_jobs", connection=connection_by_backend)
+    try:
+
+        @schema
+        class Source(dj.Lookup):
+            definition = """
+            source_id : int32
+            """
+            contents = [dict(source_id=1)]
+
+        @schema
+        class Result(dj.Compute):
+            definition = """
+            -> Source
+            ---
+            value : int32
+            """
+
+            def make(self, key):
+                self.insert1(dict(key, value=1))
+
+        Result.populate()
+        assert "_job_start_time" in Result.heading._attributes
+        assert (Result & "_job_start_time IS NOT NULL").to_dicts() == [dict(source_id=1, value=1)]
+        Result.insert1(dict(source_id=1, value=2), replace=True, allow_direct_insert=True)
+        assert Result.to_dicts() == [dict(source_id=1, value=2)]
+        assert len(Result & "_job_start_time IS NULL") == 1
+    finally:
+        dj.config.jobs.add_job_metadata = original
+        connection_by_backend._config.jobs.add_job_metadata = original
+        schema.drop(prompt=False)
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace_single_precision_key(connection_by_backend, backend, prefix):
+    """A row keyed on a float32 attribute is overwritten, from rows and from a query."""
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_replace_float", connection=connection_by_backend)
+    try:
+
+        @schema
+        class Reading(dj.Entry):
+            definition = """
+            level : float32
+            ---
+            value : int32
+            """
+
+        Reading.insert([dict(level=0.1, value=1), dict(level=0.7, value=1)])
+        Reading.insert1(dict(level=0.1, value=2), replace=True)
+        assert len(Reading()) == 2
+        assert (Reading & "value = 2").fetch1("level") == pytest.approx(0.1)
+        # The same key given twice, written differently, is still the same key
+        with pytest.raises(dj.errors.DuplicateError, match="more than once"):
+            Reading.insert([dict(level=0.1, value=3), dict(level=0.10000000149, value=4)], replace=True)
+        Reading.insert(Reading.proj(value="value + 10"), replace=True)
+        assert sorted(row["value"] for row in Reading.to_dicts()) == [11, 12]
+    finally:
+        schema.drop(prompt=False)

@@ -202,10 +202,12 @@ def test_string_restriction_with_backend_literals(item, backend):
 NUMERIC_JSON_TYPES = {
     "mysql": ["unsigned", "signed", "decimal(4, 1)", "double", "float"],
     "postgresql": ["integer", "int", "bigint", "numeric(10,2)", "double precision", "real", "unsigned", "double"],
+    "duckdb": ["integer", "bigint", "unsigned", "signed", "decimal(4, 1)", "double", "real", "float"],
 }
 TEXT_JSON_TYPES = {
     "mysql": ["char(20)", "char(20) character set utf8mb4"],
     "postgresql": ["text", "varchar(32)", "character varying(32)"],
+    "duckdb": ["text", "varchar(32)", "char(20)"],
 }
 
 
@@ -221,6 +223,8 @@ def test_json_types_in_restriction_and_projection(item, backend):
 
 
 def test_json_type_in_index_declaration(connection_by_backend, backend, prefix):
+    if backend == "duckdb":
+        pytest.skip("DuckDB cannot index an expression that calls a function, such as a JSON path")
     schema = dj.Schema(f"{prefix}_restriction_values_index_{backend}", connection=connection_by_backend)
     numeric, text = NUMERIC_JSON_TYPES[backend][0], TEXT_JSON_TYPES[backend][0]
     try:
@@ -389,6 +393,8 @@ def test_update1_with_quoted_values(item_with_tags, backend):
 
 @pytest.fixture
 def shift(connection_by_backend, backend, prefix):
+    if backend == "duckdb":
+        pytest.skip("DuckDB's TIME takes no precision, and the fixture declares the native time(6)")
     schema = dj.Schema(f"{prefix}_restriction_values_time_{backend}", connection=connection_by_backend)
 
     @schema

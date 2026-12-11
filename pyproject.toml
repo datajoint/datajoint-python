@@ -71,6 +71,7 @@ keywords = [
     "relational-model",
     "mysql",
     "postgresql",
+    "duckdb",
 ]
 # https://pypi.org/classifiers/
 classifiers = [
@@ -111,6 +112,7 @@ test = [
   "ipython",
   "graphviz",
   "testcontainers[mysql,postgres]>=4.0",
+  "duckdb>=2.0.0",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
 ]
@@ -121,6 +123,8 @@ gcs = ["gcsfs>=2023.1.0"]
 azure = ["adlfs>=2023.1.0"]
 # psycopg2-binary 2.9.5 is the first release with Python 3.11 wheels.
 postgres = ["psycopg2-binary>=2.9.5"]
+# In-memory backend. duckdb 2.0 requires Python 3.11, as datajoint does.
+duckdb = ["duckdb>=2.0.0"]
 polars = ["polars>=0.20.0"]
 arrow = ["pyarrow>=14.0.0"]
 viz = ["matplotlib", "ipython"]
@@ -134,6 +138,7 @@ test = [
   "s3fs>=2023.1.0",
   "testcontainers[mysql,postgres]>=4.0",
   "psycopg2-binary>=2.9.5",
+  "duckdb>=2.0.0",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
 ]
@@ -264,6 +269,8 @@ markers = [
     "requires_s3: marks tests as requiring S3-compatible object storage (deselect with '-m \"not requires_s3\"')",
     "mysql: marks tests that run on MySQL backend (select with '-m mysql')",
     "postgresql: marks tests that run on PostgreSQL backend (select with '-m postgresql')",
+    "duckdb: marks tests that run on the in-memory DuckDB backend (select with '-m duckdb')",
+    "requires_server(reason): marks backend-parameterized tests that need a database server; skipped on duckdb",
     "backend_agnostic: marks tests that should pass on all backends (auto-marked for parameterized tests)",
 ]
 

@@ -192,6 +192,11 @@ def test_unsigned_annotation(Device, backend, annotation):
     if backend == "mysql":
         assert row.proj(v=f"s.neg:{annotation}").fetch1("v") is None
         assert row.proj(v=f"s.u64:{annotation}").fetch1("v") == 2**64 - 1
+    elif backend == "duckdb":
+        # 64-bit unsigned, as on MySQL; a negative value fails the cast instead of giving NULL
+        assert row.proj(v=f"s.u64:{annotation}").fetch1("v") == 2**64 - 1
+        with pytest.raises(Exception, match="(?i)convert"):
+            row.proj(v=f"s.neg:{annotation}").fetch1("v")
     else:
         import psycopg2.errors
 
@@ -272,7 +277,7 @@ def test_restrict_by_string_annotation(Device):
 
 
 def test_string_annotation_collation(Device, backend):
-    collation = "utf8mb4_0900_ai_ci" if backend == "mysql" else "ucs_basic"
+    collation = {"mysql": "utf8mb4_0900_ai_ci", "duckdb": "nocase"}.get(backend, "ucs_basic")
     rows = Device.proj(v=f"s.vendor:char(16) collate {collation}").to_dicts(order_by="name")
     assert [row["v"] for row in rows] == ["Acme", "Other", "64"]
 
