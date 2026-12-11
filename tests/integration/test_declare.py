@@ -518,8 +518,8 @@ class TestSingletonTables:
         # _singleton is hidden, implementation detail
 
 
-def test_reference_to_a_table_without_a_primary_key_is_refused(connection_by_backend, db_creds_by_backend):
-    """A table without a declared primary key cannot be referenced, on every backend."""
+def test_reference_to_a_singleton_table_inherits_its_hidden_key(connection_by_backend, db_creds_by_backend):
+    """A reference to a singleton table inherits its hidden key, on every backend."""
     schema = dj.Schema(f"djtest_singleton_ref_{db_creds_by_backend['backend']}", connection=connection_by_backend)
     try:
 
@@ -530,16 +530,23 @@ def test_reference_to_a_table_without_a_primary_key_is_refused(connection_by_bac
             level : int32
             """
 
-        for definition in ("-> Settings\nrun : int32", "run : int32\n---\n-> [nullable] Settings"):
-            run = type("Run", (dj.Entry,), {"definition": definition})
-            with pytest.raises(dj.DataJointError, match="declares no primary key") as error:
-                schema(run, context={"Settings": Settings})
-            message = str(error.value)
-            assert "#settings" in message
-            assert "  " not in message
-        assert "run" not in schema.list_tables()
+        run = type("Run", (dj.Entry,), {"definition": "-> Settings\nrun : int32"})
+        schema(run, context={"Settings": Settings})
+        run.heading.attributes  # load the heading  # noqa: B018
+        assert run.heading.primary_key == ["run"]
+        assert run.heading._attributes["_singleton"].in_key
+        assert Settings.full_table_name in run.parents()
 
-        # A part of a master without a declared primary key names the master's table, not "master".
+        # A nullable reference is refused: an insert could not set the hidden key.
+        loose = type("Loose", (dj.Entry,), {"definition": "run : int32\n---\n-> [nullable] Settings"})
+        with pytest.raises(dj.DataJointError, match="cannot be nullable") as error:
+            schema(loose, context={"Settings": Settings})
+        message = str(error.value)
+        assert "#settings" in message
+        assert "  " not in message
+        assert "loose" not in schema.list_tables()
+
+        # A part of a singleton master inherits the master's hidden key.
         class Single(dj.Lookup):
             definition = """
             ---
@@ -552,10 +559,10 @@ def test_reference_to_a_table_without_a_primary_key_is_refused(connection_by_bac
                 item : int32
                 """
 
-        with pytest.raises(dj.DataJointError, match="declares no primary key") as error:
-            schema(Single, context={})
-        assert "#single" in str(error.value)
-        assert "#single__item" not in schema.list_tables()
+        schema(Single, context={})
+        Single.insert1({"value": 1})
+        Single.Item.insert1({"item": 1})
+        assert Single.Item.to_dicts() == [{"item": 1}]
     finally:
         schema.drop(prompt=False)
 
