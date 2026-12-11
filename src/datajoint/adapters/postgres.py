@@ -430,7 +430,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
         with a backslash is written as an ``E'...'`` literal with each backslash
         doubled. That form reads the same whether or not
         ``standard_conforming_strings`` is on, so the stored comment is the
-        declared text under either setting.
+        declared text under either setting. A percent sign is doubled, because
+        ``Connection.query`` always formats the statement with its arguments and
+        would read a lone ``%`` as a placeholder.
 
         Parameters
         ----------
@@ -450,8 +452,8 @@ class PostgreSQLAdapter(DatabaseAdapter):
         "E'a\\\\\\\\b'"
         """
         if "\\" not in comment:
-            return self.quote_string(comment)
-        escaped = comment.replace("\\", "\\\\").replace("'", "''")
+            return self.quote_string(comment).replace("%", "%%")
+        escaped = comment.replace("\\", "\\\\").replace("'", "''").replace("%", "%%")
         return f"E'{escaped}'"
 
     def get_master_table_name(self, part_table: str) -> str | None:
