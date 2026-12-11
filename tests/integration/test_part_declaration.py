@@ -834,3 +834,214 @@ def test_two_argument_override_on_a_part_keeps_the_part_rules(schema_by_backend)
                     super()._declare_check(primary_key, fk_attribute_map)
 
     assert calls == ["Link"]
+
+
+# --- chains that leave the master's key behind -------------------------------------
+
+
+def _chain_schema(schema):
+    """
+    Session; Segment holds the session among its secondary attributes; Mark, Label and Tag hold no session_id.
+
+    Mark references Segment in its primary key, Label among its secondary
+    attributes, and Tag references Label: each reaches its session by joining
+    along the chain, not by reading session_id from its own rows.
+    """
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Mark(dj.Part):
+            definition = """
+            -> Session.Segment
+            mark_id : int32
+            ---
+            mark : float64
+            """
+
+        class Label(dj.Part):
+            definition = """
+            label_id : int32
+            ---
+            -> Session.Segment
+            """
+
+        class Tag(dj.Part):
+            definition = """
+            -> Session.Label
+            tag : varchar(8)
+            """
+
+    @schema
+    class Summary(dj.Compute):
+        definition = """
+        -> Session.Mark
+        ---
+        n_labels : int32
+        """
+
+        def make(self, key):
+            labels = self.upstream[Session.Label, key]
+            self.insert1(dict(key, n_labels=len(labels)))
+
+    Session.insert([(1,), (2,)])
+    Session.Segment.insert([(10, 1), (11, 1), (20, 2)])
+    Session.Mark.insert([(10, 1, 0.5), (11, 1, 0.6), (20, 1, 0.7)])
+    Session.Label.insert([(100, 10), (101, 11), (200, 20)])
+    Session.Tag.insert([(100, "a"), (101, "b"), (200, "c")])
+    return Session, Summary
+
+
+def test_chain_without_master_key_is_a_member(schema_by_backend):
+    """Parts that hold no attribute of the master's key belong to its group through the chain."""
+    from datajoint.expand import TraversalSchema
+
+    Session, _ = _chain_schema(schema_by_backend)
+    for part in (Session.Mark, Session.Label, Session.Tag):
+        assert "session_id" not in part.heading.names
+    graph = Session.connection.dependencies
+    graph.load()
+    members = TraversalSchema.from_graph(graph)
+    assert set(members.members(Session.full_table_name)) == {
+        Session.full_table_name,
+        Session.Segment.full_table_name,
+        Session.Mark.full_table_name,
+        Session.Label.full_table_name,
+        Session.Tag.full_table_name,
+    }
+    assert members.anchor[Session.Tag.full_table_name][0] == Session.Label.full_table_name
+    assert members.anchor[Session.Label.full_table_name][0] == Session.Segment.full_table_name
+    assert members.anchor[Session.Mark.full_table_name][0] == Session.Segment.full_table_name
+
+
+def test_chain_without_master_key_cascade_and_part_integrity(schema_by_backend):
+    """Cascade, the lift to the master, and the three part_integrity modes follow the chain."""
+    Session, Summary = _chain_schema(schema_by_backend)
+    tables = [Session, Session.Segment, Session.Mark, Session.Label, Session.Tag]
+    instance_1 = {"Session": 1, "Segment": 2, "Mark": 2, "Label": 2, "Tag": 2}
+    instance_2 = {"Session": 1, "Segment": 1, "Mark": 1, "Label": 1, "Tag": 1}
+
+    # down from the master: the rows of its parts, through the chain
+    assert _counts((Session & {"session_id": 1}).cascade(), tables) == instance_1
+    assert _counts((Session & {"session_id": 2}).cascade(part_integrity="enforce"), tables) == instance_2
+    assert _rows((Session & {"session_id": 1}).cascade(), Session.Tag) == [(100, "a"), (101, "b")]
+
+    # a part row as the seed is lifted along the chain to its master: the whole instance
+    assert _counts((Session.Tag & {"tag": "c"}).cascade(), tables) == instance_2
+    assert _counts((Session.Mark & {"segment_id": 11}).cascade(), tables) == instance_1
+    assert _counts((Session.Label & {"label_id": 200}).cascade(), tables) == instance_2
+
+    # "enforce" refuses a delete that would split an instance; "ignore" follows foreign keys alone
+    with pytest.raises(DataJointError, match=r"1 master row\(s\) would be kept"):
+        (Session.Tag & {"tag": "a"}).cascade(part_integrity="enforce")
+    with pytest.raises(DataJointError, match=r"1 master row\(s\) would be kept"):
+        (Session.Tag & {"tag": "a"}).delete(prompt=False, part_integrity="enforce")
+    assert _counts((Session.Label & {"label_id": 100}).cascade(part_integrity="ignore"), tables) == {
+        "Session": 0,
+        "Segment": 0,
+        "Mark": 0,
+        "Label": 1,
+        "Tag": 1,
+    }
+
+    # up from a part row: its own instance, reached along the chain
+    d = (Session.Tag & {"tag": "c"}).trace()
+    assert _rows(d, Session) == [(2,)]
+    assert _rows(d, Session.Segment) == [(20,)]
+    assert _rows(d, Session.Mark) == [(20, 1)]
+    d = (Session.Tag & {"tag": "a"}).trace(part_integrity="ignore")
+    assert _rows(d, Session) == [(1,)]
+    assert _rows(d, Session.Segment) == [(10,)]
+    assert _rows(d, Session.Mark) == []
+    with pytest.raises(DataJointError, match="without all of their part rows"):
+        (Session.Tag & {"tag": "a"}).trace(part_integrity="enforce")
+
+    # self.upstream reads the referenced instance along the chain
+    Summary.populate()
+    assert sorted(Summary.to_arrays("n_labels").tolist()) == [1, 2, 2]
+    upstream = Summary().upstream
+    key = {"segment_id": 20, "mark_id": 1}
+    assert sorted(r["session_id"] for r in upstream[Session, key].to_dicts()) == [2]
+    assert sorted(r["label_id"] for r in upstream[Session.Label, key].to_dicts()) == [200]
+    assert sorted(r["tag"] for r in upstream[Session.Tag, key].to_dicts()) == ["c"]
+
+    # deletes remove what the previews count: from a part, from the master, and with "ignore"
+    tables.append(Summary)
+    assert _deleted(Session.Label & {"label_id": 101}, tables, "ignore") == {
+        "Session": 0,
+        "Segment": 0,
+        "Mark": 0,
+        "Label": 1,
+        "Tag": 1,
+        "Summary": 0,
+    }
+    assert _deleted(Session.Tag & {"tag": "c"}, tables) == dict(instance_2, Summary=1)
+    assert _deleted(Session & {"session_id": 1}, tables, "enforce") == {
+        "Session": 1,
+        "Segment": 2,
+        "Mark": 2,
+        "Label": 1,
+        "Tag": 1,
+        "Summary": 2,
+    }
+    assert all(len(t()) == 0 for t in tables)
+
+
+def test_chain_without_master_key_in_a_computed_group(schema_by_backend):
+    """make() fills parts that reach the master along the chain; a delete removes whole instances."""
+    schema = schema_by_backend
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+    @schema
+    class Sorting(dj.Compute):
+        definition = """
+        -> Session
+        """
+
+        class Unit(dj.Part):
+            definition = """
+            unit_id : int32
+            ---
+            -> master
+            """
+
+        class Spike(dj.Part):
+            definition = """
+            -> Sorting.Unit
+            spike : int32
+            """
+
+        def make(self, key):
+            self.insert1(key)
+            units = [dict(key, unit_id=10 * key["session_id"] + i) for i in range(2)]
+            self.Unit.insert(units)
+            self.Spike.insert(dict(unit_id=u["unit_id"], spike=s) for u in units for s in range(3))
+
+    Session.insert([(1,), (2,)])
+    Sorting.populate()
+    assert len(Sorting()) == 2 and len(Sorting.Unit()) == 4 and len(Sorting.Spike()) == 12
+    tables = [Session, Sorting, Sorting.Unit, Sorting.Spike]
+    assert _deleted(Sorting.Spike & {"unit_id": 21, "spike": 0}, tables) == {
+        "Session": 0,
+        "Sorting": 1,
+        "Unit": 2,
+        "Spike": 6,
+    }
+    assert Sorting.keys() == [{"session_id": 1}]
+    Sorting.populate()
+    assert len(Sorting.Spike & (Sorting.Unit & {"session_id": 2})) == 6
