@@ -168,7 +168,12 @@ class Table(QueryExpression):
                 "Class names must be in CamelCase, starting with a capital letter."
             )
         sql, _external_stores, primary_key, fk_attribute_map, pre_ddl, post_ddl = declare(
-            self.full_table_name, self.definition, context, self.connection.adapter, config=self.connection._config
+            self.full_table_name,
+            self.definition,
+            context,
+            self.connection.adapter,
+            config=self.connection._config,
+            enforce_primary_key_defaults=not self.is_declared,
         )
 
         # Call declaration hook for validation (subclasses like AutoPopulate can override)
@@ -306,6 +311,7 @@ class Table(QueryExpression):
                 context,
                 self.connection.adapter,
                 config=self.connection._config,
+                enforce_primary_key_defaults=False,
             )
             self._populate_lineage(primary_key, fk_attribute_map)
         except Exception as exc:  # noqa: BLE001 — defensive; see docstring
