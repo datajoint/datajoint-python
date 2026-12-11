@@ -643,7 +643,7 @@ def _is_autopopulated_table(table_name: str) -> bool:
 
 def add_job_metadata_columns(target, dry_run: bool = True) -> dict:
     """
-    Add hidden job metadata columns to existing Computed/Imported tables.
+    Add hidden job metadata columns to existing Ingest and Compute tables.
 
     This migration utility adds the hidden columns (_job_start_time, _job_duration,
     _job_version) to tables that were created before config.jobs.add_job_metadata
@@ -652,8 +652,8 @@ def add_job_metadata_columns(target, dry_run: bool = True) -> dict:
     Parameters
     ----------
     target : Table or Schema
-        Either a table class/instance (dj.Computed or dj.Imported) or
-        a Schema object. If a Schema, all Computed/Imported tables in
+        Either a table class/instance (dj.Ingest or dj.Compute) or
+        a Schema object. If a Schema, all Ingest and Compute tables in
         the schema will be processed.
     dry_run : bool, optional
         If True, only preview changes without applying. Default True.
@@ -674,7 +674,7 @@ def add_job_metadata_columns(target, dry_run: bool = True) -> dict:
     >>> from datajoint.migrate import add_job_metadata_columns
     >>>
     >>> # Preview migration for a single table
-    >>> result = add_job_metadata_columns(MyComputedTable, dry_run=True)
+    >>> result = add_job_metadata_columns(Analysis, dry_run=True)
     >>> print(f"Would add {result['columns_added']} columns")
     >>>
     >>> # Apply migration to all tables in a schema
@@ -683,7 +683,7 @@ def add_job_metadata_columns(target, dry_run: bool = True) -> dict:
 
     Notes
     -----
-    - Only Computed and Imported tables are modified (not Manual, Lookup, or Part)
+    - Only Ingest and Compute tables are modified (not Entry, Lookup, or Part)
     - Existing rows will have NULL values for _job_start_time and _job_duration
     - Future populate() calls will fill in metadata for new rows
     - This does NOT retroactively populate metadata for existing rows
