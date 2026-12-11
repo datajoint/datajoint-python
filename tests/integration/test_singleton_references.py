@@ -116,6 +116,48 @@ def declare_tables(schema):
             item : int32
             """
 
+    # Tables below a reference to a singleton table inherit its hidden key too.
+    @schema
+    class Trial(dj.Entry):
+        definition = """
+        -> Run
+        trial : int32
+        """
+
+    @schema
+    class RunNote(dj.Entry):
+        definition = """
+        note_id : int32
+        ---
+        -> Run
+        """
+
+    @schema
+    class RunCopy(dj.Entry):
+        definition = """
+        -> Run.proj(source_run="run")
+        copy : int32
+        """
+
+    @schema
+    class ItemNote(dj.Entry):
+        definition = """
+        -> Single.Item
+        ---
+        text : varchar(32)
+        """
+
+    @schema
+    class Score(dj.Computed):
+        definition = """
+        -> Result
+        ---
+        doubled : float64
+        """
+
+        def make(self, key):
+            self.insert1({**key, "doubled": 2 * (Result & key).fetch1("score")})
+
     return dict(
         Settings=Settings(),
         Mode=Mode(),
@@ -127,6 +169,11 @@ def declare_tables(schema):
         Result=Result(),
         Summary=Summary(),
         Single=Single(),
+        Trial=Trial(),
+        RunNote=RunNote(),
+        RunCopy=RunCopy(),
+        ItemNote=ItemNote(),
+        Score=Score(),
     )
 
 
@@ -370,3 +417,126 @@ def test_renaming_the_hidden_key_is_refused(schema_singleton_refs, tables):
     renamed = type("Renamed", (dj.Entry,), {"definition": "-> Settings.proj(cfg='_singleton')\nrun : int32"})
     with pytest.raises(dj.DataJointError, match="_singleton"):
         schema_singleton_refs(renamed, context={"Settings": type(Settings)})
+
+
+def declared_key(table):
+    """The primary key as declared, hidden attributes included."""
+    return [name for name, attr in all_attributes(table).items() if attr.in_key]
+
+
+def test_grandchildren_inherit_the_hidden_key(tables):
+    Trial, RunNote, RunCopy, ItemNote = (tables[n] for n in ("Trial", "RunNote", "RunCopy", "ItemNote"))
+    assert declared_key(Trial) == ["_singleton", "run", "trial"]
+    assert Trial.heading.primary_key == ["run", "trial"]
+    assert declared_key(RunNote) == ["note_id"]
+    assert not all_attributes(RunNote)["_singleton"].in_key
+    assert declared_key(RunCopy) == ["_singleton", "source_run", "copy"]
+    assert declared_key(ItemNote) == ["_singleton", "item"]
+    assert tables["Run"].full_table_name in Trial.parents()
+    assert tables["Run"].full_table_name in RunCopy.parents()
+
+
+def test_grandchildren_insert_fetch_and_join(tables):
+    Settings, Run, Trial, RunNote, RunCopy = (tables[n] for n in ("Settings", "Run", "Trial", "RunNote", "RunCopy"))
+    Single, ItemNote = tables["Single"], tables["ItemNote"]
+    Settings.insert1({"level": 3})
+    Run.insert([{"run": 1}, {"run": 2}])
+    Trial.insert([{"run": 1, "trial": 1}, {"run": 1, "trial": 2}, {"run": 2, "trial": 1}])
+    RunNote.insert1({"note_id": 1, "run": 2})
+    RunCopy.insert1({"source_run": 1, "copy": 1})
+    Single.insert1({"value": 1})
+    Single.Item.insert1({"item": 4})
+    ItemNote.insert1({"item": 4, "text": "x"})
+    with pytest.raises(dj.errors.IntegrityError):
+        Trial.insert1({"run": 3, "trial": 1})
+    with pytest.raises(dj.errors.IntegrityError):
+        ItemNote.insert1({"item": 5, "text": "y"})
+    assert Trial.to_dicts(order_by=("run", "trial"))[0] == {"run": 1, "trial": 1}
+    assert RunNote.fetch1() == {"note_id": 1, "run": 2}
+    assert ItemNote.fetch1() == {"item": 4, "text": "x"}
+    assert len(Trial * Run) == 3
+    assert len(Run & Trial) == 2 and len(Run - RunNote) == 1
+    assert len(Trial & (Run & "run = 2")) == 1
+    assert (RunCopy * Run.proj(source_run="run")).fetch1("copy") == 1
+    Trial.insert1({"run": 2, "trial": 1}, skip_duplicates=True)
+    assert len(Trial) == 3
+
+
+def test_grandchildren_describe_and_alter(tables):
+    Settings, Run, Trial, RunNote, RunCopy = (tables[n] for n in ("Settings", "Run", "Trial", "RunNote", "RunCopy"))
+    context = dict(Run=type(Run), Settings=type(Settings))
+    assert Trial.describe(context=context).split("\n")[:2] == [
+        "-> Run",
+        "trial                : int32                        ",
+    ]
+    assert RunNote.describe(context=context).split("\n")[2] == "-> Run"
+    assert RunCopy.describe(context=context).split("\n")[0] == '-> Run.proj(source_run="run")'
+    Settings.insert1({"level": 3})
+    Run.insert1({"run": 1})
+    Trial.insert1({"run": 1, "trial": 1})
+    Trial.definition = """
+    -> Run
+    trial : int32
+    ---
+    quality = 0 : int32
+    """
+    Trial.alter(prompt=False, context=context)
+    assert Trial.to_dicts() == [{"run": 1, "trial": 1, "quality": 0}]
+    assert declared_key(Trial) == ["_singleton", "run", "trial"]
+
+
+def test_nullable_reference_to_a_grandparent_is_refused(schema_singleton_refs, tables):
+    Run = tables["Run"]
+    loose = type("LooseRun", (dj.Entry,), {"definition": "id : int32\n---\n-> [nullable] Run"})
+    with pytest.raises(dj.DataJointError, match="cannot be nullable") as error:
+        schema_singleton_refs(loose, context={"Run": type(Run)})
+    assert Run.full_table_name in str(error.value)
+    assert "loose_run" not in schema_singleton_refs.list_tables()
+
+
+def test_grandchildren_cascade_and_populate(tables):
+    Settings, Subject, Run, Trial, RunNote = (tables[n] for n in ("Settings", "Subject", "Run", "Trial", "RunNote"))
+    Result, Score = tables["Result"], tables["Score"]
+    Settings.insert1({"level": 3})
+    Subject.insert([{"subject": 1}, {"subject": 2}])
+    Run.insert([{"run": 1}, {"run": 2}])
+    Trial.insert([{"run": 1, "trial": 1}, {"run": 2, "trial": 1}])
+    RunNote.insert1({"note_id": 1, "run": 2})
+    Result.populate()
+    assert Score.progress() == (2, 2)
+    Score.populate(reserve_jobs=True)
+    assert Score.to_dicts(order_by="subject") == [{"subject": 1, "doubled": 6.0}, {"subject": 2, "doubled": 12.0}]
+    assert Score.progress() == (0, 2)
+
+    counts = dj.Diagram.cascade(Run & "run = 2").counts()
+    assert counts[Trial.full_table_name] == 1
+    assert counts[RunNote.full_table_name] == 1
+    (Run & "run = 2").delete(prompt=False)
+    assert Trial.to_dicts() == [{"run": 1, "trial": 1}] and len(RunNote) == 0
+
+    counts = dj.Diagram.cascade(Settings).counts()
+    assert counts[Trial.full_table_name] == 1
+    assert counts[Score.full_table_name] == 2
+    Settings.delete(prompt=False)
+    for table in (Run, Trial, Result, Score):
+        assert len(table) == 0
+
+
+def test_aggregation_by_a_singleton_table(tables):
+    Settings, Run, Pinned = tables["Settings"], tables["Run"], tables["Pinned"]
+    # No settings row: grouping by the empty singleton table gives no rows.
+    assert Settings.aggr(Run, n="count(run)").to_dicts() == []
+    assert len(Settings.aggr(Run, n="count(run)")) == 0
+    Settings.insert1({"level": 3})
+    assert Settings.aggr(Run, n="count(run)").to_dicts() == [{"n": 0}]
+    assert (Settings & "level = 4").aggr(Run, n="count(run)").to_dicts() == []
+    Run.insert([{"run": 1}, {"run": 2}])
+    assert Settings.aggr(Run, n="count(run)").to_dicts() == [{"n": 2}]
+    assert Settings.aggr(Run, n="count(run)", exclude_nonmatching=True).to_dicts() == [{"n": 2}]
+    assert (Settings.aggr(Run, n="count(run)") & "n > 1").to_dicts() == [{"n": 2}]
+    assert (Settings.aggr(Run, n="count(run)") & "n > 2").to_dicts() == []
+    assert Pinned.aggr(Run, n="count(run)", exclude_nonmatching=True).to_dicts() == []
+    Pinned.insert1({"value": 7})
+    assert Pinned.aggr(Run, n="count(run)").to_dicts() == [{"n": 2}]
+    # dj.U() still treats the whole input as one group, even an empty one.
+    assert dj.U().aggr(Run & "run > 5", n="count(*)").to_dicts() == [{"n": 0}]
