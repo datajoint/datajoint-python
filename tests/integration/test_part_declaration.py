@@ -1,12 +1,13 @@
 """
 Rules checked when a part table is declared.
 
-A part belongs to its master through a chain of required foreign keys; every
-foreign key inside a master-part group gives the part the same route to its master
-(its anchor and anchor attributes), so it stays inside one entity instance, except
-that a part referencing its master directly may also reference, under their own
-attribute names, other parts whose route gives a part as the anchor; and the graph of master-part groups stays
-acyclic. A declaration that breaks a rule is refused before the part is created.
+A part belongs to its master through a chain of required foreign keys, which may
+pass through parts that hold the master's key among their secondary attributes.
+Each entry of the master is independent of the others: every foreign key inside
+a master-part group gives the part the same route to its master (its anchor and
+anchor attributes), so it stays inside one entity instance; and the graph of
+master-part groups stays acyclic. A declaration that breaks a rule is refused
+before the part is created.
 """
 
 import time
@@ -217,7 +218,7 @@ def test_renamed_reference_to_sibling_is_refused(schema_by_backend):
 
 
 def test_renamed_reference_to_sibling_beside_master_is_refused(schema_by_backend):
-    """A direct reference to the master allows references to other parts under their own names only."""
+    """Beside a direct reference to the master, references to a part with the master's key as secondary are refused."""
     schema = schema_by_backend
     with pytest.raises(DataJointError, match="another part of its master") as excinfo:
 
@@ -243,8 +244,8 @@ def test_renamed_reference_to_sibling_beside_master_is_refused(schema_by_backend
                 """
 
     message = str(excinfo.value)
-    assert "next_segment" in message and "here session_id" in message
-    assert "references its master directly (-> master)" in message
+    assert "here session_id" in message and "independent" in message
+    assert "references its master directly" in message
     assert "session__pair" not in _tables(schema)
 
 
@@ -282,8 +283,15 @@ def test_sibling_with_master_anchor_beside_master_is_refused(schema_by_backend):
     assert "session__bad" not in _tables(schema)
 
 
-def _both_routes_schema(schema):
-    """Session.Score references both Session.Segment and its master directly."""
+def _both_routes_schema(schema, monkeypatch):
+    """
+    Session.Score references both Session.Segment and its master directly.
+
+    Such a part is refused when declared now (see
+    test_part_referencing_master_and_sibling_is_refused), so it is declared
+    without the part checks, as a part declared before DataJoint 2.4.
+    """
+    monkeypatch.setattr(dj.Part, "_declare_check", lambda self, primary_key, fk_attribute_map, foreign_keys=None: None)
 
     @schema
     class Rater(dj.Lookup):
@@ -314,6 +322,7 @@ def _both_routes_schema(schema):
             score : float64
             """
 
+    monkeypatch.undo()
     Session.insert([(1,), (2,), (3,)])
     Session.Segment.insert([(10, 1), (11, 1), (20, 2), (30, 3)])
     Session.Score.insert(
@@ -342,9 +351,14 @@ def _deleted(seed, tables, part_integrity="cascade"):
     return removed
 
 
-def test_part_referencing_master_and_sibling_is_accepted(schema_by_backend):
-    """A part may reference a sibling with its own primary key and its master directly; the master is its anchor."""
-    Rater, Session = _both_routes_schema(schema_by_backend)
+def test_older_part_referencing_master_and_sibling(schema_by_backend, monkeypatch):
+    """
+    An older part that references its master directly and a sibling with the master's key as secondary.
+
+    The master is its anchor; the reference to the sibling is off its route,
+    a step like a foreign key to a table outside the group.
+    """
+    Rater, Session = _both_routes_schema(schema_by_backend, monkeypatch)
     tables = [Rater, Session, Session.Segment, Session.Score]
     assert "session__score" in _tables(schema_by_backend)
 
@@ -404,11 +418,13 @@ def test_part_referencing_master_and_sibling_is_accepted(schema_by_backend):
     assert len(Session()) == 0 and len(Session.Segment()) == 0 and len(Session.Score()) == 0
 
 
-def test_part_naming_two_master_rows(schema_by_backend):
+def test_older_part_naming_two_master_rows(schema_by_backend, monkeypatch):
     """
     A score whose segment belongs to another session than the one it references directly.
 
-    The database accepts such rows: no check is made at run time. The
+    Such a part is refused when declared now, since its rows could refer to
+    another entry of the master; one declared before DataJoint 2.4 may have
+    them, and the database accepts such rows: no check is made at run time. The
     reference to the segment is off the score's route, so "enforce" reaches the
     score through it as a step and refuses to keep the score's own session;
     "ignore" deletes the score alone; "cascade" follows the route only, and the
@@ -416,6 +432,7 @@ def test_part_naming_two_master_rows(schema_by_backend):
     the reference off the route.
     """
     schema = schema_by_backend
+    monkeypatch.setattr(dj.Part, "_declare_check", lambda self, primary_key, fk_attribute_map, foreign_keys=None: None)
 
     @schema
     class Session(dj.Entry):
@@ -438,6 +455,7 @@ def test_part_naming_two_master_rows(schema_by_backend):
             score : float64
             """
 
+    monkeypatch.undo()
     Session.insert([(1,), (2,)])
     Session.Segment.insert([(10, 1), (20, 2)])
     Session.Score.insert([dict(segment_id=20, session_id=1, score=1.0), dict(segment_id=10, session_id=1, score=1.0)])
@@ -455,31 +473,45 @@ def test_part_naming_two_master_rows(schema_by_backend):
     assert Session.Score.keys() == [{"segment_id": 10, "session_id": 1}]
 
 
-def test_part_referencing_master_and_sibling_in_either_order_is_accepted(schema_by_backend):
-    """The direct reference to the master may come first or second in the definition."""
+@pytest.mark.parametrize("first", ["master", "sibling"])
+def test_part_referencing_master_and_sibling_is_refused(schema_by_backend, first):
+    """
+    A part may not reference its master directly and a part that holds the master's key as secondary.
+
+    Nothing would keep the sibling's session the same as the part's own: a
+    part row could refer to another entry of the master. The direct reference
+    may come first or second in the definition.
+    """
     schema = schema_by_backend
+    references = ["-> master", "-> Session.Segment"]
+    if first == "sibling":
+        references.reverse()
 
-    @schema
-    class Session(dj.Entry):
-        definition = """
-        session_id : int32
-        """
+    with pytest.raises(DataJointError, match="independent of the others") as excinfo:
 
-        class Segment(dj.Part):
+        @schema
+        class Session(dj.Entry):
             definition = """
-            segment_id : int32
-            ---
-            -> master
+            session_id : int32
             """
 
-        class Mark(dj.Part):
-            definition = """
-            -> master
-            -> Session.Segment
-            mark : int32
-            """
+            class Segment(dj.Part):
+                definition = """
+                segment_id : int32
+                ---
+                -> master
+                """
 
-    assert "session__mark" in _tables(schema)
+            class Mark(dj.Part):
+                definition = f"""
+                {references[0]}
+                {references[1]}
+                mark : int32
+                """
+
+    assert "session__segment" in str(excinfo.value)
+    assert "session__segment" in _tables(schema)
+    assert "session__mark" not in _tables(schema)
 
 
 def test_older_part_with_second_renamed_reference_to_master(schema_by_backend, monkeypatch):
@@ -1045,3 +1077,216 @@ def test_chain_without_master_key_in_a_computed_group(schema_by_backend):
     assert Sorting.keys() == [{"session_id": 1}]
     Sorting.populate()
     assert len(Sorting.Spike & (Sorting.Unit & {"session_id": 2})) == 6
+
+
+# --- independence of entity instances along chains ------------------------------------
+
+
+def _segment_master(schema):
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Mark(dj.Part):
+            definition = """
+            -> Session.Segment
+            mark_id : int32
+            """
+
+        class Label(dj.Part):
+            definition = """
+            label_id : int32
+            ---
+            -> Session.Segment
+            """
+
+    return Session
+
+
+def test_several_references_agreeing_on_a_part_anchor_are_accepted(schema_by_backend):
+    """Two references that both hold the segment's key in segment_id keep the part inside one entity."""
+    schema = schema_by_backend
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Mark(dj.Part):
+            definition = """
+            -> Session.Segment
+            mark_id : int32
+            """
+
+        class Label(dj.Part):
+            definition = """
+            label_id : int32
+            ---
+            -> Session.Segment
+            """
+
+        class Check(dj.Part):
+            definition = """
+            -> Session.Mark
+            -> Session.Segment
+            check_id : int32
+            """
+
+        class Note(dj.Part):
+            definition = """
+            -> Session.Label
+            note_id : int32
+            """
+
+    assert {"session__check", "session__note"} <= _tables(schema)
+    assert "session_id" not in Session.Check.heading.names
+
+
+def test_references_to_parts_on_different_chains_are_refused(schema_by_backend):
+    """
+    A part may not reference both a label and a segment: the label's segment may be another one.
+
+    Label holds segment_id among its secondary attributes, so nothing keeps it
+    equal to the part's own segment_id.
+    """
+    schema = schema_by_backend
+    _segment_master(schema)
+
+    with pytest.raises(DataJointError, match="independent of the others") as excinfo:
+
+        @schema
+        class Session(dj.Entry):
+            definition = """
+            session_id : int32
+            """
+
+            class Segment(dj.Part):
+                definition = """
+                segment_id : int32
+                ---
+                -> master
+                """
+
+            class Label(dj.Part):
+                definition = """
+                label_id : int32
+                ---
+                -> Session.Segment
+                """
+
+            class Link(dj.Part):
+                definition = """
+                -> Session.Label
+                -> Session.Segment
+                """
+
+    assert "session__segment" in str(excinfo.value)
+    assert "session__link" not in _tables(schema)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["-> Session.Label", "session_id : int32"],
+        ["-> Session.Label", "---", "-> Day"],
+        ["-> Session.Segment", "mark_id : int32", "---", "-> Day"],
+    ],
+    ids=["own-attribute", "outside-reference", "below-segment"],
+)
+def test_master_key_below_a_secondary_chain_is_refused(schema_by_backend, lines):
+    """A part that reaches its master through a part's secondary attributes may not hold the master's key itself."""
+    schema = schema_by_backend
+    _segment_master(schema)
+
+    @schema
+    class Day(dj.Lookup):
+        definition = """
+        session_id : int32   # a day number that shares the master's attribute name
+        """
+
+    body = "\n".join(lines)
+    with pytest.raises(DataJointError, match="cannot hold session_id") as excinfo:
+
+        @schema
+        class Session(dj.Entry):
+            definition = """
+            session_id : int32
+            """
+
+            class Segment(dj.Part):
+                definition = """
+                segment_id : int32
+                ---
+                -> master
+                """
+
+            class Label(dj.Part):
+                definition = """
+                label_id : int32
+                ---
+                -> Session.Segment
+                """
+
+            class Odd(dj.Part):
+                definition = body
+
+    assert "independent of the others" in str(excinfo.value)
+    assert "session__odd" not in _tables(schema)
+
+
+def test_master_key_carried_by_the_chain_is_accepted(schema_by_backend):
+    """
+    An attribute of the master's key that the part holds through its chain is accepted.
+
+    Segment holds subject_id in its primary key, and session_id among its
+    secondary attributes; Unit holds subject_id as one of the attributes that
+    name its segment, so it agrees with the segment's subject.
+    """
+    schema = schema_by_backend
+
+    @schema
+    class Subject(dj.Lookup):
+        definition = """
+        subject_id : int32
+        """
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        -> Subject
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            -> Subject
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Unit(dj.Part):
+            definition = """
+            -> Session.Segment
+            unit_id : int32
+            """
+
+    assert "session__unit" in _tables(schema)
+    assert "subject_id" in Session.Unit.heading.names and "session_id" not in Session.Unit.heading.names

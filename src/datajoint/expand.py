@@ -191,9 +191,11 @@ class TraversalSchema:
         them; later declarations are refused. A reference to another part
         whose route gives a part as the anchor, not the master, under that
         part's attribute names, from a part that also references its master
-        directly is not stray: the part's master is the one it names directly,
-        and that reference is off its route, a step like a foreign key to a
-        table outside the group.
+        directly is not stray either way: DataJoint 2.4 refuses it at
+        declaration too, since nothing keeps the other part's master row the
+        same, but in an older part it is read as off the route, a step like a
+        foreign key to a table outside the group, and the part's master is the
+        one it names directly.
     """
 
     def __init__(self, tables: Iterable[TableInfo], foreign_keys: Iterable[ForeignKey]) -> None:
@@ -311,10 +313,11 @@ class TraversalSchema:
 
     def _is_beside_direct(self, fk: ForeignKey) -> bool:
         """
-        True for a foreign key off the route that a part may declare beside a direct reference to its master.
+        True for a foreign key off the route that an older part holds beside a direct reference to its master.
 
         It references, under its attribute names, a sibling part whose route
-        gives a part as the anchor, not the master.
+        gives a part as the anchor, not the master. DataJoint 2.4 refuses such
+        a part at declaration; a traversal reads the foreign key as a step.
         """
         group = self.group_of[fk.child]
         if fk.child not in self._direct or fk.parent == group or fk.renamed:
@@ -326,8 +329,8 @@ class TraversalSchema:
         """
         True if the foreign key lies inside one group, on its child's route to the master: it costs no step.
 
-        A foreign key inside a group that is off the child's route, such as a
-        part's reference to a sibling part beside its direct reference to the
+        A foreign key inside a group that is off the child's route, such as an
+        older part's reference to a sibling part beside its direct reference to the
         master, is a step like a foreign key to a table outside the group.
         """
         group = self.group_of.get(fk.child)

@@ -228,23 +228,26 @@ class Part(UserTable, metaclass=PartMeta):
            keys: a foreign key that is not nullable to the master, or to another
            part of the same master that meets this rule, in the primary key or
            among the secondary attributes, possibly under renamed attributes.
-        2. Every foreign key of the part to its master or to another part of the
-           same master gives the part the same anchor and anchor attributes: the
-           member of the group whose key the part holds, and the attributes that
-           hold it. A foreign key to a member that holds its own anchor's key in
-           its primary key gives that member's anchor; a foreign key to a part
-           that holds its anchor's key among its secondary attributes gives that
-           part itself. The part then has one route to its master, and each such
-           foreign key connects rows of one entity instance: a part row cannot
-           reference another row of the master table, or a part row of another
-           instance. A part may reference any other part of its master, whatever
-           chain that part follows to the master. A part that references its
-           master directly (``-> master``) has the master as its anchor, and may
-           also reference, under their own attribute names, other parts whose
-           route gives a part as the anchor; a sibling whose route gives the
-           master is still held to the same anchor attributes. Such a part row
-           is meant to reference part rows of its own master row, which design
-           review confirms.
+           The chain may pass through a part that holds the master's key among
+           its secondary attributes; a part below it then holds no attribute of
+           the master's key and reaches its master by joining along the chain.
+        2. Each entry of the master is independent of the others, so a part may
+           not refer to another entry of its master, just as a table may not
+           reference itself. Every foreign key of the part to its master or to
+           another part of the same master gives the part the same anchor and
+           anchor attributes: the member of the group whose key the part holds,
+           and the attributes that hold it. A foreign key to a member that holds
+           its own anchor's key in its primary key gives that member's anchor; a
+           foreign key to a part that holds its anchor's key among its secondary
+           attributes gives that part itself. A part with one such foreign key
+           follows a single chain and is unrestricted. A part with several, to
+           the master or to other parts, holds them in the same attributes, so
+           the database keeps all of them in one entity: a part that references
+           its master directly (``-> master``) may not also reference a part
+           that holds the master's key among its secondary attributes, since
+           nothing would make that part's master row the same. For the same
+           reason, a part whose anchor is another part may hold an attribute of
+           the master's key only as one of its anchor attributes.
         3. The graph of master-part groups stays acyclic: a foreign key of the part
            to a table outside its group may not reach a table that depends on the
            master, with each master and its parts taken as one node.
@@ -314,16 +317,17 @@ class Part(UserTable, metaclass=PartMeta):
         def renamed(fk):
             return any(c != p for c, p in fk["attr_map"].items())
 
-        # A required, unrenamed foreign key to the master makes the master the part's anchor
-        direct = any(fk["parent"] == master and not fk["nullable"] and not renamed(fk) for fk in in_group)
+        principle = (
+            "Each entry of the master is independent of the others: a part row may refer only to rows of its own "
+            "entity, never to another entry of its master, just as a table may not reference itself."
+        )
+        expected = None
         if routes:
             # The route the other foreign keys must agree with: a required one, to the master if
             # there is one, unrenamed if there is one
             ranked = sorted(routes, key=lambda r: (r[0]["nullable"], r[0]["parent"] != master, renamed(r[0])))
             expected = ranked[0][1]
             for fk, route in routes:
-                if direct and fk["parent"] != master and not renamed(fk) and route is not None and route[0] != master:
-                    continue  # beside -> master, a part may reference a sibling whose route gives a part as anchor
                 if route != expected:
                     target = (
                         f"its master {master}"
@@ -332,13 +336,14 @@ class Part(UserTable, metaclass=PartMeta):
                     )
                     raise DataJointError(
                         f"Part {part} cannot reference {target} through `{fk['line']}`, which reaches the master "
-                        f"through {_describe_route(route, master)}: every foreign key of a part to its master or to the "
-                        f"master's other parts must reach the master by the same route, here "
-                        f"{_describe_route(expected, master)}. A part row may reference only rows of its own entity "
-                        f"instance. A part that references its master directly (-> master) may also reference, "
-                        f"under their own attribute names, the master's other parts that reach the master through a part "
-                        f"that holds the master's key among its secondary attributes. To relate a row of the master to "
-                        f"another row of the master table, declare the reference in a table downstream of the master."
+                        f"through {_describe_route(route, master)}. {principle} A part with several foreign keys to "
+                        f"its master and to the master's other parts must reach the master through the same "
+                        f"attributes in all of them, so that the database keeps them in one entity: here "
+                        f"{_describe_route(expected, master)}. A part that references its master directly "
+                        f"(-> master) cannot also reference a part that holds the master's key among its secondary "
+                        f"attributes: reference that part alone, which reaches the master along its chain. To relate "
+                        f"a row of the master to another row of the master table, declare the reference in a table "
+                        f"downstream of the master."
                     )
 
         # Rule 1: a chain of required foreign keys leads to the master.
@@ -353,6 +358,20 @@ class Part(UserTable, metaclass=PartMeta):
                 f"directly or through another part of the same master, in its primary key or among its secondary "
                 f"attributes. {found} Add `-> master` to its definition."
             )
+
+        # Rule 2, continued: below a part that holds the master's key among its secondary attributes,
+        # a part holds the master's key attributes only as its anchor attributes.
+        if expected is not None and expected[0] != master:
+            anchor_attributes = {c for c, _ in expected[1]}
+            held = (set(primary_key) | set(fk_attribute_map)) - anchor_attributes
+            if clash := [a for a in master_key if a in held]:
+                raise DataJointError(
+                    f"Part {part} cannot hold {', '.join(clash)}, an attribute of the primary key of its master "
+                    f"{master}: it reaches the master through {_describe_route(expected, master)}, a part that "
+                    f"holds the master's key among its secondary attributes, so its own "
+                    f"{', '.join(clash)} could name another entry of the master. {principle} Leave the attribute "
+                    f"out, or rename it; the part reaches its master along its chain."
+                )
 
         # Rule 3: the graph of master-part groups stays acyclic.
         if outside and (cycle := group_cycle(graph, part, outside)):
