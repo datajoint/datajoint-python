@@ -20,6 +20,7 @@ import pandas
 
 from .errors import DataJointError
 from .codecs import decode_attribute
+from .heading import _source_attribute
 from .preview import preview, repr_html
 
 logger = logging.getLogger(__name__.split(".")[0])
@@ -694,6 +695,11 @@ class QueryExpression:
         used.update(replicate_map.values())
         used.intersection_update(self.heading.names)
         need_subquery = isinstance(self, Union) or any(self.heading[name].attribute_expression is not None for name in used)
+        if not need_subquery and isinstance(self, Aggregation) and self._projected:
+            # A computation on a kept attribute of a finished aggregation applies to its
+            # one value per group, so it is computed outside the GROUP BY.
+            computed = set(q for v in compute_map.values() for q in extract_column_names(v, backend))
+            need_subquery = bool(computed & self._any_value)
         if not need_subquery and self.restriction:
             # need a subquery if the restriction applies to attributes that have been renamed
             need_subquery = any(name in self.restriction_attributes for name in self.heading.new_attributes)
@@ -759,6 +765,13 @@ class QueryExpression:
         added with ``proj``. To keep or remove the rows of ``self`` that have a match, use
         a restriction instead: ``self & group`` or ``self - group``.
 
+        A computation that uses an attribute of ``self`` outside the primary key must wrap
+        it in ``ANY_VALUE(...)``, which states that it has one value per group. PostgreSQL
+        requires this; MySQL accepts it too.
+
+        To order the result with ``dj.Top``, order by the name of a computed attribute, not
+        by its expression: ``order_by="n DESC"``, not ``order_by="count(session_idx) DESC"``.
+
         Examples
         --------
         Count sessions per subject (keeps all subjects; 0 for a subject with no sessions)::
@@ -772,6 +785,20 @@ class QueryExpression:
         One-to-one: 1 if the subject has a ``SubjectNote`` row, else 0::
 
             Subject.aggr(SubjectNote.proj(present="1"), n="count(present)")
+
+        Use an attribute of ``self`` in a computation (``* 1.0`` gives a fractional ratio on
+        every backend, and ``NULLIF`` gives NULL for a subject with no sessions instead of a
+        division by zero)::
+
+            per_subject = Subject.aggr(Session, n_sessions="count(session_idx)")
+            per_subject.aggr(
+                Trial,
+                n_trials_per_session="count(trial_idx) * 1.0 / NULLIF(ANY_VALUE(n_sessions), 0)",
+            )
+
+        The five subjects with the most sessions::
+
+            Subject.aggr(Session, n="count(session_idx)") & dj.Top(5, order_by="n DESC")
         """
         if Ellipsis in attributes:
             # expand ellipsis to include only attributes from the left table
@@ -779,7 +806,9 @@ class QueryExpression:
             attributes.discard(Ellipsis)
             attributes.update(self.heading.secondary_attributes)
         keep_all_rows = not exclude_nonmatching
-        return Aggregation.create(self, group=group, keep_all_rows=keep_all_rows).proj(*attributes, **named_attributes)
+        result = Aggregation.create(self, group=group, keep_all_rows=keep_all_rows).proj(*attributes, **named_attributes)
+        result._projected = True
+        return result
 
     aggregate = aggr  # alias for aggr
 
@@ -1427,6 +1456,14 @@ class Aggregation(QueryExpression):
     """
 
     _left_restrict = None  # the pre-GROUP BY conditions for the WHERE clause
+    # Attributes of the grouping operand that are not in GROUP BY. Each has one value
+    # per group, and the SELECT states this with ANY_VALUE(...). PostgreSQL infers it
+    # only for the columns of a table grouped by its primary key, not for the columns
+    # of a subquery (#1809).
+    _any_value = frozenset()
+    # True once aggr() has applied its projection. A later projection that computes on
+    # a kept attribute then needs a subquery (see QueryExpression.proj).
+    _projected = False
     _subquery_alias_count = count()
 
     @classmethod
@@ -1476,6 +1513,14 @@ class Aggregation(QueryExpression):
         result._keyed = join._built_from_keyed_tables()
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
+        # Source names, so that an attribute that the grouping operand renamed without a
+        # subquery is matched by the name that as_sql selects.
+        grouped = set(result._grouping_attributes)
+        result._any_value = frozenset(
+            _source_attribute(join.heading[name].attribute_expression, name)
+            for name in groupby.heading.names
+            if name not in grouped
+        ) - {None}
 
         return result
 
@@ -1505,7 +1550,7 @@ class Aggregation(QueryExpression):
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
         from_ = self.from_clause(fields)
-        fields = self.heading.as_sql(fields or self.heading.names, adapter=adapter)
+        fields = self.heading.as_sql(fields or self.heading.names, adapter=adapter, any_value=self._any_value)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
@@ -1519,7 +1564,10 @@ class Aggregation(QueryExpression):
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
-        if adapter.backend == "postgresql" and self.restriction:
+        # dj.Top uses the same wrapper, so that its ORDER BY, like the WHERE, refers to the
+        # selected attributes: an expression on a kept attribute would otherwise name the
+        # ungrouped input column.
+        if adapter.backend == "postgresql" and (self.restriction or self._top is not None):
             # Generate inner query without HAVING
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",
@@ -1530,7 +1578,8 @@ class Aggregation(QueryExpression):
             )
             # Wrap in subquery with WHERE for the HAVING conditions
             subquery_alias = adapter.quote_identifier(f"_aggr{next(self._subquery_alias_count)}")
-            return f"SELECT * FROM ({inner_sql}) AS {subquery_alias} WHERE ({conditions}){self.sorting_clauses()}"
+            where = f" WHERE ({conditions})" if self.restriction else ""
+            return f"SELECT * FROM ({inner_sql}) AS {subquery_alias}{where}{self.sorting_clauses()}"
         else:
             # MySQL path: use HAVING directly, which MySQL also accepts without GROUP BY
             return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(

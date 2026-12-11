@@ -733,7 +733,7 @@ def dj():
 def adapter(monkeypatch, dj):
     """Mock adapter returned by get_adapter for every Connection, with database.use_tls unset."""
     adapter = mock.Mock(name="adapter")
-    adapter.backend = "postgresql"  # skips the MySQL server-version query
+    adapter.backend = "mock"  # skips the server-version queries of MySQL and PostgreSQL
     adapter.get_connection_id.return_value = 1
     monkeypatch.setattr(importlib.import_module("datajoint.connection"), "get_adapter", lambda backend: adapter)
     with dj.config.override(database__use_tls=None):  # DJ_USE_TLS must not change the None cases
