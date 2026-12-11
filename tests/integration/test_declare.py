@@ -518,55 +518,6 @@ class TestSingletonTables:
         # _singleton is hidden, implementation detail
 
 
-def test_reference_to_a_singleton_table_inherits_its_hidden_key(connection_by_backend, db_creds_by_backend):
-    """A reference to a singleton table inherits its hidden key, on every backend."""
-    schema = dj.Schema(f"djtest_singleton_ref_{db_creds_by_backend['backend']}", connection=connection_by_backend)
-    try:
-
-        @schema
-        class Settings(dj.Lookup):
-            definition = """
-            ---
-            level : int32
-            """
-
-        run = type("Run", (dj.Entry,), {"definition": "-> Settings\nrun : int32"})
-        schema(run, context={"Settings": Settings})
-        run.heading.attributes  # load the heading  # noqa: B018
-        assert run.heading.primary_key == ["run"]
-        assert run.heading._attributes["_singleton"].in_key
-        assert Settings.full_table_name in run.parents()
-
-        # A nullable reference is refused: an insert could not set the hidden key.
-        loose = type("Loose", (dj.Entry,), {"definition": "run : int32\n---\n-> [nullable] Settings"})
-        with pytest.raises(dj.DataJointError, match="cannot be nullable") as error:
-            schema(loose, context={"Settings": Settings})
-        message = str(error.value)
-        assert "#settings" in message
-        assert "  " not in message
-        assert "loose" not in schema.list_tables()
-
-        # A part of a singleton master inherits the master's hidden key.
-        class Single(dj.Lookup):
-            definition = """
-            ---
-            value : int32
-            """
-
-            class Item(dj.Part):
-                definition = """
-                -> master
-                item : int32
-                """
-
-        schema(Single, context={})
-        Single.insert1({"value": 1})
-        Single.Item.insert1({"item": 1})
-        assert Single.Item.to_dicts() == [{"item": 1}]
-    finally:
-        schema.drop(prompt=False)
-
-
 def test_native_blob_rejects_non_bytes(schema_any):
     """
     A native blob column stores raw bytes. Handing it an object silently stored

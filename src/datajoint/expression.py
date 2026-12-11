@@ -30,7 +30,7 @@ def _select_list(heading, fields, adapter) -> str:
     The SELECT list for ``fields``.
 
     An expression without attributes, such as the projection of a singleton
-    table onto its (hidden) primary key, selects the constant 1: MySQL rejects
+    table onto its empty primary key, selects the constant 1: MySQL rejects
     an empty SELECT list. Rows are read by attribute name, so the constant is
     never returned.
     """
@@ -1392,9 +1392,8 @@ class Aggregation(QueryExpression):
     """
 
     _left_restrict = None  # the pre-GROUP BY conditions for the WHERE clause
-    # True when grouping by a table without visible key attributes (a singleton
-    # table or a table whose key is only references to one): the result then has
-    # a row only when the input does, unlike ``dj.U().aggr(...)``.
+    # True when grouping by a table whose primary key is empty (a singleton table):
+    # the result then has a row only when the input does, unlike ``dj.U().aggr(...)``.
     _drop_empty_group = False
     _subquery_alias_count = count()
 

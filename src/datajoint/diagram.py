@@ -1031,10 +1031,8 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                 restrictions.setdefault(child_node, AndList()).extend(parent_restr)
             child_attrs = set(parent_attrs)
         elif aliased:
-            # Rule 2: aliased FK — project with renaming. The hidden `_singleton`
-            # inherited from a singleton table is never renamed, cannot be named in
-            # a projection, and needs no matching: there is one parent row.
-            child_item = parent_ft.proj(**{fk: pk for fk, pk in attr_map.items() if not fk.startswith("_")})
+            # Rule 2: aliased FK — project with renaming
+            child_item = parent_ft.proj(**{fk: pk for fk, pk in attr_map.items()})
             if mode == "cascade":
                 restrictions.setdefault(child_node, []).append(child_item)
             else:
@@ -1101,8 +1099,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             parent_attrs = set(child_attrs)
         elif aliased:
             # Backward Rule 2: reverse rename
-            # (the hidden `_singleton` is left out, as in the forward rule)
-            parent_item = child_ft.proj(**{pk: fk for fk, pk in attr_map.items() if not fk.startswith("_")})
+            parent_item = child_ft.proj(**{pk: fk for fk, pk in attr_map.items()})
             if mode == "cascade":
                 restrictions.setdefault(parent_node, []).append(parent_item)
             else:
@@ -1115,9 +1112,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             # ``proj()`` already returns the PK. For non-primary FKs this
             # explicitly carries the FK columns into the projection so the
             # subsequent restriction on the parent joins on the right columns.
-            # A reference to a singleton table carries only the hidden
-            # `_singleton`, which a projection cannot name and which needs no
-            # matching: the parent has one row.
+            # A part of a singleton master references it through a hidden attribute,
+            # which a projection cannot name and which needs no matching: the
+            # master's one row is selected when any selected part row references it.
             parent_item = child_ft.proj(*(name for name in attr_map if not name.startswith("_")))
             if mode == "cascade":
                 restrictions.setdefault(parent_node, []).append(parent_item)

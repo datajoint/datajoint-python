@@ -212,7 +212,9 @@ class Dependencies(nx.MultiDiGraph):
             props = dict(
                 primary=set(fk["attr_map"]) <= set(pks[fk["referencing_table"]]),
                 attr_map=fk["attr_map"],
-                aliased=any(k != v for k, v in fk["attr_map"].items()),
+                # A reference to a singleton table, stored in a hidden attribute named
+                # after it (``_settings`` -> ``_singleton``), renames nothing visible.
+                aliased=any(k != v for k, v in fk["attr_map"].items() if not k.startswith("_")),
                 multi=set(fk["attr_map"]) != set(pks[fk["referencing_table"]]),
             )
             self.add_edge(
