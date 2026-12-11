@@ -257,8 +257,11 @@ def test_two_singleton_tables_with_one_name_are_refused(schema_singleton_refs, t
 
 def test_part_of_a_singleton_master(schema_singleton_refs, tables):
     Single = tables["Single"]
-    # The master-part rule puts `-> master` in the part's primary key; for a
-    # singleton master that is refused like any primary reference to a singleton.
+    # A part reaches its master through a chain of required foreign keys, in its
+    # primary key or among its secondary attributes, so a part of a singleton
+    # master is an ordinary part: a required `-> master` below `---` and a primary
+    # key of its own. `-> master` above `---` is refused like any primary
+    # reference to a singleton table.
     with pytest.raises(dj.DataJointError, match="below the"):
 
         @schema_singleton_refs
