@@ -171,7 +171,7 @@ def test_running_out_of_memory_names_the_setting(safemode_off):
             schema = dj.Schema("tight", connection=connection)
 
             @schema
-            class Wide(dj.Manual):
+            class Wide(dj.Entry):
                 definition = """
                 k : int32
                 ---
@@ -536,7 +536,7 @@ def test_replace_on_a_table_with_a_unique_index(conn, safemode_off):
     schema = dj.Schema("probes", connection=conn)
 
     @schema
-    class Probe(dj.Manual):
+    class Probe(dj.Entry):
         definition = """
         probe_id : int32
         ---

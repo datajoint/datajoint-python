@@ -235,7 +235,7 @@ def test_insert_replace(connection_by_backend, backend, prefix):
     schema = dj.Schema(f"{prefix}_multi_backend_{backend}_replace", connection=connection_by_backend)
 
     @schema
-    class Probe(dj.Manual):
+    class Probe(dj.Entry):
         definition = """
         probe_id : int32
         ---
@@ -298,7 +298,7 @@ def _replace_schema(connection, backend, prefix, name):
     schema = dj.Schema(f"{prefix}_multi_backend_{backend}_{name}", connection=connection)
 
     @schema
-    class Probe(dj.Manual):
+    class Probe(dj.Entry):
         definition = """
         probe_id : int32
         ---
@@ -308,7 +308,7 @@ def _replace_schema(connection, backend, prefix, name):
         """
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         -> Probe
         session : int32
@@ -431,7 +431,7 @@ def test_insert_replace_resets_job_metadata(connection_by_backend, backend, pref
             contents = [dict(source_id=1)]
 
         @schema
-        class Result(dj.Computed):
+        class Result(dj.Compute):
             definition = """
             -> Source
             ---
@@ -460,7 +460,7 @@ def test_insert_replace_single_precision_key(connection_by_backend, backend, pre
     try:
 
         @schema
-        class Reading(dj.Manual):
+        class Reading(dj.Entry):
             definition = """
             level : float32
             ---

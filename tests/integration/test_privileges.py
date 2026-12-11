@@ -119,7 +119,7 @@ def test_replace_from_query_with_data_privileges_only(connection_root, db_creds_
     owner = dj.Schema(database, connection=connection_root)
 
     @owner
-    class Counter(dj.Manual):
+    class Counter(dj.Entry):
         definition = """
         counter_id : int32
         ---
