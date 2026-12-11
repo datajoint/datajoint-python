@@ -2053,11 +2053,11 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         """
         theme_name = self._connection._config.display.diagram_theme
         if theme_name == "auto":
-            svg = self.make_dot(theme="light").create_svg().decode()
+            svg = self.make_dot(theme="light").create_svg(encoding="utf-8").decode("utf-8")
             # Insert the adaptive style block right after the opening <svg ...>.
             insert_at = svg.find(">", svg.find("<svg")) + 1
             return svg[:insert_at] + "\n" + _adaptive_style_block() + svg[insert_at:]
-        return self.make_dot().create_svg().decode()
+        return self.make_dot().create_svg(encoding="utf-8").decode("utf-8")
 
     def make_svg(self):
         from IPython.display import SVG
@@ -2065,7 +2065,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         return SVG(self.svg_string())
 
     def make_png(self):
-        return io.BytesIO(self.make_dot().create_png())
+        return io.BytesIO(self.make_dot().create_png(encoding="utf-8"))
 
     def make_image(self):
         if plot_active:
@@ -2313,10 +2313,10 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             with open(filename, "wb") as f:
                 f.write(self.make_png().getbuffer().tobytes())
         elif format.lower() == "svg":
-            with open(filename, "w") as f:
+            with open(filename, "w", encoding="utf-8") as f:
                 f.write(self.make_svg().data)
         elif format.lower() == "mermaid":
-            with open(filename, "w") as f:
+            with open(filename, "w", encoding="utf-8") as f:
                 f.write(self.make_mermaid())
         else:
             raise DataJointError("Unsupported file format")
