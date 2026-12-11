@@ -120,8 +120,9 @@ class Table(QueryExpression):
 
         A part table has its master's tier. ``Manual``, ``Imported`` and
         ``Computed`` are aliases of ``Entry``, ``Ingest`` and ``Compute``, so a
-        table declared with an old name reports the new one. Also available on
-        the class, as in ``Session.tier``. ``None`` when the table has no tier.
+        table declared with an old name reports the new one. On a user table
+        class it is also available on the class itself, as in ``Session.tier``.
+        ``None`` when the table has no tier.
         """
         from .user_tables import UserTable, _tier_of_class, _tier_of_table_name
 
