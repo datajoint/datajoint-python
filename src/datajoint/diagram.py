@@ -1,13 +1,18 @@
 """
 Diagram for DataJoint schemas.
 
-This module provides the Diagram class for constructing derived views of the
-dependency graph. Diagram supports set operators (+, -, *) for selecting subsets
-of tables, restriction propagation (cascade, restrict) for selecting subsets of
-data, and inspection (counts, prune) for viewing those selections.
+This module provides the Diagram class: a set of tables from the dependency
+graph, each holding a set of rows. Diagrams are built from tables, schemas, and
+modules, expanded along foreign keys with ``Diagram.expand``, combined table by
+table with ``+``, ``*``, and ``-``, and inspected with ``counts()``, indexing,
+and iteration. Every diagram on a connection shares the connection's dependency
+graph; a diagram holds one mapping from each of its tables to the condition that
+selects its rows (see ``datajoint.expand``).
 
-Mutation operations (delete, drop) live in Table, which uses Diagram internally
-for graph computation.
+``Diagram.delete()`` deletes the rows of a diagram that is closed downward, such
+as a cascade; ``Table.delete()`` is ``self.cascade().delete()`` (see
+``datajoint.delete``). ``Table.drop()`` is a schema operation and builds no
+diagram.
 
 Visualization methods (draw, make_dot, make_svg, etc.) require matplotlib and
 pygraphviz. All other methods are always available.
@@ -20,14 +25,32 @@ import functools
 import inspect
 import io
 import logging
+import numbers
 import re
 import warnings
 
 import networkx as nx
 
-from .condition import AndList, quoted_identifiers, strip_literals
+from .condition import AndList, make_condition, quoted_identifiers, strip_literals
 from .dependencies import extract_master, topo_sort
 from .errors import DataJointError
+from .expand import (
+    DIRECTIONS,
+    PART_INTEGRITY,
+    Cond,
+    TraversalSchema,
+    and_,
+    compile_term,
+    difference,
+    is_not_true,
+    lift,
+    or_,
+    plan,
+    reads,
+    reexpand,
+    _incoming,
+    tables_read,
+)
 from .expression import QueryExpression
 from .table import Table, lookup_class_name
 from .user_tables import Computed, Imported, Lookup, Manual, Part, _get_tier
@@ -172,23 +195,31 @@ def _require_table(arg, operation):
 
     A table, a table class, and a restriction of a table (``Session & cond``,
     ``Session - cond``, ``Session & cond & dj.Top(...)``) name a node of the
-    dependency graph. A projection, join, aggregation or union is a query, not a
-    table, and names none. So is a restriction applied after ``dj.Top``
-    (``Session & dj.Top(...) & cond``): the limit must be applied first, so the
-    result is a query that selects from the limited table.
+    dependency graph. A projection, join, aggregation, union or ``dj.U``
+    expression is a query, not a table, and names none. So is a restriction
+    applied after ``dj.Top`` (``Session & dj.Top(...) & cond``): the limit must
+    be applied first, so the result is a query that selects from the limited
+    table.
 
     Parameters
     ----------
     arg : object
         The argument to check.
     operation : str
-        The operation, for the error message, such as ``"Diagram.cascade()"``.
+        The operation, for the error message, such as ``"dj.Diagram()"``.
 
     Raises
     ------
     DataJointError
         If ``arg`` is a query expression that is not a table.
     """
+    from .expression import U
+
+    if isinstance(arg, U):
+        raise DataJointError(
+            f"{operation} takes a table or a restriction of one, not a dj.U expression. A dj.U "
+            'expression can appear inside the restriction, as in `Session & (dj.U("subject_id") & cond)`.'
+        )
     if not isinstance(arg, QueryExpression) or isinstance(arg, Table):
         return
     if len(arg.support) == 1 and isinstance(arg.support[0], Table) and arg.support[0]._top is not None:
@@ -199,86 +230,293 @@ def _require_table(arg, operation):
         )
     raise DataJointError(
         f"{operation} takes a table or a restriction of one, not a projection, join, "
-        f"aggregation or other query; restrict the table instead of projecting it: "
-        f"`Table & cond` selects the same rows as `Table.proj() & cond`."
+        f"aggregation, union or other query. Restrict the table itself: write "
+        f"`Session & cond` instead of `Session.proj(...) & cond`, and "
+        f"`Session & (Subject & cond)` instead of `(Session * Subject) & cond`."
     )
 
 
-def _seed_restriction(table_expr):
+def _seed_term(table_expr):
     """
-    Return a traversal seed's restriction, the attributes it names, and
-    whether those attributes are known exactly.
+    The restriction of a restricted table, as a seed term.
 
-    The seed is a table or a restriction of one (see ``_require_table``), so
-    its attributes are the table's own columns.
+    The engine builds the seed's node from the seed expression's own compiled
+    conditions, without rewriting them. A ``dj.Top`` seed is replaced by the
+    primary keys it selects, read when the diagram is built.
 
-    Two kinds of seed are replaced by the primary keys they select:
-
-    - A ``dj.Top`` restriction is an ORDER BY ... LIMIT, not part of the WHERE
-      clause. Otherwise the traversal would start from every row that matches
-      the seed's other conditions.
-    - A restriction by another query, such as ``Subject & (Session & "quality = 0")``,
-      compiles to a subquery. The traversal applies the seed's conditions again
-      to a fresh copy of the table, which rejects a subquery that names other
-      tables' columns. A delete would also remove the rows the subquery reads,
-      when they are downstream, before it deletes the seed itself.
-
-    Replacing a seed by its keys reads every selected primary key into Python
-    and sends them back as one condition, so a very large seed makes a large
-    query; restrict by the keys in batches if that becomes a problem.
+    The attributes a condition reads are known for structured conditions (dicts,
+    restrictions by query expressions, keys). A string condition is not parsed for
+    them, so a seed with one reads attributes that are unknown, and is never
+    passed to a child unchanged.
     """
-    if table_expr._top is not None or any(
-        _has_subquery(c, table_expr.connection.adapter.backend) for c in table_expr.restriction
-    ):
-        return AndList([table_expr.keys()]), set(table_expr.primary_key), True
-    # The seed's conditions are compiled SQL, with each % already escaped as %%
-    # for the driver. The traversal applies them again through restrict(), which
-    # escapes again, so the escape is undone here.
-    restriction = AndList(c.replace("%%", "%") if isinstance(c, str) else c for c in table_expr.restriction)
-    return restriction, set(table_expr.restriction_attributes), table_expr._restriction_attributes_exact
+    from .table import FreeTable
+
+    name = table_expr.full_table_name
+    if table_expr._top is not None:
+        keys = table_expr.keys()
+        if not keys:
+            return False
+        sql = make_condition(FreeTable(table_expr.connection, name), keys, set())
+        if sql is True or sql is False:
+            return sql
+        return Cond(name, (sql,), frozenset(table_expr.primary_key), True, held=True)
+    items = list(table_expr.restriction)
+    if any(c is False for c in items):
+        return False
+    items = [c for c in items if c is not True]
+    if not items:
+        return True
+    backend = table_expr.connection.adapter.backend
+    exact = table_expr._restriction_attributes_exact
+    attributes = frozenset(table_expr.restriction_attributes) if exact else None
+    subquery = any(_has_subquery(c, backend) for c in items)
+    return Cond(name, tuple(str(c) for c in items), attributes, exact and not subquery)
 
 
-class Diagram(nx.MultiDiGraph):  # noqa: C901
+def _traversal_schema(connection) -> TraversalSchema:
+    """The schema description of the connection's dependency graph, built once per load."""
+    dependencies = connection.dependencies
+    cached = getattr(dependencies, "_traversal_schema", None)
+    if cached is None:
+        cached = TraversalSchema.from_graph(dependencies)
+        dependencies._traversal_schema = cached
+    return cached
+
+
+def _schema_of(full_table_name: str, adapter) -> str:
+    return adapter.split_full_table_name(full_table_name)[0]
+
+
+def _load_graph(connection, schema_names=(), direction=None, max_rounds=None) -> None:
     """
-    Schema diagram as a directed acyclic graph (DAG).
+    Load the connection's dependency graph, without dropping any schema already loaded.
 
-    Visualizes tables and foreign key relationships derived from
-    ``connection.dependencies``.
+    Every diagram on a connection shares one graph. Loading adds the activated
+    schemas, ``schema_names``, and, with ``direction``, every schema reachable
+    from them through foreign keys in that direction ("down" or "up"), or, with
+    ``max_rounds``, every schema within that many foreign keys of them: a
+    bounded expansion loads only the schemas its steps can reach.
+    """
+    dependencies = connection.dependencies
+    adapter = connection.adapter
+    known = set(connection.schemas) | set(schema_names)
+    if dependencies._loaded:
+        known |= dependencies._loaded_schemas
+    if direction is not None and known:
+        find = adapter.find_downstream_schemas_sql if direction == "down" else adapter.find_upstream_schemas_sql
+        rounds = 0
+        while max_rounds is None or rounds < max_rounds:
+            rounds += 1
+            listed = ", ".join(adapter.quote_string(s) for s in known)
+            new = {row[0] for row in connection.query(find(listed))} - known
+            if not new:
+                break
+            known |= new
+    if dependencies._loaded and known <= dependencies._loaded_schemas:
+        return
+    dependencies.load(force=True, schema_names=known)
+
+
+_EXPAND_FOR_NUMBER = {
+    "+": 'dj.Diagram.expand(<diagram>, "down", max_steps={n})',
+    "-": 'dj.Diagram.expand(<diagram>, "up", max_steps={n})',
+}
+
+
+def _refuse_number(arg, operation: str) -> None:
+    """
+    Numbers are never operands of a diagram operator, nor sources of a diagram.
 
     Parameters
     ----------
-    source : Table, Schema, or module
-        A table object, table class, schema, or module with a schema.
+    arg : object
+        The operand or source.
+    operation : str
+        An operator (``"+"``, ``"-"``, ``"*"``), or the name of the call that
+        received ``arg``, such as ``"dj.Diagram()"``.
+    """
+    if not isinstance(arg, numbers.Number) or isinstance(arg, QueryExpression):
+        return
+    if operation not in ("+", "-", "*"):
+        raise DataJointError(
+            f"{operation} takes a table, a restricted table, a schema, a module, or a diagram, " f"not the number {arg!r}."
+        )
+    if operation in _EXPAND_FOR_NUMBER and isinstance(arg, numbers.Integral) and not isinstance(arg, bool) and arg >= 0:
+        replacement = _EXPAND_FOR_NUMBER[operation].format(n=arg)
+        raise DataJointError(f"Diagram {operation} {arg!r} is removed in DataJoint 2.4. Use {replacement}.")
+    raise DataJointError(
+        f"Diagram {operation} {arg!r} is not defined: a number is never an operand of a diagram "
+        "operator. + is the union, * the intersection, and - the difference of two diagrams."
+    )
+
+
+class _ClassOnly:
+    """A method that is called on the class only; calling it on an instance raises."""
+
+    def __init__(self, function, message):
+        self.function = function
+        self.message = message
+        functools.update_wrapper(self, function)
+
+    def __get__(self, instance, owner):
+        if instance is not None:
+
+            def refuse(*args, **kwargs):
+                raise DataJointError(self.message)
+
+            return refuse
+        return self.function.__get__(owner, owner)
+
+
+def _removed(message):
+    """A method removed in 2.4: calling it raises with the replacement."""
+
+    def removed(*args, **kwargs):
+        raise DataJointError(message)
+
+    return staticmethod(removed)
+
+
+class _Gone:
+    """A method that no longer exists: reading it raises ``AttributeError``, with the replacement."""
+
+    def __init__(self, message):
+        self.message = message
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, instance, owner):
+        raise AttributeError(self.message, name=self.name, obj=owner if instance is None else instance)
+
+
+_BUILT_BY_CONSTRUCTOR = "it was built by dj.Diagram(), which follows no foreign keys"
+
+
+def _operand_reasons(left_reason, left_closed, right_reason, right_closed) -> str:
+    """Why a ``+`` or ``*`` of two diagrams lacks a closure property: each operand's reason, in order."""
+    reasons = []
+    if not left_closed:
+        reasons.append(f"its left operand is not ({left_reason})")
+    if not right_closed:
+        reasons.append(f"its right operand is not ({right_reason})")
+    return " and ".join(reasons)
+
+
+def _difference_reason(left, right, kind, other_kind) -> str:
+    """Why ``left - right`` is not closed ``kind`` ("downward" or "upward")."""
+    left_closed, left_reason = (
+        (left._closed_down, left._down_reason) if kind == "downward" else (left._closed_up, left._up_reason)
+    )
+    right_closed, right_reason = (
+        (right._closed_up, right._up_reason) if kind == "downward" else (right._closed_down, right._down_reason)
+    )
+    reasons = []
+    if not left_closed:
+        reasons.append(f"its left operand is not closed {kind} ({left_reason})")
+    if not right_closed:
+        reasons.append(f"its right operand is not closed {other_kind} ({right_reason})")
+    return " and ".join(reasons)
+
+
+class _Enforced:
+    """
+    An expansion built with ``part_integrity="enforce"``, kept for the check a delete runs again.
+
+    Parameters
+    ----------
+    direction : str
+        "down" or "up".
+    restrictions : dict
+        The expansion's restriction of each of its nodes.
+    seeds : dict
+        The restrictions of its seed.
+    """
+
+    def __init__(self, direction, restrictions, seeds) -> None:
+        self.direction = direction
+        self.restrictions = restrictions
+        self.seeds = seeds
+
+
+def _narrow_down(schema, record, narrowed) -> dict:
+    """
+    The restrictions of a downward expansion with some nodes replaced, and the nodes below them recomputed.
+
+    Parameters
+    ----------
+    schema : TraversalSchema
+        The schema description.
+    record : _Enforced
+        The expansion: its restriction of each node and its seed.
+    narrowed : dict
+        The new restriction of some of its nodes.
+
+    Returns
+    -------
+    dict
+        The restriction of each node: the new one for a node in ``narrowed``,
+        the one built again from its parents for a node below one, and the
+        expansion's own otherwise (the same object).
+    """
+    r = record.restrictions
+    nodes = [t for t in r if t in schema.tables]
+    result: dict = {}
+    changed: set = set()
+    for t in schema._sort(schema.table_graph(nodes)):
+        if t in narrowed:
+            result[t] = narrowed[t]
+            changed.add(t)
+        elif any(fk.parent in changed for fk in schema.fks_of(t)):
+            result[t] = or_([record.seeds.get(t)] + _incoming(schema, t, "down", result))
+            changed.add(t)
+        else:
+            result[t] = r[t]
+    return result
+
+
+def _where(restriction, adapter) -> str:
+    """A WHERE clause for a restriction, empty for one that holds all rows."""
+    if restriction is True:
+        return ""
+    return f" WHERE {compile_term(restriction, adapter)}"
+
+
+class Diagram:  # noqa: C901
+    """
+    A set of tables from the dependency graph, each holding a set of rows.
+
+    A diagram is a value. Its nodes are tables of the connection's dependency
+    graph, and each node holds the rows its restriction selects. A table that is
+    not a node holds no rows. A part is never a node without its master.
+
+    Parameters
+    ----------
+    source : Table, Schema, module, or Diagram
+        A restricted table, such as ``Session & key``, gives a diagram whose node
+        ``Session`` holds the rows the restriction selects; a table alone is
+        ``Session & True`` and holds all rows. The diagram includes the table's
+        whole master-part group, whose other tables hold no rows. A schema or a
+        module gives all its tables, each holding all rows. A diagram gives a
+        copy. Any other query expression (a projection, a join, an aggregation, a
+        union) raises ``DataJointError``.
     context : dict, optional
-        Namespace for resolving table class names. If None, uses caller's
-        frame globals/locals.
-
-    Examples
-    --------
-    >>> diag = dj.Diagram(schema.MyTable)
-    >>> diag.draw()
-
-    Operators:
-
-    - ``diag1 + diag2`` - union of diagrams
-    - ``diag1 - diag2`` - difference of diagrams
-    - ``diag1 * diag2`` - intersection of diagrams
-    - ``diag + n`` - expand n levels of successors (children)
-    - ``diag - n`` - expand n levels of predecessors (parents)
-
-    >>> dj.Diagram(schema.Table) + 1 - 1  # immediate ancestors and descendants
+        Namespace for resolving table class names. If None, uses the caller's
+        frame globals and locals.
 
     Notes
     -----
-    ``diagram + 1 - 1`` may differ from ``diagram - 1 + 1``.
-    Only tables in activated schemas are displayed. To include tables in
-    downstream schemas that depend on the current schema but haven't been
-    explicitly activated::
+    Operators combine diagrams table by table:
 
-        conn.dependencies.load_all_downstream()
-        dj.Diagram(schema)  # now includes all downstream schemas
+    - ``d1 + d2``: the nodes of either; each node holds the rows either holds.
+    - ``d1 * d2``: the nodes of both; each node holds the rows both hold.
+    - ``d1 - d2``: the nodes of ``d1``; each node holds the rows of ``d1`` that
+      ``d2`` does not hold. No node is removed.
 
-    ``Diagram.cascade()`` calls ``load_all_downstream()`` automatically.
+    In ``d + X`` and ``d - X``, ``X`` is anything the constructor accepts.
+    ``dj.Diagram.expand(seed, "down" | "up")`` follows foreign keys from a seed;
+    ``remove()`` and ``prune()`` take tables out of a diagram. Only
+    ``delete()`` changes data, and only on a diagram that is closed downward.
 
     Layout direction is controlled via ``dj.config.display.diagram_direction``
     (default ``"TB"``). Use ``dj.config.override()`` to change temporarily::
@@ -289,32 +527,18 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
 
     def __init__(self, source, context=None) -> None:
         if isinstance(source, Diagram):
-            # copy constructor
-            self.nodes_to_show = set(source.nodes_to_show)
-            self._expanded_nodes = set(source._expanded_nodes)
-            self.context = source.context
-            self._connection = source._connection
-            # Copy each node's restriction list, not its items: projected
-            # restrictions are query expressions bound to a live connection,
-            # which cannot be deep-copied.
-            self._cascade_restrictions = {k: copy.copy(v) for k, v in source._cascade_restrictions.items()}
-            self._restrict_conditions = {k: copy.copy(v) for k, v in source._restrict_conditions.items()}
-            self._restriction_attrs = {k: set(v) for k, v in source._restriction_attrs.items()}
-            self._inexact_attrs = set(source._inexact_attrs)
-            super().__init__(source)
+            self._copy_from(source)
             return
 
-        # get the caller's context
         if context is None:
             frame = inspect.currentframe().f_back
-            self.context = dict(frame.f_globals, **frame.f_locals)
+            context = dict(frame.f_globals, **frame.f_locals)
             del frame
-        else:
-            self.context = context
+        _refuse_number(source, "dj.Diagram()")
+        _require_table(source, "dj.Diagram()")
+        if inspect.isclass(source) and issubclass(source, Table):
+            source = source()
 
-        _require_table(source, "Diagram()")
-
-        # find connection in the source
         try:
             connection = source.connection
         except AttributeError:
@@ -323,20 +547,17 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             except AttributeError:
                 raise DataJointError("Could not find database connection in %s" % repr(source))
 
-        # initialize graph from dependencies
-        connection.dependencies.load()
-        super().__init__(connection.dependencies)
-        self._connection = connection
-        self._cascade_restrictions = {}
-        self._restrict_conditions = {}
-        self._restriction_attrs = {}
-        self._inexact_attrs = set()  # nodes whose restriction may name attributes not in _restriction_attrs
-
-        # Enumerate nodes from all the items in the list
-        self.nodes_to_show = set()
-        try:
-            self.nodes_to_show.add(source.full_table_name)
-        except AttributeError:
+        self._init_empty(connection, context)
+        if isinstance(source, Table):
+            name = source.full_table_name
+            _load_graph(connection, [_schema_of(name, connection.adapter)])
+            schema = _traversal_schema(connection)
+            group = schema.whole_group(name) if name in schema.tables else (name,)
+            for table in group:
+                self._restrictions[table] = False
+            self._restrictions[name] = _seed_term(source)
+            self._seed_table = name
+        else:
             try:
                 database = source.database
             except AttributeError:
@@ -344,12 +565,42 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                     database = source.schema.database
                 except AttributeError:
                     raise DataJointError("Cannot plot Diagram for %s" % repr(source))
-            for node in self.nodes():
-                # Handle both MySQL backticks and PostgreSQL double quotes
-                if node.startswith("`%s`" % database) or node.startswith('"%s"' % database):
-                    self.nodes_to_show.add(node)
-        # All nodes start as expanded
-        self._expanded_nodes = set(self.nodes_to_show)
+            _load_graph(connection, [database])
+            for node in sorted(connection.dependencies.nodes()):
+                if _schema_of(node, connection.adapter) == database:
+                    self._restrictions[node] = True
+        self._expanded_nodes = set(self._restrictions)
+
+    def _init_empty(self, connection, context) -> None:
+        self._connection = connection
+        self.context = context
+        self._restrictions = {}
+        self._expanded_nodes = set()
+        self._closed_down = False
+        self._closed_up = False
+        self._down_reason = _BUILT_BY_CONSTRUCTOR  # why the diagram is not closed downward
+        self._up_reason = _BUILT_BY_CONSTRUCTOR  # why it is not closed upward
+        self._enforced = []  # the "enforce" expansions in its plan
+        self._last_counts = None
+        self._seed_table = None  # the table of a diagram built from one restricted table
+
+    def _copy_from(self, source) -> None:
+        self._connection = source._connection
+        self.context = source.context
+        self._restrictions = dict(source._restrictions)
+        self._expanded_nodes = set(source._expanded_nodes)
+        self._closed_down = source._closed_down
+        self._closed_up = source._closed_up
+        self._down_reason = source._down_reason
+        self._up_reason = source._up_reason
+        self._enforced = list(source._enforced)
+        self._last_counts = None if source._last_counts is None else dict(source._last_counts)
+        self._seed_table = source._seed_table
+
+    def _new(self, context=None) -> "Diagram":
+        result = Diagram.__new__(Diagram)
+        result._init_empty(self._connection, self.context if context is None else context)
+        return result
 
     @classmethod
     def from_sequence(cls, sequence) -> "Diagram":
@@ -368,26 +619,28 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         """
         return functools.reduce(lambda x, y: x + y, map(Diagram, sequence))
 
-    def add_parts(self) -> "Diagram":
-        """
-        Add part tables of all masters already in the diagram.
+    # --- what a diagram holds ----------------------------------------------------
 
-        Returns
-        -------
-        Diagram
-            New diagram with part tables included.
-        """
+    @property
+    def tables(self) -> tuple:
+        """The tables in the diagram, its nodes, as full table names in topological order."""
+        return tuple(self._order())
 
-        split = self._connection.adapter.split_full_table_name
+    @property
+    def _graph(self):
+        """The connection's dependency graph, with every node of this diagram loaded."""
+        dependencies = self._connection.dependencies
+        missing = [t for t in self._restrictions if t not in dependencies]
+        if missing:
+            _load_graph(self._connection, {_schema_of(t, self._connection.adapter) for t in missing})
+        return dependencies
 
-        def is_part(part, master):
-            p_schema, p_table = split(part)
-            m_schema, m_table = split(master)
-            return m_schema == p_schema and m_table + "__" == p_table[: len(m_table) + 2]
-
-        self = Diagram(self)  # copy
-        self.nodes_to_show.update(n for n in self.nodes() if any(is_part(n, m) for m in self.nodes_to_show))
-        return self
+    def _order(self, names=None) -> list:
+        names = set(self._restrictions if names is None else names)
+        graph = self._graph
+        present = [n for n in names if n in graph]
+        order = topo_sort(graph.subgraph(present))
+        return order + sorted(names - set(present))
 
     def collapse(self) -> "Diagram":
         """
@@ -396,6 +649,8 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         Collapsed nodes are shown as a single node per schema. When combined
         with other diagrams using ``+``, expanded nodes win: if a node is
         expanded in either operand, it remains expanded in the result.
+        Collapsing is a display preference: it never changes the diagram's
+        tables, rows, counts, or what a delete or an export of it would include.
 
         Returns
         -------
@@ -407,1008 +662,750 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         >>> # Show schema1 expanded, schema2 collapsed into single nodes
         >>> dj.Diagram(schema1) + dj.Diagram(schema2).collapse()
 
-        >>> # Collapse all three schemas together
-        >>> (dj.Diagram(schema1) + dj.Diagram(schema2) + dj.Diagram(schema3)).collapse()
-
         >>> # Expand one table from collapsed schema
         >>> dj.Diagram(schema).collapse() + dj.Diagram(SingleTable)
         """
         result = Diagram(self)
-        result._expanded_nodes = set()  # All nodes collapsed
+        result._expanded_nodes = set()
         return result
+
+    # --- operators -----------------------------------------------------------------
+
+    def _operand(self, arg, operator: str) -> "Diagram":
+        _refuse_number(arg, operator)
+        if isinstance(arg, Diagram):
+            if arg._connection is not self._connection:
+                raise DataJointError("Cannot combine diagrams built on different connections.")
+            return arg
+        return Diagram(arg, context=self.context)
 
     def __add__(self, arg) -> "Diagram":
         """
-        Union or downstream expansion.
+        Union: the nodes of either operand; a node of both holds the rows either holds.
 
-        Parameters
-        ----------
-        arg : Diagram or int
-            Another Diagram for union, or positive int for downstream expansion.
-
-        Returns
-        -------
-        Diagram
-            Combined or expanded diagram.
+        ``d + X``, for a table, a restricted table, a schema, or a module, is
+        ``d + dj.Diagram(X)``.
         """
-        _require_table(arg, "Diagram + ...")
-        result = Diagram(self)  # copy
-        try:
-            # Merge nodes and edges from the other diagram. Edges are keyed by
-            # their FK-attribute tuple, so re-adding an FK shared by both
-            # operands (they derive from the same dependency graph) overwrites
-            # rather than duplicates — the union is idempotent.
-            result.add_nodes_from(arg.nodes(data=True))
-            result.add_edges_from(arg.edges(keys=True, data=True))
-            result.nodes_to_show.update(arg.nodes_to_show)
-            # Merge contexts for class name lookups
-            result.context = {**result.context, **arg.context}
-            # Expanded wins: union of expanded nodes from both operands
-            result._expanded_nodes = self._expanded_nodes | arg._expanded_nodes
-        except AttributeError:
-            try:
-                result.nodes_to_show.add(arg.full_table_name)
-                result._expanded_nodes.add(arg.full_table_name)
-            except AttributeError:
-                for i in range(arg):
-                    new = nx.algorithms.boundary.node_boundary(result, result.nodes_to_show)
-                    if not new:
-                        break
-                    result.nodes_to_show.update(new)
-                # New nodes from expansion are expanded
-                result._expanded_nodes = result._expanded_nodes | result.nodes_to_show
+        other = self._operand(arg, "+")
+        result = self._new({**self.context, **other.context})
+        for table in list(self._restrictions) + [t for t in other._restrictions if t not in self._restrictions]:
+            result._restrictions[table] = or_([self._restrictions.get(table, False), other._restrictions.get(table, False)])
+        result._expanded_nodes = self._expanded_nodes | other._expanded_nodes
+        result._combine_closure(self, other)
+        return result
+
+    def _combine_closure(self, left, right) -> None:
+        """The closure flags of ``left + right`` and ``left * right``: closed when both operands are."""
+        self._closed_down = left._closed_down and right._closed_down
+        self._closed_up = left._closed_up and right._closed_up
+        self._down_reason = _operand_reasons(left._down_reason, left._closed_down, right._down_reason, right._closed_down)
+        self._up_reason = _operand_reasons(left._up_reason, left._closed_up, right._up_reason, right._closed_up)
+        self._enforced = left._enforced + right._enforced
+
+    def __mul__(self, arg) -> "Diagram":
+        """Intersection: the nodes of both operands; each holds the rows both hold."""
+        other = self._operand(arg, "*")
+        result = self._new({**self.context, **other.context})
+        for table, r in self._restrictions.items():
+            if table in other._restrictions:
+                result._restrictions[table] = and_([r, other._restrictions[table]])
+        result._expanded_nodes = (self._expanded_nodes | other._expanded_nodes) & set(result._restrictions)
+        result._combine_closure(self, other)
         return result
 
     def __sub__(self, arg) -> "Diagram":
         """
-        Difference or upstream expansion.
+        Difference: the nodes of the left operand, each holding its rows that the right one does not hold.
+
+        The restriction of each node is ``r1 AND (r2) IS NOT TRUE``, which removes
+        rows by membership: a NULL in a column that ``r2`` tests neither keeps nor
+        removes a row. ``-`` never removes a node; use ``remove()`` or ``prune()``.
+        """
+        other = self._operand(arg, "-")
+        result = self._new()
+        for table, r in self._restrictions.items():
+            result._restrictions[table] = difference(r, other._restrictions.get(table, False))
+        result._expanded_nodes = set(self._expanded_nodes)
+        result._closed_down = self._closed_down and other._closed_up
+        result._closed_up = self._closed_up and other._closed_down
+        result._down_reason = _difference_reason(self, other, "downward", "upward")
+        result._up_reason = _difference_reason(self, other, "upward", "downward")
+        result._enforced = self._enforced + other._enforced
+        return result
+
+    def remove(self, arg) -> "Diagram":
+        """
+        Take whole master-part groups out of the diagram.
 
         Parameters
         ----------
-        arg : Diagram or int
-            Another Diagram for difference, or positive int for upstream expansion.
+        arg : Table, Schema, module, or Diagram
+            A table with no restriction, a schema, a module, or another diagram,
+            whatever rows it holds. The whole group (the master and all its parts)
+            of each of its tables is removed. A table that is not a node removes
+            nothing.
 
         Returns
         -------
         Diagram
-            Reduced or expanded diagram.
-        """
-        _require_table(arg, "Diagram - ...")
-        self = Diagram(self)  # copy
-        try:
-            self.nodes_to_show.difference_update(arg.nodes_to_show)
-        except AttributeError:
-            try:
-                self.nodes_to_show.remove(arg.full_table_name)
-            except AttributeError:
-                for i in range(arg):
-                    # Reverse a plain MultiDiGraph copy — networkx's reverse()
-                    # would otherwise try to instantiate Diagram() (which needs
-                    # a `source`). node_boundary only needs topology.
-                    graph = nx.MultiDiGraph(self).reverse(copy=True)
-                    new = nx.algorithms.boundary.node_boundary(graph, self.nodes_to_show)
-                    if not new:
-                        break
-                    self.nodes_to_show.update(new)
-        return self
-
-    def __mul__(self, arg) -> "Diagram":
-        """
-        Intersection of two diagrams.
-
-        Parameters
-        ----------
-        arg : Diagram
-            Another Diagram.
-
-        Returns
-        -------
-        Diagram
-            Diagram with nodes present in both operands.
-        """
-        self = Diagram(self)  # copy
-        self.nodes_to_show.intersection_update(arg.nodes_to_show)
-        return self
-
-    @classmethod
-    def cascade(cls, table_expr, part_integrity="enforce"):
-        """
-        Create a cascade diagram for a table expression.
-
-        Builds a Diagram from the table's dependency graph, includes all
-        descendants (across all loaded schemas), and propagates the
-        restriction downstream using OR convergence — a child row is
-        affected if *any* restricted ancestor taints it.
-
-        Parameters
-        ----------
-        table_expr : Table
-            A table or a restriction of one (e.g., ``Session & 'subject_id=1'``).
-            A projection, join or aggregation is not accepted.
-        part_integrity : str, optional
-            ``"enforce"`` (default), ``"ignore"``, or ``"cascade"``.
-
-        Returns
-        -------
-        Diagram
-            New Diagram with cascade restrictions applied, trimmed to
-            the seed table and its affected descendants.
+            A new diagram without the removed groups. No data is deleted.
 
         Raises
         ------
         DataJointError
-            With ``part_integrity="enforce"``, if the cascade reaches a part
-            row whose master row it does not also reach.
-        DataJointError
-            If ``table_expr`` is a query expression that is not a table.
+            If ``arg`` is a table with a restriction: ``remove()`` acts on whole
+            tables. To take rows out of a node, use ``d - (Table & cond)``.
+        """
+        _refuse_number(arg, "Diagram.remove()")
+        if isinstance(arg, Diagram):
+            names = set(arg._restrictions)
+        else:
+            if inspect.isclass(arg) and issubclass(arg, Table):
+                arg = arg()
+            if isinstance(arg, QueryExpression) and (arg.restriction or getattr(arg, "_top", None) is not None):
+                if not isinstance(arg, Table):
+                    _require_table(arg, "Diagram.remove()")
+                raise DataJointError(
+                    "Diagram.remove() takes whole tables, not a table with a restriction. "
+                    "To take some rows out of a node, use the difference, d - (Table & cond)."
+                )
+            names = set(self._operand(arg, "remove")._restrictions)
+        schema = _traversal_schema(self._connection)
+        removed = schema.whole_groups(names) & set(self._restrictions)
+        result = Diagram(self)
+        result._last_counts = None
+        for table in removed:
+            del result._restrictions[table]
+        result._expanded_nodes &= set(result._restrictions)
+        if removed:
+            result._closed_down = result._closed_up = False
+            result._down_reason = result._up_reason = "it was built by remove(), which takes tables out of the diagram"
+        return result
+
+    def prune(self) -> "Diagram":
+        """
+        Remove every node that holds no rows.
+
+        A master that holds no rows stays when one of its parts holds rows, so
+        that a part never appears without its master. Empty parts are removed.
+        The rows are counted in one transaction; no data is changed. The result
+        is neither closed downward nor closed upward, whatever it removes.
+
+        Returns
+        -------
+        Diagram
+            A new diagram without the empty nodes.
+        """
+        counts = self.counts()
+        result = Diagram(self)
+        result._last_counts = None
+        keep = {t for t, n in counts.items() if n}
+        for table in list(result._restrictions):
+            if table in keep:
+                continue
+            parts = [p for p in result._restrictions if extract_master(p) == table]
+            if any(p in keep for p in parts):
+                continue
+            del result._restrictions[table]
+        result._expanded_nodes &= set(result._restrictions)
+        result._closed_down = result._closed_up = False
+        result._down_reason = result._up_reason = (
+            "it was built by prune(), which takes out the tables that hold no rows, and a table empty "
+            "now can gain rows before the delete runs"
+        )
+        return result
+
+    # --- expansion -----------------------------------------------------------------
+
+    def _expand(cls, seed, direction, part_integrity="cascade", max_steps=None) -> "Diagram":
+        """
+        Expand a seed along foreign keys: ``dj.Diagram.expand(seed, direction)``.
+
+        Parameters
+        ----------
+        seed : Table or Diagram
+            A restricted table (a table alone is ``T & True``), or a diagram whose
+            every node's rows are seeds.
+        direction : str
+            ``"down"``: the seed rows and every row that depends on them (delete,
+            impact analysis). ``"up"``: the seed rows and every row they depend on
+            (the inputs of ``make()``, lineage).
+        part_integrity : str, optional
+            ``"cascade"`` (default) keeps entity instances whole: a part row
+            reached brings its master row and the master's other part rows.
+            ``"enforce"`` follows foreign keys only and raises if the result
+            would split an entity instance (down: a part row without its master
+            row; up: a master row without all its part rows). ``"ignore"``
+            follows foreign keys only and logs a warning when the result splits
+            an entity instance.
+        max_steps : int, optional
+            The largest number of foreign keys from the seed to a row. Foreign
+            keys between a master and its parts cost no step. None (default)
+            gives the full closure.
+
+        Returns
+        -------
+        Diagram
+            The tables the expansion can reach, each holding its rows in the
+            expansion. A downward expansion without ``max_steps`` is closed
+            downward; an upward one is closed upward.
 
         Examples
         --------
-        >>> # Preview cascade impact across all downstream schemas
-        >>> dj.Diagram.cascade(Session & 'subject_id=1').counts()
-
-        >>> # Inspect the cascade subgraph
-        >>> dj.Diagram.cascade(Session & 'subject_id=1')
+        >>> dj.Diagram.expand(Subject & {"subject_id": 1}, "down").counts()
+        >>> dj.Diagram.expand(Session & key, "up")[Subject]
+        >>> # the rows that depend on the seed and everything those rows depend on
+        >>> dj.Diagram.expand(dj.Diagram.expand(seed, "down"), "up")
         """
-        # Validate eagerly (mirrors Table.delete) — a typo like "casade" would
-        # otherwise silently degrade to enforce/ignore behavior.
-        if part_integrity not in ("enforce", "ignore", "cascade"):
-            raise ValueError(f"part_integrity must be 'enforce', 'ignore', or 'cascade', got {part_integrity!r}")
-        _require_table(table_expr, "Diagram.cascade()")
-        conn = table_expr.connection
-        conn.dependencies.load_all_downstream()
-        node = table_expr.full_table_name
-
-        result = cls.__new__(cls)
-        nx.MultiDiGraph.__init__(result, conn.dependencies)
-        result._connection = conn
-        result.context = {}
-        result._cascade_restrictions = {}
-        result._restrict_conditions = {}
-        result._restriction_attrs = {}
-        result._inexact_attrs = set()
-
-        # Include seed + all descendants
-        descendants = set(nx.descendants(result, node)) | {node}
-        result.nodes_to_show = descendants
-        result._expanded_nodes = set(descendants)
-
-        # Seed restriction
-        restriction, restriction_attrs, exact = _seed_restriction(table_expr)
-        result._cascade_restrictions[node] = [restriction] if restriction else []
-        result._restriction_attrs[node] = restriction_attrs
-        if not exact:
-            result._inexact_attrs.add(node)
-
-        # Propagate downstream
-        result._propagate_restrictions(node, mode="cascade", part_integrity=part_integrity)
-
-        # part_integrity="cascade" may pull in nodes that aren't descendants of
-        # the seed (e.g. the master of a seed Part, plus the master's other
-        # Parts). Expand nodes_to_show to include any restricted node and the
-        # descendants of any newly-restricted ancestor. See #1429.
-        restricted_nodes = set(result._cascade_restrictions)
-        expanded = set(result.nodes_to_show) | restricted_nodes
-        for n in restricted_nodes - result.nodes_to_show:
-            expanded.update(nx.descendants(result, n))
-        result.nodes_to_show = expanded & set(result.nodes())
-        result._expanded_nodes = set(result.nodes_to_show)
-
-        # Trim graph to cascade subgraph: only restricted tables
-        # (seed + descendants).
-        keep = set(result._cascade_restrictions)
-        result.remove_nodes_from(set(result.nodes()) - keep)
-        result.nodes_to_show &= keep
-        result._expanded_nodes &= keep
-
-        if part_integrity == "enforce":
-            result._enforce_part_integrity(node)
+        if direction == "both":
+            raise DataJointError(
+                'expand() takes direction "down" or "up". For the rows that depend on the seed '
+                "together with everything they depend on, write "
+                'dj.Diagram.expand(dj.Diagram.expand(seed, "down"), "up").'
+            )
+        if direction not in DIRECTIONS:
+            raise ValueError(f'direction must be "down" or "up", not {direction!r}')
+        if part_integrity not in PART_INTEGRITY:
+            raise ValueError(f"part_integrity must be 'cascade', 'enforce', or 'ignore', got {part_integrity!r}")
+        if max_steps is not None and (
+            isinstance(max_steps, bool) or not isinstance(max_steps, numbers.Integral) or max_steps < 0
+        ):
+            raise ValueError(f"max_steps must be None or an integer of at least 0, got {max_steps!r}")
+        if isinstance(seed, Diagram):
+            source = seed
+        else:
+            _refuse_number(seed, "dj.Diagram.expand()")
+            _require_table(seed, "dj.Diagram.expand()")
+            frame = inspect.currentframe().f_back
+            context = dict(frame.f_globals, **frame.f_locals)
+            del frame
+            source = Diagram(seed, context=context)
+        # A diagram built from one restricted table expands from that table, also when it selects no rows.
+        origins = [source._seed_table] if source._seed_table in source._restrictions else []
+        connection = source._connection
+        adapter = connection.adapter
+        seeds = dict(source._restrictions)
+        # a step crosses one foreign key, and a master and its parts share a schema
+        _load_graph(connection, {_schema_of(t, adapter) for t in seeds}, direction, max_steps)
+        schema = _traversal_schema(connection)
+        restrictions = plan(schema, seeds, direction, part_integrity, max_steps, origins)
+        result = source._new()
+        order = topo_sort(connection.dependencies.subgraph([t for t in restrictions if t in connection.dependencies]))
+        for table in order + sorted(set(restrictions) - set(order)):
+            result._restrictions[table] = restrictions[table]
+        result._expanded_nodes = source._expanded_nodes | (set(restrictions) - set(seeds))
+        if max_steps is None:
+            result._closed_down = direction == "down"
+            result._closed_up = direction == "up"
+            result._down_reason = result._up_reason = f'it was built by expand(..., "{direction}")'
+        else:
+            result._down_reason = (
+                f"it was built by expand() with max_steps={max_steps}, and a bounded expansion is never "
+                "closed downward; the same call without max_steps can be deleted"
+            )
+            result._up_reason = f"it was built by expand() with max_steps={max_steps}"
+        if part_integrity != "cascade":
+            result._check_part_integrity(schema, seeds, direction, part_integrity, bounded=max_steps is not None)
+        result._enforced = list(source._enforced)
+        if part_integrity == "enforce" and max_steps is None:
+            result._enforced.append(_Enforced(direction, dict(restrictions), seeds))
         return result
 
-    def _enforce_part_integrity(self, seed):
+    expand = _ClassOnly(
+        classmethod(_expand),
+        "expand() is called on the class, with the diagram as its seed: write dj.Diagram.expand(d, direction).",
+    )
+    del _expand
+
+    def _check_part_integrity(self, schema, seeds, direction, part_integrity, bounded=False) -> None:
         """
-        Refuse a cascade that reaches a part row without its master row.
+        Compare the master rows and part rows of an expansion that follows foreign keys only.
 
-        For each part table in the cascade, the reached part rows whose master
-        row is not also reached are ``part - master.proj()``, or all reached
-        part rows when the master is not in the cascade. Any such row means the
-        delete would keep a master row but remove some of its parts.
-
-        A part other than the seed that is reached only through its own
-        ``-> master`` reference holds only rows of reached master rows, so it
-        is not queried.
-
-        Parameters
-        ----------
-        seed : str
-            Full table name of the cascade's seed table.
-
-        Raises
-        ------
-        DataJointError
-            If any reached part row's master row is not reached.
+        Down, each part table that is a seed or that the expansion reaches through
+        a foreign key from outside its group is compared with its master: a part
+        row held without its master row splits an entity instance. Up, each
+        master table the expansion holds rows of is compared with each of its
+        parts: a master row held without all its part rows splits one. A bounded
+        expansion makes both comparisons, on every part table it holds rows of.
+        ``"enforce"`` raises on a split; ``"ignore"`` logs a warning.
         """
-        masters = {}
-        for node in topo_sort(self):
-            master = extract_master(node)
-            if not master or node not in self.nodes_to_show:
-                continue
-            if node != seed and all(
-                parent == master and not props.get("aliased", False) for parent, _, props in self.in_edges(node, data=True)
-            ):
-                continue
-            orphans = self._restricted_table(node)
-            if master in self.nodes_to_show:
-                if master not in masters:
-                    masters[master] = self._restricted_table(master).proj()
-                orphans = orphans - masters[master]
-            if orphans:
-                from .table import FreeTable
+        r = self._restrictions
+        for kind in ("down", "up") if bounded else (direction,):
+            for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
+                for part in schema.members(master)[1:]:
+                    count = self._count_split(schema, seeds, kind, bounded, master, part)
+                    if count:
+                        self._report_split(kind, part_integrity, master, part, count)
 
-                count = len(FreeTable(self._connection, master).proj() & orphans)
+    def _count_split(self, schema, seeds, kind, bounded, master, part, restrictions=None) -> int:
+        """The number of master rows whose entity instance the expansion splits, for one part table."""
+        r = self._restrictions if restrictions is None else restrictions
+        if kind == "down":
+            reached = r.get(part, False) is not False and (
+                bounded
+                or seeds.get(part, False) is not False
+                or any(fk.parent in r and r[fk.parent] is not False for fk in schema.fks_of(part) if not schema.is_free(fk))
+            )
+            if not reached or r.get(master, False) is True:
+                return 0
+            # part rows held whose master row is not held
+            split = r[part]
+            if r.get(master, False) is not False:
+                split = and_([split, is_not_true(reexpand(schema, part, r[master]))])
+        else:
+            if r.get(master, False) is False or r.get(part, False) is True:
+                return 0
+            # part rows of the master rows held that are not held themselves
+            split = reexpand(schema, part, r[master])
+            if r.get(part, False) is not False:
+                split = and_([split, is_not_true(r[part])])
+        return self._count_masters(schema, part, split, self._count_rows)
+
+    def _count_rows(self, table, restriction) -> int:
+        """The number of rows of ``table`` that ``restriction`` selects."""
+        where = _where(restriction, self._connection.adapter)
+        return self._connection.query(f"SELECT COUNT(*) FROM {table}{where}").fetchone()[0]
+
+    def _count_masters(self, schema, part, split, count) -> int:
+        """The number of master rows that the part rows ``split`` reach, counted by ``count(table, restriction)``."""
+        if split is False:
+            return 0
+        return count(schema.group_of[part], lift(schema, part, split))
+
+    @staticmethod
+    def _report_split(kind, part_integrity, master, part, count) -> None:
+        """Raise (``"enforce"``) or warn (``"ignore"``) about a split entity instance."""
+        if kind == "down":
+            if part_integrity == "enforce":
                 raise DataJointError(
-                    f"Attempt to delete part table {node} before its master {master}: "
+                    f"Attempt to delete part table {part} before its master {master}: "
                     f"{count} master row(s) would be kept while losing part rows. "
                     f"Delete from the master first, or use part_integrity='ignore' or 'cascade'."
                 )
+            logger.warning(
+                f'part_integrity="ignore": the expansion holds rows of the part table {part} '
+                f"without their master rows in {master} ({count} master row{'s' if count != 1 else ''})."
+            )
+            return
+        rows = f"{count} row{'s' if count != 1 else ''}"
+        if part_integrity == "enforce":
+            raise DataJointError(
+                f'part_integrity="enforce": the expansion holds rows of the master {master} '
+                f"({rows}) without all of their part rows in {part}. "
+                f'Use part_integrity="cascade" to include whole entity instances, or "ignore" '
+                f"to follow foreign keys only."
+            )
+        logger.warning(
+            f'part_integrity="ignore": the expansion holds rows of the master {master} '
+            f"({rows}) without all of their part rows in {part}."
+        )
 
-    @classmethod
-    def trace(cls, table_expr):
-        """
-        Create an upstream-trace diagram for a (restricted) table expression.
+    cascade = _removed(
+        'Diagram.cascade() is removed in DataJoint 2.4. Use dj.Diagram.expand(<seed>, "down", ...), '
+        "or <table>.cascade(...) on a table or a restricted table. "
+        'The default part_integrity is now "cascade" (it was "enforce"): a cascade that reaches '
+        'part rows deletes their whole entity instances. Pass part_integrity="enforce" to refuse '
+        "such a cascade, as Diagram.cascade() did by default."
+    )
+    trace = _removed(
+        'Diagram.trace() is removed in DataJoint 2.4. Use dj.Diagram.expand(<seed>, "up", ...), '
+        "or <table>.trace(...) on a table or a restricted table."
+    )
+    restrict = _Gone(
+        "Diagram.restrict() is removed in DataJoint 2.4. Use dj.Diagram.expand(): for the rows that depend on "
+        'several seeds at once, intersect their expansions, as in dj.Diagram.expand(a, "down") * '
+        'dj.Diagram.expand(b, "down"); to restrict one node, add or subtract a restricted table.'
+    )
 
-        The upstream mirror of :meth:`cascade`. Walks the FK graph upward
-        from the seed, propagating the restriction to every ancestor with
-        OR convergence — an ancestor entity is included if reachable through
-        *any* FK path from the seed.
+    # --- reading -------------------------------------------------------------------
 
-        Reuses the upward propagation rules
-        (``_apply_propagation_rule_upward``) defined alongside the cascade
-        engine, applied here in a generalized form (any child → any parent,
-        not just Part → Master).
-
-        Parameters
-        ----------
-        table_expr : Table
-            A table or a restriction of one (e.g., ``Spectrum & key``).
-            A projection, join or aggregation is not accepted.
-
-        Returns
-        -------
-        Diagram
-            New Diagram restricted to the seed and its ancestors, with
-            per-ancestor restrictions accumulated through the FK graph.
-            Use ``diagram[T]`` to obtain a pre-restricted
-            ``QueryExpression`` for an ancestor, or ``diagram.counts()``
-            to preview row counts per ancestor.
-
-        Examples
-        --------
-        >>> trace = dj.Diagram.trace(Spectrum & {"recording_id": 5})
-        >>> trace[Session].fetch1("session_date")
-        >>> trace.counts()                # entity counts per ancestor
-        >>> trace["schema.Session"]       # FreeTable, when class isn't in scope
-
-        See Also
-        --------
-        :meth:`cascade` — the downstream mirror.
-        """
-        _require_table(table_expr, "Diagram.trace()")
-        conn = table_expr.connection
-        conn.dependencies.load_all_upstream()
-        node = table_expr.full_table_name
-
-        result = cls.__new__(cls)
-        nx.MultiDiGraph.__init__(result, conn.dependencies)
-        result._connection = conn
-        result.context = {}
-        result._cascade_restrictions = {}  # trace uses cascade-shape storage (OR semantics)
-        result._restrict_conditions = {}
-        result._restriction_attrs = {}
-        result._inexact_attrs = set()
-        result._mode = "trace"
-
-        # Include seed + all ancestors
-        ancestors = set(nx.ancestors(result, node)) | {node}
-        result.nodes_to_show = ancestors
-        result._expanded_nodes = set(ancestors)
-
-        # Seed restriction
-        restriction, restriction_attrs, exact = _seed_restriction(table_expr)
-        result._cascade_restrictions[node] = [restriction] if restriction else []
-        result._restriction_attrs[node] = restriction_attrs
-        if not exact:
-            result._inexact_attrs.add(node)
-
-        # Propagate upstream
-        result._propagate_restrictions_upstream(node)
-
-        # Trim graph to trace subgraph: only restricted tables (seed + ancestors).
-        keep = set(result._cascade_restrictions)
-        result.remove_nodes_from(set(result.nodes()) - keep)
-        result.nodes_to_show &= keep
-        result._expanded_nodes &= keep
-        return result
-
-    def _propagate_restrictions_upstream(self, start_node):
-        """
-        Propagate the seed's restriction upstream through the FK graph.
-
-        Symmetric to :meth:`_propagate_restrictions` but walks ``in_edges``
-        instead of ``out_edges`` and applies the upward rules
-        (``_apply_propagation_rule_upward``) at each real edge. Multiple
-        passes until no new ancestor is restricted; termination is
-        guaranteed because the dependency graph is a DAG.
-        """
-        sorted_nodes = topo_sort(self)
-        # Only propagate through ancestors of start_node
-        allowed_nodes = {start_node} | set(nx.ancestors(self, start_node))
-        propagated_edges = set()
-
-        restrictions = self._cascade_restrictions
-
-        any_new = True
-        while any_new:
-            any_new = False
-
-            # Walk in reverse topological order so children are processed
-            # before their parents — when we reach a parent, its restriction
-            # accumulates from all of its (already-processed) children.
-            for node in reversed(sorted_nodes):
-                if node not in restrictions or node not in allowed_nodes:
-                    continue
-
-                child_ft = self._restricted_table(node)
-                child_attrs = self._restriction_attrs.get(node, set())
-
-                # A renamed/aliased FK is now a direct parallel edge (keyed by
-                # the multigraph edge key), so in_edges yields the real parent
-                # with the correct attr_map directly — no alias-node hop.
-                for parent, _, ekey, edge_props in self.in_edges(node, keys=True, data=True):
-                    edge_key = (parent, node, ekey)
-                    if edge_key in propagated_edges:
-                        continue
-                    propagated_edges.add(edge_key)
-
-                    if parent not in allowed_nodes:
-                        continue
-
-                    attr_map = edge_props.get("attr_map", {})
-                    aliased = edge_props.get("aliased", False)
-                    was_new = parent not in restrictions
-                    self._apply_propagation_rule_upward(
-                        child_ft,
-                        child_attrs,
-                        parent,
-                        attr_map,
-                        aliased,
-                        "cascade",  # OR semantics for trace
-                        restrictions,
-                    )
-                    if was_new and parent in restrictions:
-                        any_new = True
-
-    def __getitem__(self, key):
-        """
-        Return a pre-restricted query expression (or FreeTable) for an
-        ancestor table in this trace.
-
-        Only meaningful for trace diagrams (constructed via
-        :meth:`Diagram.trace`). For ordinary diagrams, defers to
-        :class:`networkx.DiGraph`'s adjacency-dict lookup.
-
-        Parameters
-        ----------
-        key : type or str
-            A Table subclass (e.g. ``Session``) — returns a pre-restricted
-            ``QueryExpression``. Or a string giving the table's class name
-            or fully-qualified SQL name — returns a pre-restricted
-            ``FreeTable``.
-
-        Returns
-        -------
-        QueryExpression or FreeTable
-            The ancestor's table restricted to rows reachable via FK from
-            the seed of this trace.
-
-        Raises
-        ------
-        DataJointError
-            If the requested table is not in the trace's subgraph (i.e.
-            not an ancestor of the seed, and not the seed itself).
-
-        Examples
-        --------
-        >>> trace = dj.Diagram.trace(Spectrum & key)
-        >>> trace[Session].fetch1("session_date")     # class index
-        >>> trace["my_schema.Session"].to_dicts()     # string index → FreeTable
-        """
-        # Non-trace diagrams: defer to networkx adjacency lookup so existing
-        # `diagram[node_name]` patterns (used in diagram algebra, diagram tests)
-        # keep working.
-        if getattr(self, "_mode", None) != "trace":
-            return super().__getitem__(key)
-
-        from .table import Table
-
-        # Resolve `key` to a full table name
-        if isinstance(key, type) and issubclass(key, Table):
-            full_name = key.full_table_name
-        elif isinstance(key, Table):
-            full_name = key.full_table_name
-        elif isinstance(key, str):
-            # Accept either a class name (resolve via context) or a full SQL name
-            if "`" in key or '"' in key:
-                full_name = key
-            else:
-                # Class name — search graph nodes for a matching tail
-                candidates = [n for n in self.nodes() if n.lower().rstrip('`"').endswith(key.lower())]
-                if not candidates:
-                    raise DataJointError(f"Table {key!r} is not in this trace's subgraph " f"(not an ancestor of the seed).")
-                if len(candidates) > 1:
-                    raise DataJointError(
-                        f"Ambiguous table reference {key!r}: matches " f"{', '.join(candidates)}. Use a fully-qualified name."
-                    )
-                full_name = candidates[0]
-        else:
-            raise DataJointError(f"trace[...] expects a Table class, Table instance, or string; " f"got {type(key).__name__}.")
-
-        if full_name not in self._cascade_restrictions:
-            raise DataJointError(f"Table {full_name} is not in this trace's subgraph " f"(not an ancestor of the seed).")
-
-        # For class-typed key, return a restricted class instance; for string,
-        # return a FreeTable.
-        if isinstance(key, (type, Table)):
-            ft = self._restricted_table(full_name)
-            return ft
-        else:
-            return self._restricted_table(full_name)
-
-    def _restricted_table(self, node):
-        """
-        Return a FreeTable for ``node`` with this diagram's restrictions applied.
-
-        Cascade restrictions are OR-combined (a row is affected if ANY
-        FK reference points to a deleted row).  Restrict conditions are
-        AND-combined (a row is included only when ALL ancestor conditions
-        are satisfied).
-        """
+    def _restricted(self, name, table=None, restriction=None):
+        """``table`` (a FreeTable by default) restricted to the rows the node ``name`` holds."""
         from .table import FreeTable
 
-        ft = FreeTable(self._connection, node)
-        restrictions = (self._cascade_restrictions or self._restrict_conditions).get(node, [])
-        if not restrictions:
-            return ft
-        if self._cascade_restrictions:
-            # OR semantics — passing a list to restrict() creates an OrList
-            return ft.restrict(restrictions)
-        else:
-            # AND semantics — each restriction narrows further
-            for r in restrictions:
-                ft = ft.restrict(r)
-            return ft
+        if table is None:
+            table = FreeTable(self._connection, name)
+        if restriction is None:
+            restriction = self._restrictions[name]
+        if restriction is True:
+            return table
+        result = copy.copy(table)
+        result._restriction = AndList(table.restriction)
+        if restriction is False:
+            result._restriction.append(False)
+            return result
+        result._restriction.append(compile_term(restriction, self._connection.adapter))
+        attributes = reads(restriction)
+        result._restriction_attributes = set(table.restriction_attributes) | set(attributes or ())
+        result._restriction_attributes_exact = table._restriction_attributes_exact and attributes is not None
+        return result
 
-    def restrict(self, table_expr):
+    # --- delete --------------------------------------------------------------------
+
+    def delete(self, transaction: bool = True, prompt: bool | None = None, verify=False) -> dict:
         """
-        Apply restrict condition and propagate downstream.
+        Delete the rows the diagram holds, in one transaction.
 
-        AND at convergence — a child row is included only if it satisfies
-        *all* restricted ancestors. Used for export. Can be chained.
+        Only a diagram that is closed downward can be deleted: a downward
+        expansion without ``max_steps``, such as ``(Table & cond).cascade()``, a
+        ``+`` or ``*`` of such diagrams, or one less a diagram that is closed
+        upward, such as a trace. Its rows are then deleted with no row left that
+        references a deleted one.
 
-        Cannot be called on a Diagram produced by ``Diagram.cascade()``.
+        Inside the transaction, the delete reads the keys of every restriction
+        that it could not evaluate after other tables are deleted from into key
+        lists in client memory, runs the check of each
+        ``part_integrity="enforce"`` expansion again, and deletes table by
+        table, leaves first. A long key list is sent in batches, so the DELETE
+        of one table may run as several statements.
 
         Parameters
         ----------
-        table_expr : Table
-            A restriction of a table in the diagram. A projection, join or
-            aggregation is not accepted.
-
-        Returns
-        -------
-        Diagram
-            New Diagram with restrict conditions applied.
-        """
-        if self._cascade_restrictions:
-            raise DataJointError(
-                "Cannot apply restrict() on a Diagram produced by Diagram.cascade(). "
-                "cascade and restrict are mutually exclusive modes."
-            )
-        _require_table(table_expr, "Diagram.restrict()")
-        result = Diagram(self)
-        node = table_expr.full_table_name
-        if node not in result.nodes():
-            raise DataJointError(f"Table {node} is not in the diagram.")
-        # Seed restriction (AND accumulation)
-        restriction, restriction_attrs, exact = _seed_restriction(table_expr)
-        result._restrict_conditions.setdefault(node, AndList()).extend(restriction)
-        result._restriction_attrs.setdefault(node, set()).update(restriction_attrs)
-        if not exact:
-            result._inexact_attrs.add(node)
-        # Propagate downstream
-        result._propagate_restrictions(node, mode="restrict")
-        return result
-
-    def _propagate_restrictions(self, start_node, mode, part_integrity="enforce"):
-        """
-        Propagate restrictions from start_node to all its descendants.
-
-        Walks the dependency graph in topological order, applying
-        propagation rules at each edge. Only processes descendants of
-        start_node to avoid duplicate propagation when chaining.
-
-        Invariant (``part_integrity="cascade"``): each restricted Part fires
-        its own upward walk to its Master exactly once — deduplicated per
-        ``(part, master)`` pair (``visited_part_master_pairs``), not per
-        master — so a Master reached through several restricted Parts is
-        restricted from every one of them.
-        """
-
-        sorted_nodes = topo_sort(self)
-        # Only propagate through descendants of start_node
-        allowed_nodes = {start_node} | set(nx.descendants(self, start_node))
-        propagated_edges = set()
-        # Dedup upward part→master walks by (part, master) PAIR, not by master
-        # alone: distinct Parts of the same master can be restricted via
-        # different FK paths from the seed, and each must contribute its own
-        # master rows. Keying by master alone under-restricted the master when
-        # a second Part was reached later (silent integrity violation in
-        # part_integrity="cascade" mode). The pair set is finite and global
-        # across passes, so the multi-pass loop still terminates.
-        visited_part_master_pairs = set()
-
-        restrictions = self._cascade_restrictions if mode == "cascade" else self._restrict_conditions
-
-        # Seed-is-Part case: when the seed itself is a Part and part_integrity="cascade",
-        # the main loop's part_integrity block (which fires inside `out_edges`)
-        # cannot trigger from the seed because a leaf Part has no out-edges.
-        # Trigger the upward propagation explicitly for the seed. See #1429.
-        if part_integrity == "cascade" and mode == "cascade":
-            seed_master = extract_master(start_node)
-            if seed_master and seed_master in self.nodes() and (start_node, seed_master) not in visited_part_master_pairs:
-                visited_part_master_pairs.add((start_node, seed_master))
-                if self._propagate_part_to_master(start_node, seed_master, mode, restrictions):
-                    allowed_nodes.add(seed_master)
-                    allowed_nodes.update(nx.descendants(self, seed_master))
-
-        # Multiple passes to handle part_integrity="cascade" upward propagation.
-        # When a part table triggers its master to join the cascade, the master's
-        # other descendants need processing in a subsequent pass. The loop
-        # terminates when no new nodes are added — guaranteed in a DAG.
-        any_new = True
-        while any_new:
-            any_new = False
-
-            for node in sorted_nodes:
-                if node not in restrictions or node not in allowed_nodes:
-                    continue
-
-                # Build parent FreeTable with current restriction
-                parent_ft = self._restricted_table(node)
-
-                parent_attrs = self._restriction_attrs.get(node, set())
-
-                # A renamed/aliased FK is now a direct parallel edge (keyed by
-                # the multigraph edge key), so out_edges yields the real child
-                # with the correct attr_map directly — no alias-node hop.
-                for _, target, ekey, edge_props in self.out_edges(node, keys=True, data=True):
-                    attr_map = edge_props.get("attr_map", {})
-                    aliased = edge_props.get("aliased", False)
-
-                    edge_key = (node, target, ekey)
-                    if edge_key in propagated_edges:
-                        continue
-                    propagated_edges.add(edge_key)
-                    was_new = target not in restrictions
-                    self._apply_propagation_rule(
-                        parent_ft,
-                        parent_attrs,
-                        target,
-                        attr_map,
-                        aliased,
-                        mode,
-                        restrictions,
-                    )
-                    if was_new and target in restrictions:
-                        any_new = True
-
-                    # part_integrity="cascade": propagate up from part to master
-                    # via the actual FK graph path, applying upward propagation
-                    # rules at each edge. Handles Part-of-Part chains and
-                    # renamed FKs (via .proj()), unlike the prior implementation
-                    # which assumed shared PK attribute names. See #1429.
-                    # Deduped per (part, master) pair — every restricted Part
-                    # of a master contributes its own master rows.
-                    if part_integrity == "cascade" and mode == "cascade":
-                        master_name = extract_master(target)
-                        if (
-                            master_name
-                            and master_name in self.nodes()
-                            and (target, master_name) not in visited_part_master_pairs
-                        ):
-                            visited_part_master_pairs.add((target, master_name))
-                            propagated = self._propagate_part_to_master(target, master_name, mode, restrictions)
-                            if propagated:
-                                allowed_nodes.add(master_name)
-                                allowed_nodes.update(nx.descendants(self, master_name))
-                                any_new = True
-
-    def _apply_propagation_rule(
-        self,
-        parent_ft,
-        parent_attrs,
-        child_node,
-        attr_map,
-        aliased,
-        mode,
-        restrictions,
-    ):
-        """
-        Apply one of the 3 propagation rules to a parent→child edge.
-
-        Rules (from table.py restriction propagation):
-
-        1. Non-aliased AND parent restriction attrs ⊆ FK attrs ⊆ child PK:
-           Copy parent restriction directly.
-        2. Aliased FK (attr_map renames columns):
-           ``parent.proj(**{fk: pk for fk, pk in attr_map.items()})``
-        3. Otherwise (non-aliased): ``parent.proj()``
-
-        Copying is exact only when the restriction names attributes that this
-        foreign key carries and the foreign key lies in the child's primary
-        key. A restriction on an attribute that the child inherits through
-        another foreign key would select child rows by that attribute instead
-        of by the parent rows they reference. A secondary foreign key may be
-        NULL, and then the child row references no parent row at all.
-        Copying also requires the restriction's attributes to be known exactly:
-        those of a string condition are parsed from its SQL text.
-        """
-        child_pk = self.nodes[child_node].get("primary_key", set())
-        exact = parent_ft.full_table_name not in self._inexact_attrs
-
-        if exact and not aliased and parent_attrs and parent_attrs <= set(attr_map) <= child_pk:
-            # Rule 1: copy parent restriction directly
-            parent_restr = restrictions.get(
-                parent_ft.full_table_name,
-                [] if mode == "cascade" else AndList(),
-            )
-            if mode == "cascade":
-                restrictions.setdefault(child_node, []).extend(parent_restr)
-            else:
-                restrictions.setdefault(child_node, AndList()).extend(parent_restr)
-            child_attrs = set(parent_attrs)
-        elif aliased:
-            # Rule 2: aliased FK — project with renaming
-            child_item = parent_ft.proj(**{fk: pk for fk, pk in attr_map.items()})
-            if mode == "cascade":
-                restrictions.setdefault(child_node, []).append(child_item)
-            else:
-                restrictions.setdefault(child_node, AndList()).append(child_item)
-            child_attrs = set(attr_map.keys())
-        else:
-            # Rule 3: non-aliased, not a pure copy — project
-            child_item = parent_ft.proj()
-            if mode == "cascade":
-                restrictions.setdefault(child_node, []).append(child_item)
-            else:
-                restrictions.setdefault(child_node, AndList()).append(child_item)
-            child_attrs = set(attr_map.values())
-
-        self._restriction_attrs.setdefault(child_node, set()).update(child_attrs)
-
-    def _apply_propagation_rule_upward(
-        self, child_ft, child_attrs, parent_node, attr_map, aliased, mode, restrictions, copy_allowed=True
-    ):
-        """
-        Apply the symmetric (upward) propagation rule to a parent←child edge.
-
-        Inverts `_apply_propagation_rule`: derives a restriction on the parent
-        from a restriction on the child, following the FK chain in reverse.
-        Used by part_integrity="cascade" to propagate a Part's restriction up
-        to its Master, transparently handling renamed FKs (via .proj()) and
-        Part-of-Part chains. See #1429.
-
-        Edge metadata convention (matches `_apply_propagation_rule`):
-        - `attr_map`: dict mapping child column → parent (referenced) column.
-        - `aliased`: True iff any column was renamed across the FK.
-
-        Rules (symmetric to the forward rules in `_apply_propagation_rule`):
-
-        1. Non-aliased AND child restriction attrs ⊆ parent PK:
-           Copy child restriction directly (attrs are shared by name).
-        2. Aliased FK (attr_map renames columns):
-           ``child.proj(**{parent: child for child, parent in attr_map.items()})``
-           — reverses the renaming so the result has parent's column names.
-        3. Non-aliased AND child restriction attrs ⊄ parent PK:
-           ``child.proj(*attr_map.keys())`` — project child onto its FK columns
-           (which, being non-aliased, share names with parent's PK columns) so
-           the subsequent restriction on the parent joins on the right columns.
-
-        ``copy_allowed=False`` disables Rule 1, so the parent is restricted to
-        the rows that the restricted child rows actually reference. Copying
-        the child's condition would also select parent rows that no child row
-        references. Rule 1 also requires the child restriction's attributes to
-        be known exactly, as in the forward rule.
-        """
-        parent_pk = self.nodes[parent_node].get("primary_key", set())
-        exact = child_ft.full_table_name not in self._inexact_attrs
-
-        if copy_allowed and exact and not aliased and child_attrs and child_attrs <= parent_pk:
-            # Backward Rule 1: copy child restriction directly
-            child_restr = restrictions.get(
-                child_ft.full_table_name,
-                [] if mode == "cascade" else AndList(),
-            )
-            if mode == "cascade":
-                restrictions.setdefault(parent_node, []).extend(child_restr)
-            else:
-                restrictions.setdefault(parent_node, AndList()).extend(child_restr)
-            parent_attrs = set(child_attrs)
-        elif aliased:
-            # Backward Rule 2: reverse rename
-            parent_item = child_ft.proj(**{pk: fk for fk, pk in attr_map.items()})
-            if mode == "cascade":
-                restrictions.setdefault(parent_node, []).append(parent_item)
-            else:
-                restrictions.setdefault(parent_node, AndList()).append(parent_item)
-            parent_attrs = set(attr_map.values())  # parent's PK column names
-        else:
-            # Backward Rule 3: project child to its FK columns (which by name
-            # match parent's PK columns in the non-aliased case). For primary
-            # FKs (attr_map.keys() ⊆ child_pk) this is a no-op since
-            # ``proj()`` already returns the PK. For non-primary FKs this
-            # explicitly carries the FK columns into the projection so the
-            # subsequent restriction on the parent joins on the right columns.
-            parent_item = child_ft.proj(*attr_map.keys())
-            if mode == "cascade":
-                restrictions.setdefault(parent_node, []).append(parent_item)
-            else:
-                restrictions.setdefault(parent_node, AndList()).append(parent_item)
-            parent_attrs = set(attr_map.values())
-
-        self._restriction_attrs.setdefault(parent_node, set()).update(parent_attrs)
-
-    def _propagate_part_to_master(self, part_node, master_name, mode, restrictions):
-        """
-        Walk the FK graph from `part_node` up to `master_name`, applying
-        `_apply_propagation_rule_upward` at each real edge along the path.
-
-        Returns True if any propagation occurred. Handles Part-of-Part chains
-        by walking the full path (intermediate Parts get restricted too) and
-        renamed FKs via the upward rules.
-
-        Alias nodes (integer-named graph nodes inserted for aliased edges)
-        are transparent — both half-edges carry the same `attr_map` props,
-        so we read props from one and skip the alias node when walking.
-
-        After the walk, the master's restriction is **materialized** to a
-        literal value tuple via ``to_arrays()``. This is required for
-        correctness on **every backend**, not merely to avoid MySQL error
-        1093. ``Table.delete`` executes per-table deletes in reverse
-        topological order (leaves first), so the Part is deleted *before* the
-        Master. The master's restriction is derived from that Part, so if it
-        were left as a live subquery it would evaluate to empty once the Part
-        rows are gone — and the Master would silently escape deletion,
-        reintroducing the very compositional-integrity violation this walk
-        exists to prevent. Materializing the master's primary keys to a static
-        value set at plan time (before any rows are deleted) captures them
-        while the Part still exists, so the master delete becomes
-        ``WHERE ... IN (literal-list)``.
-
-        (Secondary benefit: the literal set also sidesteps the self-referential
-        ``WHERE ... IN (SELECT ... FROM <part>)`` subquery that MySQL rejects
-        with error 1093 — but note the delete-order reason above applies to
-        PostgreSQL too, so this must not be made a MySQL-only optimization.)
-
-        Limitations
-        -----------
-        - **Single FK path**: ``nx.shortest_path`` returns *one* path from
-          ``master_name`` to ``part_node``. If a Part is reachable from its
-          Master through multiple distinct FK chains (e.g. references two
-          different intermediate Parts), restrictions through the
-          non-shortest paths are not applied. This pattern is unusual; if a
-          schema hits it, the user is responsible for restricting the
-          additional paths explicitly via ``part_integrity="ignore"`` plus
-          manual ``delete()`` calls.
-        - **Memory cost of materialization**: ``master_ft.proj().to_arrays()``
-          pulls the matching master primary keys into Python memory. Cost is
-          bounded by the count of *distinct* master rows referenced by the
-          matching parts — typically small for surgical cascades, but can
-          grow with bulk cascades on tables with many master rows. Cascade
-          *preview* (``Diagram.cascade(...).counts()``) pays the same cost.
-        """
-        try:
-            path = nx.shortest_path(self, master_name, part_node)
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
-            return False
-
-        # The path is a sequence of real tables (no alias nodes exist anymore).
-        real_path = list(path)
-        if len(real_path) < 2 or real_path[-1] != part_node or real_path[0] != master_name:
-            return False
-
-        # The walk restricts the intermediate parts only to carry the
-        # restriction up to the master. Those restrictions reference the
-        # descendant part, which is deleted first, so they are restored once
-        # the master is materialized. The master then cascades back down to
-        # all of its parts.
-        intermediates = real_path[1:-1]
-        # Copy each node's attribute set too: the walk below extends it in place.
-        saved = {
-            node: (
-                copy.copy(restrictions[node]) if node in restrictions else None,
-                set(self._restriction_attrs[node]) if node in self._restriction_attrs else None,
-                node in self._inexact_attrs,
-            )
-            for node in intermediates
-        }
-
-        # Walk real_path in reverse (child → parent direction). For each
-        # adjacent (parent, child) pair, look up the FK edge props.
-        any_propagated = False
-        for i in range(len(real_path) - 1, 0, -1):
-            child = real_path[i]
-            parent = real_path[i - 1]
-            edge_props = self._edge_props(parent, child)
-            if edge_props is None:
-                return any_propagated  # Path broken (shouldn't happen if shortest_path succeeded)
-
-            attr_map = edge_props.get("attr_map", {})
-            aliased = edge_props.get("aliased", False)
-            child_ft = self._restricted_table(child)
-            child_attrs = self._restriction_attrs.get(child, set())
-
-            # The lift is existential: a master joins the cascade only if one
-            # of its part rows did, so the part's condition is never copied.
-            self._apply_propagation_rule_upward(
-                child_ft,
-                child_attrs,
-                parent,
-                attr_map,
-                aliased,
-                mode,
-                restrictions,
-                copy_allowed=False,
-            )
-            any_propagated = True
-
-        # Materialize the master's restriction so subsequent forward cascade
-        # doesn't produce self-referential subqueries. Replace the master's
-        # accumulated query restrictions with a literal value tuple.
-        if any_propagated and master_name in restrictions:
-            from .condition import make_condition
-            from .table import FreeTable
-
-            master_ft = self._restricted_table(master_name)
-            master_pk_values = master_ft.proj().to_arrays()
-            if mode == "cascade":
-                bare_master = FreeTable(self._connection, master_name)
-                if len(master_pk_values) > 0:
-                    materialized = make_condition(
-                        bare_master,
-                        master_pk_values,
-                        bare_master.restriction_attributes,
-                    )
-                    restrictions[master_name] = [materialized]
-                else:
-                    # No matching master rows — false restriction so master is
-                    # included with zero matches in counts/iter.
-                    restrictions[master_name] = [False]
-                self._restriction_attrs.setdefault(master_name, set())
-                self._inexact_attrs.discard(master_name)  # now a literal primary-key condition
-
-        for node, (restriction, attrs, inexact) in saved.items():
-            if restriction is None:
-                restrictions.pop(node, None)
-            else:
-                restrictions[node] = restriction
-            if attrs is None:
-                self._restriction_attrs.pop(node, None)
-            else:
-                self._restriction_attrs[node] = attrs
-            if inexact:
-                self._inexact_attrs.add(node)
-            else:
-                self._inexact_attrs.discard(node)
-
-        return any_propagated
-
-    def _edge_props(self, parent, child):
-        """
-        Return the FK edge properties for a direct ``parent → child`` foreign
-        key, or ``None`` if there is no such edge. When multiple parallel FKs
-        exist between the pair, the first one is returned (consistent with the
-        single-FK-path limitation documented on ``_propagate_part_to_master``).
-        """
-        data = self.get_edge_data(parent, child)
-        if not data:
-            return None
-        return next(iter(data.values()))
-
-    def counts(self):
-        """
-        Return affected row counts per table without modifying data.
+        transaction : bool, optional
+            If True (default), delete in a transaction of its own. With False,
+            the delete runs in the caller's transaction, if any, asks nothing,
+            and neither commits nor rolls back.
+        prompt : bool, optional
+            If True, show the number of rows to delete from each table and ask
+            before committing, with the transaction open until the answer.
+            Default: ``dj.config["safemode"]``.
+        verify : bool or dict, optional
+            ``True`` compares the number of rows deleted from each table with the
+            diagram's last ``counts()``; a ``dict`` gives the expected counts by
+            full table name. If any count differs, the delete rolls back and
+            raises. Default False: nothing is compared.
 
         Returns
         -------
         dict[str, int]
-            Mapping of full table name to affected row count.
+            The number of rows deleted from each table, leaves first.
+
+        Raises
+        ------
+        DataJointError
+            If the diagram is not closed downward, if ``verify=True`` and
+            ``counts()`` was never called, if an ``"enforce"`` check fails, or if
+            the counts differ from ``verify``. Nothing is deleted.
+
+        Examples
+        --------
+        >>> d = (Session & {"subject_id": 1}).cascade()
+        >>> d.counts()  # the preview: rows per table
+        >>> d.delete(verify=True, prompt=False)  # rolls back unless the counts still hold
         """
-        restrictions = self._cascade_restrictions or self._restrict_conditions
-        if not restrictions:
-            raise DataJointError(
-                "No restrictions applied. " "Use Diagram.cascade(table_expr) or diag.restrict(table_expr) first."
-            )
+        from .delete import run_delete
 
-        result = {}
-        for ft in self:
-            if ft.full_table_name in restrictions:
-                count = len(ft)
-                result[ft.full_table_name] = count
-                logger.info("{table} ({count} tuples)".format(table=ft.full_table_name, count=count))
-        return result
+        self._check_deletable()
+        if verify is True:
+            if self._last_counts is None:
+                raise DataJointError(
+                    "delete(verify=True) compares the rows deleted with the diagram's last counts(), "
+                    "but counts() was never called on this diagram. Call counts() first, or pass "
+                    "the expected counts as a dict."
+                )
+            expected = dict(self._last_counts)
+        elif isinstance(verify, dict):
+            expected = dict(verify)
+        elif verify is False or verify is None:
+            expected = None
+        else:
+            raise DataJointError(f"verify takes True, False, or a dict of counts, not {verify!r}.")
+        return run_delete(self._connection, lambda: self, transaction, prompt, expected)
 
-    def __iter__(self):
+    def _check_deletable(self) -> None:
+        """Raise unless the diagram is closed downward."""
+        if self._closed_down:
+            return
+        raise DataJointError(
+            f"This diagram cannot be deleted: it is not closed downward, because {self._down_reason}. "
+            "Deleting it could leave rows that reference deleted rows. Build a diagram to delete with "
+            'seed.cascade() or dj.Diagram.expand(seed, "down"), combine such diagrams with + and *, '
+            "and subtract from them only diagrams that are closed upward, such as traces. "
+            'See "Deleting a diagram" in the Diagram specification.'
+        )
+
+    def _delete_steps(self, keys) -> list:
         """
-        Iterate over nodes in topological order (parents first).
+        The DELETE of each node, leaves first: its full table name and its restriction.
 
-        Yields restricted ``FreeTable`` objects when cascade or restrict
-        conditions have been applied, unrestricted ``FreeTable`` otherwise.
-        """
-        for node in topo_sort(self):
-            if node in self.nodes_to_show:
-                yield self._restricted_table(node)
+        A delete runs leaves first, so a restriction evaluated when its own DELETE
+        runs must not read a table deleted from before it. Every restriction that
+        reads a table other than a proper ancestor of its node (such as the lift
+        of a master from its parts, a seed restricted by a descendant, a subquery
+        on the node's own table, or the right operand of a difference), a string
+        condition with a subquery, or keys read when the diagram was built, is
+        replaced by the primary keys it selects, read into a key list in client
+        memory before anything is deleted. The others stay subqueries: the tables
+        they read are deleted after their node.
 
-    def __reversed__(self):
-        """
-        Iterate in reverse topological order (leaves first).
+        Each replacement belongs to its own node. A node whose restriction is the
+        same term as that of a parent, through a required foreign key that keeps
+        the attribute names, and that reads only the parent's primary key, reads
+        the parent's keys instead of holding its own: it selects the rows that
+        reference those parent rows. No other node's restriction is changed,
+        because one term can stand for the rows of several tables.
 
-        Same as ``__iter__`` but reversed — useful for cascading
-        deletes and drops.
-        """
-        for node in reversed(topo_sort(self)):
-            if node in self.nodes_to_show:
-                yield self._restricted_table(node)
+        Before that, the check of each ``"enforce"`` expansion runs again. For a
+        downward one, the master rows it holds are held as keys, each of its
+        part rows must have its master among them, and its parts are deleted as
+        all part rows of those masters, with the rows that depend on them.
 
-    def prune(self):
-        """
-        Remove tables with zero matching rows from the diagram.
+        Call it inside the delete's transaction.
 
-        Without prior restrictions, removes physically empty tables.
-        After ``restrict()``, removes tables where the restricted query
-        yields zero rows. Cannot be used on a cascade Diagram (cascade
-        is for delete, where zero-count tables must remain in the graph
-        to handle concurrent inserts safely).
+        Parameters
+        ----------
+        keys : KeyLists
+            The key lists of this delete.
 
         Returns
         -------
-        Diagram
-            New Diagram with empty tables removed.
+        list[tuple[str, object]]
+            Each node's full table name and the restriction of its DELETE, as a
+            term: True for all rows, or None for a node that holds no rows.
         """
+        graph = self._graph
+        schema = _traversal_schema(self._connection)
+        node_level: dict = {}
+        for record in self._enforced:
+            self._check_again(record, schema, keys, node_level)
+        held: dict = {}  # node -> the key list (or False) its restriction selects
+        restrictions = {}
+        order = self._order()
+        for name in order:
+            original = self._restrictions[name]
+            r = node_level.get(name, original)
+            if r is not True and r is not False:
+                ancestors = nx.ancestors(graph, name) if name in graph else set()
+                if any(t is None or t not in ancestors for t in tables_read(r)):
+                    shared = self._parent_keys(schema, name, r, held) if r is original else None
+                    if shared is not None:
+                        r = shared
+                    else:
+                        r = keys.materialize(name, self._primary_key(name, schema), r)
+                    if name not in node_level:
+                        held[name] = r
+            restrictions[name] = r
+        return [(name, None if restrictions[name] is False else restrictions[name]) for name in reversed(order)]
+
+    def _parent_keys(self, schema, name, r, held):
+        """
+        The keys held for a parent whose restriction is ``r`` itself, if they select the same rows of ``name``.
+
+        They do when the foreign key to the parent is required and keeps the
+        attribute names, ``r`` reads only the parent's primary key, and the keys
+        are on attributes of that primary key: each row of ``name`` then meets
+        ``r`` exactly when the parent row it references does. None if no parent
+        qualifies.
+        """
+        if name not in schema.tables:
+            return None
+        attrs = reads(r)
+        if attrs is None:
+            return None
+        for fk in schema.fks_of(name):
+            parent = fk.parent
+            if parent not in held or self._restrictions.get(parent) is not r:
+                continue
+            if fk.renamed or schema.is_nullable(fk):
+                continue
+            parent_key = set(schema.primary_key(parent))
+            keys = held[parent]
+            if attrs <= parent_key and (keys is False or set(keys.attrs) <= parent_key):
+                return keys
+        return None
+
+    def _primary_key(self, name, schema) -> tuple:
+        if name in schema.tables:
+            return schema.primary_key(name)
         from .table import FreeTable
 
-        if self._cascade_restrictions:
-            raise DataJointError(
-                "prune() cannot be used on a Diagram produced by Diagram.cascade(). "
-                "Cascade diagrams must retain all descendant tables for safe deletion."
-            )
+        return tuple(FreeTable(self._connection, name).primary_key)
 
-        result = Diagram(self)
+    def _check_again(self, record, schema, keys, node_level) -> None:
+        """
+        Run the check of one ``"enforce"`` expansion again, inside the delete's transaction.
 
-        if result._restrict_conditions:
-            for node in list(result._restrict_conditions):
-                if len(result._restricted_table(node)) == 0:
-                    result._restrict_conditions.pop(node)
-                    result._restriction_attrs.pop(node, None)
-                    result._inexact_attrs.discard(node)
-                    result.nodes_to_show.discard(node)
+        Down: for each master whose parts the check compares, the master rows the
+        expansion holds are held as keys; every part row the expansion holds, of
+        each compared part, must have its master among them. Each part of the
+        group that the expansion reaches is then deleted as every part row of
+        those masters, and the rows that depend on the parts follow them, so a
+        part row inserted since the diagram was built is deleted only with its
+        master. This applies to each node where the diagram holds exactly the
+        expansion's rows; elsewhere the check alone runs. Up: every master row
+        the expansion holds must still come with all its part rows.
+        """
+        r = record.restrictions
+        if record.direction == "up":
+            for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
+                for part in schema.members(master)[1:]:
+                    count = self._count_split(schema, record.seeds, "up", False, master, part, r)
+                    if count:
+                        self._report_split("up", "enforce", master, part, count)
+            return
+        narrowed: dict = {}
+        for master in sorted({schema.group_of[t] for t in r if t in schema.group_of}):
+            parts = schema.members(master)[1:]
+            compared = [p for p in parts if self._compared_down(schema, record, p)]
+            if not compared or r.get(master, False) is True:
+                continue
+            held = r.get(master, False)
+            if held is not False:
+                held = keys.materialize(master, schema.primary_key(master), held)
+            for part in compared:
+                # the master rows of the part rows held, less the master keys held, compared in
+                # client memory: a restriction to the rows outside a key list would send the whole
+                # list in one statement, which PostgreSQL checks row by row against each key
+                reached = lift(schema, part, r[part])
+                count = keys.count_outside(master, schema.primary_key(master), reached, held)
+                if count:
+                    self._report_split("down", "enforce", master, part, count)
+            for part in parts:
+                if r.get(part, False) is not False:
+                    narrowed[part] = reexpand(schema, part, held)
+        if not narrowed:
+            return
+        # the diagram is this expansion alone: a node that holds all rows or none can be replaced too
+        alone = r.keys() == self._restrictions.keys() and all(self._restrictions[t] is r[t] for t in r)
+        for name, term in _narrow_down(schema, record, narrowed).items():
+            if term is r[name] or self._restrictions.get(name, False) is not r[name]:
+                continue
+            if isinstance(r[name], bool) and not alone:
+                continue
+            node_level[name] = term
+
+    @staticmethod
+    def _compared_down(schema, record, part) -> bool:
+        """Whether the downward check compares ``part``: the seed, or reached through a foreign key from outside its group."""
+        r = record.restrictions
+        if r.get(part, False) is False:
+            return False
+        if record.seeds.get(part, False) is not False:
+            return True
+        return any(fk.parent in r and r[fk.parent] is not False for fk in schema.fks_of(part) if not schema.is_free(fk))
+
+    def __getitem__(self, key):
+        """
+        Return table ``key`` restricted to the rows its node holds.
+
+        Parameters
+        ----------
+        key : type, Table, or str
+            A table class or instance gives an instance of that class,
+            ``T() & condition``, so its methods and part-table attributes keep
+            working. A string, a class name or a full table name, gives the user's
+            class when the diagram's context resolves it, and otherwise a
+            ``FreeTable``.
+
+        Raises
+        ------
+        DataJointError
+            If the table is not a node of the diagram.
+        """
+        full_name, table = self._resolve_table(key, self._restrictions)
+        if full_name not in self._restrictions:
+            raise DataJointError(f"Table {full_name} is not in the diagram.")
+        return self._restricted(full_name, table)
+
+    def _resolve_table(self, key, names):
+        """
+        The full table name that ``key`` names, and an instance of its class.
+
+        A class name is looked up among ``names``. The instance is None when the
+        diagram's context does not resolve a string to the user's class.
+        """
+        table = None
+        if isinstance(key, type) and issubclass(key, Table):
+            table = key()
+            full_name = table.full_table_name
+        elif isinstance(key, Table):
+            full_name = key.full_table_name
+            table = copy.copy(key)
+            table._restriction = AndList()
+            table._restriction_attributes = None
+            table._restriction_attributes_exact = True
+            table._top = None
+        elif isinstance(key, str):
+            if "`" in key or '"' in key:
+                full_name = key
+            else:
+                candidates = [
+                    n
+                    for n in names
+                    if lookup_class_name(n, self.context) == key or n.lower().rstrip('`"').endswith(key.lower())
+                ]
+                if not candidates:
+                    raise DataJointError(f"Table {key!r} is not in the diagram.")
+                exact = [n for n in candidates if lookup_class_name(n, self.context) == key]
+                candidates = exact or candidates
+                if len(candidates) > 1:
+                    raise DataJointError(
+                        f"Ambiguous table reference {key!r}: matches {', '.join(candidates)}. Use a full table name."
+                    )
+                full_name = candidates[0]
+            class_name = lookup_class_name(full_name, self.context)
+            cls = self._resolve_class(class_name) if class_name else None
+            if cls is not None:
+                table = cls()
         else:
-            # Unrestricted: check physical row counts
-            for node in list(result.nodes_to_show):
-                ft = FreeTable(self._connection, node)
-                if len(ft) == 0:
-                    result.nodes_to_show.discard(node)
+            raise DataJointError(
+                f"Diagram indexing expects a Table class, a Table instance, or a string; got {type(key).__name__}."
+            )
+        return full_name, table
 
+    def counts(self) -> dict:
+        """
+        Return the number of rows each node holds, without modifying data.
+
+        All nodes are counted in one transaction, which reads one snapshot of the
+        database, so the counts agree with each other. Inside a transaction that is
+        already open, the counts are read in it. The diagram keeps the result of
+        its last ``counts()``.
+
+        Returns
+        -------
+        dict[str, int]
+            Full table name to row count, with one entry for every node.
+        """
+        connection = self._connection
+        own = not connection.in_transaction
+        if own:
+            if connection.adapter.backend == "postgresql":
+                connection.query(connection.adapter.start_transaction_sql("REPEATABLE READ"))
+                connection._in_transaction = True
+            else:
+                connection.start_transaction()
+        try:
+            result = {}
+            for name in self._order():
+                result[name] = 0 if self._restrictions[name] is False else len(self._restricted(name))
+                logger.info("{table} ({count} tuples)".format(table=name, count=result[name]))
+        finally:
+            if own:
+                connection.cancel_transaction()
+        self._last_counts = dict(result)
         return result
+
+    def __iter__(self):
+        """Iterate over the nodes in topological order (parents first), each a FreeTable restricted to its rows."""
+        for name in self._order():
+            yield self._restricted(name)
+
+    def __reversed__(self):
+        """Iterate over the nodes in reverse topological order (leaves first)."""
+        for name in reversed(self._order()):
+            yield self._restricted(name)
+
+    def __contains__(self, table) -> bool:
+        if isinstance(table, str):
+            return table in self._restrictions
+        try:
+            return table.full_table_name in self._restrictions
+        except AttributeError:
+            return False
+
+    def __len__(self) -> int:
+        return len(self._restrictions)
 
     def _make_graph(self) -> nx.MultiDiGraph:
         """
@@ -1423,18 +1420,20 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         # primary-key attribute of their own beyond what they inherit through
         # foreign keys. These are drawn with an underlined label. ("Schema
         # dimension" / "axis" is the documented term for such a table.)
-        # Filter nodes_to_show to only include nodes that exist in the graph.
+        # Only the diagram's nodes that exist in the graph are drawn.
         # Sorted, because the rendered output follows this order: table names
         # are strings, whose hashes are salted per process, so iterating the set
         # would emit nodes, edges and clusters in a different order on every
         # run (#1551).
-        valid_nodes = sorted(self.nodes_to_show.intersection(set(self.nodes())))
+        source = self._graph
+        valid_nodes = sorted(set(self._restrictions).intersection(set(source.nodes())))
+        introduces_dimension = {}
         for name in valid_nodes:
             foreign_attributes = set(
-                attr for p in self.in_edges(name, data=True) for attr in p[2]["attr_map"] if p[2]["primary"]
+                attr for p in source.in_edges(name, data=True) for attr in p[2]["attr_map"] if p[2]["primary"]
             )
-            self.nodes[name]["introduces_dimension"] = (
-                "primary_key" in self.nodes[name] and foreign_attributes < self.nodes[name]["primary_key"]
+            introduces_dimension[name] = (
+                "primary_key" in source.nodes[name] and foreign_attributes < source.nodes[name]["primary_key"]
             )
         # Construct the drawing graph and rename nodes to class names. A
         # MultiDiGraph is used so parallel FKs between the same pair of tables
@@ -1445,13 +1444,14 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         # into the dot source with str(), so the primary-key set is stored sorted.
         graph = nx.MultiDiGraph()
         for name in valid_nodes:
-            attrs = dict(self.nodes[name])
+            attrs = {k: v for k, v in source.nodes[name].items() if k != "nullable"}
             if "primary_key" in attrs:
                 attrs["primary_key"] = sorted(attrs["primary_key"])
+            attrs["introduces_dimension"] = introduces_dimension[name]
             graph.add_node(name, **attrs)
         graph.add_edges_from(
             sorted(
-                ((u, v, k, d) for u, v, k, d in self.edges(valid_nodes, keys=True, data=True) if v in graph),
+                ((u, v, k, d) for u, v, k, d in source.edges(valid_nodes, keys=True, data=True) if v in graph),
                 key=lambda edge: (edge[0], edge[1], str(edge[2])),
             )
         )
@@ -1468,7 +1468,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         """
         Apply collapse logic to the graph.
 
-        Nodes in nodes_to_show but not in _expanded_nodes are collapsed into
+        Nodes of the diagram not in _expanded_nodes are collapsed into
         single schema nodes.
 
         Parameters
@@ -1482,8 +1482,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             Modified graph and mapping of collapsed schema labels to their table count.
         """
         # Filter to valid nodes (those that exist in the underlying graph)
-        valid_nodes = self.nodes_to_show.intersection(set(self.nodes()))
-        valid_expanded = self._expanded_nodes.intersection(set(self.nodes()))
+        graph_nodes = set(self._graph.nodes())
+        valid_nodes = set(self._restrictions).intersection(graph_nodes)
+        valid_expanded = self._expanded_nodes.intersection(graph_nodes)
 
         # If all nodes are expanded, no collapse needed
         if valid_expanded >= valid_nodes:
@@ -1743,7 +1744,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         schema_map = {}  # class_name -> schema_name
         schema_modules = {}  # schema_name -> set of module names
 
-        for full_name in sorted(self.nodes_to_show):
+        for full_name in sorted(self._restrictions):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
                 class_name = lookup_class_name(full_name, self.context) or full_name
@@ -2128,7 +2129,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         schema_map = {}  # class_name -> schema_name
         schema_modules = {}  # schema_name -> set of module names
 
-        for full_name in sorted(self.nodes_to_show):
+        for full_name in sorted(self._restrictions):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
                 class_name = lookup_class_name(full_name, self.context) or full_name

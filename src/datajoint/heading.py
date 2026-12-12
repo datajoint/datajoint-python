@@ -576,7 +576,11 @@ class Heading:
             ("double precision", True): np.float64,
         }
 
-        sql_literals = ["CURRENT_TIMESTAMP"]
+        # A default the server reports as an SQL expression, such as
+        # CURRENT_TIMESTAMP(3) or MariaDB's current_timestamp(), is written unquoted.
+        sql_literal = re.compile(r"(CURRENT_TIMESTAMP|now)(\(\d*\))?", flags=re.I)
+        # date and datetime are outside TEMPORAL but take a quoted literal default too
+        date_type = re.compile(r"(date|datetime)(\s*\(\d+\))?", flags=re.I)
 
         # additional attribute properties
         for attr in attributes:
@@ -672,7 +676,11 @@ class Heading:
             if attr["in_key"] and (attr["is_blob"] or attr["json"]):
                 raise DataJointError("Blob or JSON attributes are not allowed in the primary key")
 
-            if attr["string"] and attr["default"] is not None and attr["default"] not in sql_literals:
+            if (
+                (attr["string"] or date_type.fullmatch(attr["type"]))
+                and attr["default"] is not None
+                and not sql_literal.fullmatch(attr["default"])
+            ):
                 attr["default"] = '"%s"' % attr["default"]
 
             if attr["nullable"]:  # nullable fields always default to null

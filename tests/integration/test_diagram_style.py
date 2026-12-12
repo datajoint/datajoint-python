@@ -161,17 +161,21 @@ def test_mermaid_matches_modernized_notation(schema_by_backend):
         definition = "subject_id : int32"
 
     @schema
+    class Scanner(dj.Lookup):
+        definition = "scanner_id : int32"
+
+    @schema
     class Scan(dj.Imported):
-        definition = "-> Subject\nscan_id : int32"  # composite PK -> thin edges
+        definition = "-> Subject\n-> Scanner"  # composite PK -> thin edges
 
         class Field(dj.Part):
             definition = "-> master\nfield_id : int32"
 
     @schema
     class Analysis(dj.Computed):
-        definition = "-> Scan.proj(src_scan='scan_id')"  # renamed FK, whole PK -> thick amber
+        definition = "-> Scan.proj(src_scanner='scanner_id')"  # renamed FK, whole PK -> thick amber
 
-    ctx = dict(Subject=Subject, Scan=Scan, Analysis=Analysis)
+    ctx = dict(Subject=Subject, Scanner=Scanner, Scan=Scan, Analysis=Analysis)
     mmd = dj.Diagram(schema, context=ctx).make_mermaid()
 
     # shared light-theme palette (classDefs), not the old bright colors

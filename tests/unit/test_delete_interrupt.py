@@ -17,19 +17,25 @@ def _table(delete_side_effect=None):
     conn.adapter = MySQLAdapter()
     conn._config = {"safemode": True}
     conn.in_transaction = False
+    conn.query.return_value.rowcount = 1
+    conn.query.return_value.fetchone.return_value = (1,)
+    conn.query.side_effect = delete_side_effect
     table = FreeTable(conn, "`s`.`subject`")
-    step = mock.MagicMock(full_table_name=table.full_table_name)
-    step.delete_quick.side_effect = delete_side_effect
-    step.delete_quick.return_value = 1
-    return table, conn, _Cascade([step])
+    return table, conn, _Cascade(table.full_table_name)
 
 
-class _Cascade(list):
-    """Stands in for the Diagram that Diagram.cascade() returns: iterable both ways."""
+class _Cascade:
+    """Stands in for the Diagram that Diagram.expand() returns: one DELETE of all rows of the table."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def _delete_steps(self, keys):
+        return [(self.name, True)]
 
 
 def _delete(table, cascade, **kwargs):
-    with mock.patch("datajoint.diagram.Diagram.cascade", return_value=cascade):
+    with mock.patch("datajoint.diagram.Diagram.expand", return_value=cascade):
         return table.delete(**kwargs)
 
 
@@ -106,6 +112,6 @@ def test_interruption_inside_enclosing_transaction_is_left_to_it():
 def test_confirmed_delete_commits():
     table, conn, cascade = _table()
     with mock.patch("builtins.input", return_value="yes"):
-        assert _delete(table, cascade, prompt=True) == 1
+        assert _delete(table, cascade, prompt=True) == {"`s`.`subject`": 1}
     conn.commit_transaction.assert_called_once()
     conn.cancel_transaction.assert_not_called()

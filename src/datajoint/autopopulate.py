@@ -9,6 +9,7 @@ import logging
 import multiprocessing as mp
 import signal
 import traceback
+import uuid
 from typing import TYPE_CHECKING, Any, Generator
 
 from . import provenance
@@ -76,6 +77,13 @@ def _call_populate1(key: dict[str, Any]) -> bool | tuple[dict[str, Any], Any]:
     return process.table._populate1(key, process.jobs, **process.populate_kwargs)
 
 
+def _query_parameter(value, adapter):
+    """A key value as a query parameter: a UUID as MySQL stores it (16 bytes) or as PostgreSQL reads it (text)."""
+    if isinstance(value, uuid.UUID):
+        return value.bytes if adapter.backend == "mysql" else str(value)
+    return value
+
+
 class AutoPopulate:
     """
     Mixin class that adds automated population to Table classes.
@@ -91,10 +99,9 @@ class AutoPopulate:
     jobs : Job
         Job table (``~~table_name``) for distributed processing.
     upstream : Diagram
-        Pre-restricted ancestor view for the current ``make(self, key)`` call
-        (property). Available only inside ``make()``; built lazily on first
-        access and memoized for the call. See the property docstring for
-        details.
+        The tables upstream of this table and of its parts (property), each
+        without restriction, with keyed reads from the upward expansion of the
+        rows a key names. See the property docstring for details.
 
     Notes
     -----
@@ -104,54 +111,101 @@ class AutoPopulate:
     _key_source = None
     _allow_insert = False
     _jobs = None
-    _upstream = None  # memoized upstream trace for the current make(); built lazily on first use
-    _upstream_key = None  # current make() key; not None iff executing inside make()
+    _upstream = None  # the upstream cone, built on first use of self.upstream
 
     @property
     def upstream(self):
         """
-        Pre-restricted ancestor view for the current ``make(self, key)`` call.
+        The tables upstream of this table and of its parts, for ``make()`` to read from.
 
-        Inside ``make()``, ``self.upstream`` is a ``Diagram`` constructed via
-        :meth:`Diagram.trace(self & key) <datajoint.Diagram.trace>`. Use
-        ``self.upstream[T]`` to obtain a pre-restricted ``QueryExpression``
-        (or ``FreeTable``, when indexed by a string) for any ancestor of
-        ``self``.
+        The cone holds every table upstream of this table or of any of its parts
+        through any foreign key, primary or secondary, followed transitively,
+        together with the whole group (master and parts) of every master in it
+        and what is upstream of those. This table and its parts are not in it.
+        The cone does not depend on a key, so ``self.upstream`` works inside and
+        outside ``make()``, in every phase of a tripartite ``make()``.
 
-        Reading via ``self.upstream`` is the recommended pattern for the
-        make() reproducibility contract: the framework guarantees the
-        restriction matches the current ``key``, and indexing a non-ancestor
-        table raises ``DataJointError``. See
-        :doc:`reference/specs/autopopulate` for the contract.
+        ``self.upstream[X]`` returns the table ``X`` without restriction.
+
+        ``self.upstream[X, key]`` returns ``X`` restricted to its rows among
+        those that the rows ``key`` names depend on. ``key`` names rows through
+        the foreign keys of this table and of its parts, primary or secondary:
+        each foreign key whose attributes ``key`` gives, with values other than
+        None, names the row it references, and the read is the upward expansion
+        from those rows::
+
+            self.upstream[X, key] == (
+                dj.Diagram.expand(P1 & k1, "up") + dj.Diagram.expand(P2 & k2, "up") + ...
+            )[X]
+
+        where ``Pi`` is a referenced table and ``ki`` is ``key`` mapped onto
+        ``Pi`` through that foreign key, renamed attributes included. ``key`` is
+        a dict, typically the ``make()`` key, optionally extended with values of
+        this table's secondary foreign-key attributes or of a part's attributes.
+        A foreign key that ``key`` does not give in full is left out.
+
+        A plain ``Animal & key`` matches on shared attribute names only: when
+        ``key`` holds the session alone and the session references its animal
+        through a secondary attribute, it returns every animal.
+        ``self.upstream[Animal, key]`` returns the session's animal.
+
+        Two foreign keys to the same table, such as ``pre_session`` and
+        ``post_session`` both referencing ``Session``, give the union of both
+        rows when ``key`` holds both. To read one, pass a key with only the
+        attributes of that reference, as in
+        ``self.upstream[Session, {"pre_session": key["pre_session"]}]``.
+
+        The same happens whenever two references that ``key`` gives reach one
+        table by routes that do not carry the same attribute values: two
+        references to that table; a renamed reference to a table that another
+        reference also reaches, as with ``-> Session`` beside
+        ``-> Subject.proj(control_id="subject_id")``, where the read of
+        ``Subject`` holds the session's subject and the control; and a direct
+        reference beside a route through a secondary reference, as with
+        ``-> Rig`` beside ``-> Session`` when the session references its own
+        rig and ``key`` holds the chosen ``rig_id``. Every row of such a read
+        is in the row's lineage, and a key narrowed to the attributes of one
+        reference reads that one: ``{"control_id": key["control_id"]}`` for the
+        control, ``{"rig_id": key["rig_id"]}`` for the chosen rig. Routes that
+        carry the same attribute values through primary keys, such as a
+        diamond, reach the same rows. When a table above this one references a
+        table twice, no narrowed key separates the two references: restrict
+        the result by a value already read.
+
+        ``X`` is a table class, a table without restriction, or the name of an
+        attribute, which stands for the one table of the cone that declares it
+        itself rather than through a foreign key.
+
+        Every form returns a query expression, evaluated lazily: every fetch
+        method and query operator works on it, and an empty result raises
+        nothing.
 
         Raises
         ------
         DataJointError
-            If accessed outside ``make()`` execution. To construct a trace
-            explicitly, use ``dj.Diagram.trace(self & key)``.
+            For this table and its parts, which ``make()`` writes; for a table
+            outside the cone; for a key that gives no foreign key of this table
+            or of its parts in full; and for a table that no foreign key the key
+            gives leads to.
 
         Examples
         --------
         ::
 
+            # Comparison's primary key: -> Session.proj(pre_session="session_id"),
+            #                          -> Session.proj(post_session="session_id")
             def make(self, key):
-                date = self.upstream[Session].fetch1("session_date")
-                traces = self.upstream[ExtractTraces].to_arrays("trace")
-                self.insert1({**key, "summary": compute(traces, date)})
+                both = self.upstream[Session, key].to_dicts()  # the two sessions
+                pre = {"pre_session": key["pre_session"]}
+                date = self.upstream[Session, pre].fetch1("session_date")
+                species = self.upstream[Animal, pre].fetch1("species")  # through Session's reference
+                rig = self.upstream["rig_name", pre].fetch1("rig_name")  # the table that declares rig_name
+                self.insert1({**key, "summary": summarize(both, date, species, rig)})
         """
-        if self._upstream_key is None:
-            raise DataJointError(
-                "self.upstream is only available inside make(). "
-                "Outside make(), construct a trace explicitly: "
-                "dj.Diagram.trace(self & key)."
-            )
         if self._upstream is None:
-            # Build the trace lazily on first access and memoize it for this
-            # make() call, so make() calls that never read self.upstream pay
-            # nothing. See #1493.
-            from .diagram import Diagram
+            from .upstream import Upstream
 
-            self._upstream = Diagram.trace(self & self._upstream_key)
+            self._upstream = Upstream(self)
         return self._upstream
 
     class _JobsDescriptor:
@@ -161,9 +215,10 @@ class AutoPopulate:
             """
             Access the job table for this auto-populated table.
 
-            The job table (``~~table_name``) is created lazily on first access.
-            It tracks job status, priority, scheduling, and error information
-            for distributed populate operations.
+            The job table (``~~table_name``) is declared together with its
+            table, or by ``schema.declare_jobs()``; this never declares it. It
+            tracks job status, priority, scheduling, and error information for
+            distributed populate operations.
 
             Can be accessed on either the class or an instance::
 
@@ -175,57 +230,111 @@ class AutoPopulate:
             -------
             Job
                 Job management object for this table.
+
+            Raises
+            ------
+            DataJointError
+                If the jobs table is not declared: it is declared together with
+                its table, or by ``schema.declare_jobs()``, never here.
+            DataJointError
+                If the job table exists with a primary key other than the one
+                this table's job table is declared with, as when it was left by
+                an earlier table of the same name or is shared with a table whose
+                name differs only in its leading underscores.
             """
             if obj is None:
                 # Accessed on class - instantiate first
                 obj = objtype()
             if obj._jobs is None:
-                from .jobs import Job
+                from .jobs import Job, missing_jobs_table_error
 
-                obj._jobs = Job(obj)
-                if not obj._jobs.is_declared:
-                    obj._jobs.declare()
+                jobs = Job(obj)
+                if not jobs.is_declared:
+                    raise missing_jobs_table_error(jobs)
+                # A job table keyed on other attributes matches the wrong keys,
+                # so populate(reserve_jobs=True) would skip work without an error
+                expected = [name for name, _ in jobs._pk_attrs]
+                if set(jobs.primary_key) != set(expected):
+                    from .table import _jobs_table_namesake
+
+                    mismatch = (
+                        f"Jobs table {jobs.full_table_name} has primary key {jobs.primary_key}, "
+                        f"but the jobs table of {obj.full_table_name} needs {expected}"
+                    )
+                    namesake = _jobs_table_namesake(obj)
+                    if namesake is not None:
+                        # Dropping it would discard the other table's job records
+                        raise DataJointError(
+                            f"{mismatch}: {obj.full_table_name} and {namesake.full_table_name} "
+                            f"share this jobs table, and their primary keys differ. Rename one of "
+                            f"the two tables to give it a jobs table of its own."
+                        )
+                    class_name = type(obj).__name__
+                    raise DataJointError(
+                        f"{mismatch}: it was left by an earlier table of the same name. Remove it with "
+                        f"dj.FreeTable({class_name}.connection, {jobs.full_table_name!r}).drop_quick(), "
+                        f"then declare a new one with schema.declare_jobs()."
+                    )
+                obj._jobs = jobs
             return obj._jobs
 
     jobs: Job = _JobsDescriptor()
 
-    def _declare_check(self, primary_key: list[str], fk_attribute_map: dict[str, tuple[str, str]]) -> None:
+    def _check_primary_foreign_key(self, primary_key: list[str], fk_attribute_map: dict[str, tuple[str, str]]) -> None:
         """
-        Validate FK-only primary key constraint for auto-populated tables.
+        Refuse an auto-populated table with no foreign key in its primary key.
 
-        Auto-populated tables (Computed/Imported) must derive all primary key
-        attributes from foreign key references. This ensures proper job granularity
-        for distributed populate operations.
-
-        Parameters
-        ----------
-        primary_key : list
-            List of primary key attribute names.
-        fk_attribute_map : dict
-            Mapping of child_attr -> (parent_table, parent_attr).
+        Called by ``Table.declare`` before the table is created, whatever
+        ``dj.config.jobs.allow_new_pk_fields_in_computed_tables`` says.
 
         Raises
         ------
         DataJointError
-            If native (non-FK) PK attributes are found, unless bypassed via
-            ``dj.config.jobs.allow_new_pk_fields_in_computed_tables = True``.
+            If no attribute of the primary key comes from a foreign key.
         """
-        # Check if validation is bypassed
+        # A key source and a jobs table take their primary key from the foreign
+        # keys of the primary key, so at least one is required, with or without
+        # primary-key attributes of the table's own.
+        if not any(attr in fk_attribute_map for attr in primary_key):
+            raise DataJointError(
+                f"Auto-populated table {self.full_table_name} has no foreign key in its primary key. "
+                f"An Ingest or Compute table (dj.Imported or dj.Computed) must reference at least one "
+                f"table in its primary key: its key source and its jobs table take their primary key "
+                f"from those references, and make() reads from the rows they name. Declare the table "
+                f"as dj.Entry (dj.Manual) or dj.Lookup, or add a reference such as "
+                f"-> Parent above the --- line."
+            )
+
+    def _check_new_primary_key_attributes(self, primary_key: list[str], fk_attribute_map: dict[str, tuple[str, str]]) -> None:
+        """
+        Refuse an auto-populated table whose primary key has attributes of its own.
+
+        Called by ``Table.declare`` before a new table is created, so a table
+        that already exists in the database loads and works as before. An
+        Ingest or Compute table takes its whole primary key from its foreign
+        keys: ``make()`` is called once for each of its rows' keys, and a
+        ``make()`` that produces several rows per key puts them in a part
+        table. Allowed when ``dj.config.jobs.allow_new_pk_fields_in_computed_tables``
+        is True.
+
+        Raises
+        ------
+        DataJointError
+            If an attribute of the primary key does not come from a foreign key.
+        """
         if self.connection._config.jobs.allow_new_pk_fields_in_computed_tables:
             return
-
-        # Check for native (non-FK) primary key attributes
-        native_pk_attrs = [attr for attr in primary_key if attr not in fk_attribute_map]
-
-        if native_pk_attrs:
+        own = [attr for attr in primary_key if attr not in fk_attribute_map]
+        if own:
+            names = ", ".join(own)
             raise DataJointError(
-                f"Auto-populated table `{self.full_table_name}` has non-FK primary key "
-                f"attribute(s): {', '.join(native_pk_attrs)}. "
-                f"Computed and Imported tables must derive all primary key attributes "
-                f"from foreign key references. The make() method is called once per entity "
-                f"(row) in the table. If you need to compute multiple entities per job, "
-                f"define a Part table to store them. "
-                f"To bypass this restriction, set: dj.config.jobs.allow_new_pk_fields_in_computed_tables = True"
+                f"Auto-populated table {self.full_table_name} has primary-key attributes that do not come from "
+                f"a foreign key: {names}. An Ingest or Compute table (dj.Imported or dj.Computed) takes its "
+                f"whole primary key from the tables it references: make() is called once for each key of the "
+                f"referenced tables. To store several rows for each key, put them in a part table, with {names} "
+                f"in the part's primary key. Or reference a table that holds {names}, or declare this table as "
+                f"dj.Entry (dj.Manual). Setting dj.config.jobs.allow_new_pk_fields_in_computed_tables = True "
+                f"allows such a table."
             )
 
     @property
@@ -678,19 +787,23 @@ class AutoPopulate:
                 jobs.complete(key)
             return False
 
+        vanished = self._vanished_parent(key)
+        if vanished is not None:
+            # Another session deleted a row the key references after the key was
+            # read from the key source: skip it and record no error.
+            if not is_generator:
+                self.connection.cancel_transaction()
+            logger.info(f"Skipping {key} -> {self.full_table_name}: {vanished}")
+            return False
+
         logger.jobs(f"Making {key} -> {self.full_table_name}")
         self.__class__._allow_insert = True
-
-        # Record the key for a lazily-constructed upstream view. The trace is
-        # built on first `self.upstream` access (see the `upstream` property),
-        # so make() calls that never read upstream pay nothing. See #1493.
-        self._upstream_key = dict(key)
-        self._upstream = None
 
         # Rows this make() writes into Entry tables that carry no foreign key back
         # here -- the fan-out ingestion pattern -- record the ingesting table and
         # key, which is what makes such a row traceable without one.
         from .jobs import _get_job_version
+        from .upstream import KeyVanished
 
         prov_token = provenance.set_ingesting(self.full_table_name, key, _get_job_version(self.connection._config))
 
@@ -705,6 +818,9 @@ class AutoPopulate:
                 computed_result = next(gen)  # perform the computation
                 # fetch and insert inside a transaction
                 self.connection.start_transaction()
+                vanished = self._vanished_parent(key)
+                if vanished is not None:
+                    raise KeyVanished(vanished)
                 gen = make(dict(key), **(make_kwargs or {}))  # restart make
                 fetched_data = next(gen)
                 if (
@@ -713,11 +829,32 @@ class AutoPopulate:
                     raise DataJointError("Referential integrity failed! The `make_fetch` data has changed")
                 gen.send(computed_result)  # insert
 
+        except KeyVanished as error:
+            # Another session deleted a row the key references after the key was
+            # reserved: the key has left the key source. Skip it and record no
+            # error; jobs.refresh() removes the reservation as a stale job.
+            try:
+                self.connection.cancel_transaction()
+            except LostConnectionError:
+                pass
+            logger.info(f"Skipping {key} -> {self.full_table_name}: {error}")
+            return False
         except (KeyboardInterrupt, SystemExit, Exception) as error:
             try:
                 self.connection.cancel_transaction()
             except LostConnectionError:
                 pass
+            if isinstance(error, Exception) and not isinstance(error, LostConnectionError):
+                # make() failed, for example inserting a row whose parent another
+                # session deleted while make() ran: if a row the key references is
+                # gone, the key has left the key source, and the job is skipped.
+                try:
+                    vanished = self._vanished_parent(key)
+                except Exception:
+                    vanished = None
+                if vanished is not None:
+                    logger.info(f"Skipping {key} -> {self.full_table_name}: {vanished}")
+                    return False
             error_message = "{exception}{msg}".format(
                 exception=error.__class__.__name__,
                 msg=": " + str(error) if str(error) else "",
@@ -751,13 +888,31 @@ class AutoPopulate:
         finally:
             provenance.reset_ingesting(prov_token)
             self.__class__._allow_insert = False
-            # Clear the per-make() upstream state: `_upstream = None` invalidates
-            # the memoized Diagram; `_upstream_key = None` restores the "outside
-            # make()" state so subsequent `self.upstream` access raises a clear
-            # error via the property guard rather than silently returning a stale
-            # trace from the previous call.
-            self._upstream = None
-            self._upstream_key = None
+
+    def _vanished_parent(self, key: dict[str, Any]) -> str | None:
+        """
+        Describe the first row that ``key`` references through the primary key and that no longer exists.
+
+        Each foreign key in the primary key is checked with one parameterized
+        query, so the check does not depend on how a condition quotes values.
+
+        Returns
+        -------
+        str or None
+            A description of the missing row, or None if every such row exists.
+        """
+        connection = self.connection
+        quote = connection.adapter.quote_identifier
+        for parent, props in connection.dependencies.parents(self.full_table_name, primary=True):
+            pairs = [(child_attr, parent_attr) for child_attr, parent_attr in props["attr_map"].items() if child_attr in key]
+            if not pairs:
+                continue
+            where = " AND ".join(f"{quote(parent_attr)} = %s" for _, parent_attr in pairs)
+            args = tuple(_query_parameter(key[child_attr], connection.adapter) for child_attr, _ in pairs)
+            if connection.query(f"SELECT 1 FROM {parent} WHERE {where} LIMIT 1", args=args).fetchone() is None:
+                parent_key = {parent_attr: key[child_attr] for child_attr, parent_attr in pairs}
+                return f"the row {parent_key} of {parent}, which the key references, no longer exists."
+        return None
 
     def progress(self, *restrictions: Any, display: bool = False) -> tuple[int, int]:
         """

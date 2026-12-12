@@ -5,8 +5,10 @@ Hosts the table tiers, user tables should be derived from.
 import re
 
 from .autopopulate import AutoPopulate
+from .dependencies import CHAIN_LEGEND, extract_master, group_cycle
 from .errors import DataJointError
-from .table import Table
+from .expand import TraversalSchema, anchor_through
+from .table import FreeTable, Table
 from .utils import from_camel_case
 
 _base_regexp = r"[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*"
@@ -15,6 +17,8 @@ _base_regexp = r"[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*"
 
 
 supported_class_attrs = {
+    "cascade",
+    "trace",
     "key_source",
     "describe",
     "alter",
@@ -214,52 +218,193 @@ class Part(UserTable, metaclass=PartMeta):
         + ")"
     )
 
-    def delete(self, part_integrity: str = "enforce", **kwargs):
+    def _declare_check(self, primary_key, fk_attribute_map, foreign_keys=None):
         """
-        Delete from a Part table.
+        Check the part's foreign keys before the part is created.
 
-        Args:
-            part_integrity: Policy for master-part integrity. One of:
-                - ``"enforce"`` (default): Error - delete from master instead.
-                - ``"ignore"``: Allow direct deletion (breaks master-part integrity).
-                - ``"cascade"``: Delete parts AND cascade up to delete master.
-            **kwargs: Additional arguments passed to Table.delete()
-                      (transaction, prompt)
+        Three rules apply:
 
-        Raises:
-            DataJointError: If part_integrity="enforce" (direct Part deletes prohibited)
+        1. The part references its master through a chain of required foreign
+           keys: a foreign key that is not nullable to the master, or to another
+           part of the same master that meets this rule, in the primary key or
+           among the secondary attributes, possibly under renamed attributes.
+           The chain may pass through a part that holds the master's key among
+           its secondary attributes; a part below it then holds no attribute of
+           the master's key and reaches its master by joining along the chain.
+        2. Every chain of foreign keys from the part to its master leads to one
+           and only one entry of the master: each entry is independent of the
+           others, so a part may not refer to another entry of its master, just
+           as a table may not reference itself. This is checked from the
+           definitions alone, when the part is declared; no row is checked.
+           Every foreign key of the part to its master or to another part of
+           the same master must give the part the same anchor and anchor
+           attributes: the member of the group whose row the part names, and
+           the attributes of the part that name it. A foreign key to a member
+           that holds its own anchor's key in its primary key gives that
+           member's anchor; a foreign key to a part that holds its anchor's key
+           among its secondary attributes gives that part itself. So every chain
+           reaches the same anchor row through the same attributes of the part,
+           and from it the one master row. A part with one such foreign key
+           always passes. A part that references its master directly
+           (``-> master``) may not also reference a part that holds the master's
+           key among its secondary attributes, since nothing would make that
+           part's master row the same. A part's chain may not pass through a
+           part declared before DataJoint 2.4 whose own references could reach
+           different entries of the master. A master with no primary key has
+           one entry, which every chain reaches.
+        3. The graph of master-part groups stays acyclic: a foreign key of the part
+           to a table outside its group may not reach a table that depends on the
+           master, with each master and its parts taken as one node.
+
+        Parameters
+        ----------
+        primary_key : list
+            List of primary key attribute names.
+        fk_attribute_map : dict
+            Dict mapping child_attr -> (parent_table, parent_attr).
+        foreign_keys : list, optional
+            One entry per foreign key (see :func:`~datajoint.declare.prepare_declare`).
+
+        Raises
+        ------
+        DataJointError
+            If the declaration breaks one of the rules.
         """
-        if part_integrity == "enforce":
-            raise DataJointError(
-                "Cannot delete from a Part directly. Delete from master instead, "
-                "or use part_integrity='ignore' to break integrity, "
-                "or part_integrity='cascade' to also delete master."
-            )
-        return super().delete(part_integrity=part_integrity, **kwargs)
+        if foreign_keys is None:  # called by an override written for the two-argument hook
+            foreign_keys = getattr(self, "_declaring_foreign_keys", None)
+        super()._declare_check(primary_key, fk_attribute_map, foreign_keys)
+        if foreign_keys is None:
+            return
+        part = self.full_table_name
+        master = extract_master(part)
+        if master is None:
+            return
+        master_key = FreeTable(self.connection, master).primary_key
+        in_group = [fk for fk in foreign_keys if fk["parent"] == master or extract_master(fk["parent"]) == master]
+        outside = [fk["parent"] for fk in foreign_keys if fk not in in_group]
 
-    def drop(self, part_integrity: str = "enforce"):
-        """
-        Drop a Part table.
+        graph = None
+        if outside or any(fk["parent"] != master for fk in in_group):
+            # Reload: the graph may predate tables declared or dropped since. A cycle
+            # runs through the ancestors of the referenced tables, so their schemas
+            # and everything upstream of them are enough.
+            graph = self.connection.dependencies
+            graph.clear()
+            split = self.connection.adapter.split_full_table_name
+            graph.load_all_upstream({self.database} | {split(fk["parent"])[0] for fk in foreign_keys})
 
-        Args:
-            part_integrity: Policy for master-part integrity. One of:
-                - ``"enforce"`` (default): Error - drop master instead.
-                - ``"ignore"``: Allow direct drop (breaks master-part structure).
-                Note: ``"cascade"`` is not supported for drop (too destructive).
+        # The anchor of each declared member of the group
+        key = tuple(sorted(master_key))
+        if graph is not None:
+            names = [n for n in graph.nodes if n == master or extract_master(n) == master]
+            members = TraversalSchema.from_graph(graph, names)
+            anchors = dict(members.anchor)
 
-        Raises:
-            DataJointError: If part_integrity="enforce" (direct Part drops prohibited)
-        """
-        if part_integrity == "ignore":
-            return super().drop(part_integrity="ignore")
-        elif part_integrity == "enforce":
-            raise DataJointError("Cannot drop a Part directly. Drop master instead, or use part_integrity='ignore' to force.")
+            def primary_key_of(table):  # the master's key as its heading gives it
+                return key if table == master else members.primary_key(table)
+
         else:
-            raise ValueError(f"part_integrity for drop must be 'enforce' or 'ignore', got {part_integrity!r}")
+            members, anchors = None, {}
+
+            def primary_key_of(table):
+                return key
+
+        anchors[master] = (master, tuple((a, a) for a in key))
+
+        principle = (
+            "Every chain of foreign keys from a part to its master must lead to one and only one entry of the "
+            "master. Each entry of the master is independent of the others: a part row may refer only to rows of "
+            "its own entity, never to another entry of its master, just as a table may not reference itself. "
+            "DataJoint checks this from the definitions when the part is declared, never row by row: every "
+            "reference of the part to its master or to another part of its master must reach the same row of the "
+            "same member of the group through the same attributes of the part."
+        )
+
+        def target(parent):
+            if parent == master:
+                return f"its master {master}"
+            return f"{parent}, another part of its master {master},"
+
+        # Rule 2: every chain of foreign keys inside the group leads to one entry of the master.
+        routes = []  # (foreign key, (anchor, pairs))
+        for fk in in_group:
+            parent = fk["parent"]
+            if not key:  # a master with no primary key has one entry, which every chain reaches
+                routes.append((fk, None))
+                continue
+            if parent not in anchors:
+                raise DataJointError(
+                    f"Part {part} cannot reference {parent}: {parent} is a part of {master} with no chain of "
+                    f"required foreign keys to its master, so its rows do not reach a master row. A part may "
+                    f"reference its master or another part of its master that references the master through "
+                    f"foreign keys that are not nullable."
+                )
+            route = anchor_through(parent, fk["attr_map"].items(), anchors, primary_key_of)
+            if route is None:
+                raise DataJointError(
+                    f"Part {part} cannot reference {target(parent)} through `{fk['line']}`: the definitions do "
+                    f"not show which entry of the master this reference reaches. {principle}"
+                )
+            routes.append((fk, route))
+
+        def renamed(fk):
+            return any(c != p for c, p in fk["attr_map"].items())
+
+        if key and routes:
+            # The route the other foreign keys must agree with: a required one, to the master if
+            # there is one, unrenamed if there is one
+            ranked = sorted(routes, key=lambda r: (r[0]["nullable"], r[0]["parent"] != master, renamed(r[0])))
+            first, expected = ranked[0]
+            for fk, route in routes:
+                if route != expected:
+                    raise DataJointError(
+                        f"Part {part} cannot reference {target(fk['parent'])} through `{fk['line']}`: this "
+                        f"reference and `{first['line']}` could reach different entries of the master. "
+                        f"`{fk['line']}` reaches the master through {_describe_route(route, master)}; "
+                        f"`{first['line']}` reaches it through {_describe_route(expected, master)}. {principle} "
+                        f"A part that references its master directly (-> master) cannot also reference a part that "
+                        f"holds the master's key among its secondary attributes: reference that part alone, which "
+                        f"reaches the master along its chain. To relate an entry of the master to another entry, "
+                        f"declare the reference in a table downstream of the master."
+                    )
+
+        # Rule 1: a chain of required foreign keys leads to the master.
+        if not any(not fk["nullable"] for fk, _ in routes):
+            found = (
+                "Its foreign keys to the master and to the master's other parts are all nullable."
+                if routes
+                else "It has no foreign key to the master or to another part of the master."
+            )
+            raise DataJointError(
+                f"Part {part} must reference its master {master} through a foreign key that is not nullable, "
+                f"directly or through another part of the same master, in its primary key or among its secondary "
+                f"attributes. {found} Add `-> master` to its definition."
+            )
+
+        # Rule 3: the graph of master-part groups stays acyclic.
+        if outside and (cycle := group_cycle(graph, part, outside)):
+            parent = cycle[-3]  # the cycle ends with the referenced table, the part, and the master
+            raise DataJointError(
+                f"Part {part} cannot reference {parent}, which depends on the part's master {master}. The "
+                f"reference would close the cycle {' -> '.join(cycle)} ({CHAIN_LEGEND}): the master and its parts "
+                f"would depend on themselves. A part may reference its master, another part of its master, or a "
+                f"table that does not depend on its master, with each master and its parts taken together."
+            )
 
     def alter(self, prompt=True, context=None):
         # without context, use declaration context which maps master keyword to master table
         super().alter(prompt=prompt, context=context or self.declaration_context)
+
+
+def _describe_route(route, master) -> str:
+    """Words for an anchor and anchor attributes, as in an error message."""
+    if route is None:
+        return "no route"
+    anchor, pairs = route
+    attributes = ", ".join(c if c == a else f"{c} -> {a}" for c, a in pairs)
+    if anchor == master:
+        return attributes
+    return f"the row of {anchor} that {attributes} names"
 
 
 #: Tier names on a single axis -- what puts rows in the table. ``Manual`` names

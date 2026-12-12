@@ -45,13 +45,13 @@ def test_enforce_refuses_part_without_master(schema_by_backend):
     cascade is refused under enforce, and nothing is deleted."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         ext_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -68,7 +68,7 @@ def test_enforce_refuses_part_without_master(schema_by_backend):
 
     # Cascade from Ext reaches the Part but not the Master -> enforce refuses.
     with pytest.raises(DataJointError, match="before its master"):
-        (Ext & {"ext_id": 1}).delete(prompt=False)  # part_integrity="enforce" default
+        (Ext & {"ext_id": 1}).delete(prompt=False, part_integrity="enforce")
 
     # Nothing was deleted.
     assert len(Ext()) == 1, "the seed row must survive"
@@ -82,13 +82,13 @@ def test_cascade_empty_materialization_sentinel(schema_by_backend):
     preview and delete complete without error and no master row is touched."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         ext_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -103,7 +103,7 @@ def test_cascade_empty_materialization_sentinel(schema_by_backend):
     Master.insert([(1,)])
     Master.P.insert([(1, 1)])  # only ext 1 is referenced; ext 2 matches nothing
 
-    counts = dj.Diagram.cascade(Ext & {"ext_id": 2}, part_integrity="cascade").counts()
+    counts = (Ext & {"ext_id": 2}).cascade(part_integrity="cascade").counts()
     assert (
         counts.get(Master.full_table_name, 1) == 0
     ), f"master must appear with zero matches (empty-materialization sentinel); got {counts}"
@@ -124,13 +124,13 @@ def test_upward_u3_nonprimary_master_fk(schema_by_backend):
     masters instead of the correct one — the assertion below distinguishes."""
 
     @schema_by_backend
-    class Ext(dj.Manual):
+    class Ext(dj.Entry):
         definition = """
         ext_id : int32
         """
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -148,7 +148,7 @@ def test_upward_u3_nonprimary_master_fk(schema_by_backend):
     # part under master 1 references ext 1; part under master 2 references ext 2
     Master.P.insert([(1, 10, 1), (2, 20, 2)])
 
-    counts = dj.Diagram.cascade(Ext & {"ext_id": 1}, part_integrity="cascade").counts()
+    counts = (Ext & {"ext_id": 1}).cascade(part_integrity="cascade").counts()
 
     assert counts.get(Master.full_table_name, 0) == 1, (
         f"only master 1 (via the secondary-FK part row) must be restricted; got {counts} — "
@@ -164,13 +164,13 @@ def _declare_probe_groups(schema):
     """
 
     @schema
-    class Probe(dj.Manual):
+    class Probe(dj.Entry):
         definition = """
         probe : int32
         """
 
     @schema
-    class Group(dj.Manual):
+    class Group(dj.Entry):
         definition = """
         group_id : int32
         ---
@@ -204,7 +204,7 @@ def test_enforce_refuses_split_master(schema_by_backend):
     Probe, Group = _declare_probe_groups(schema_by_backend)
 
     with pytest.raises(DataJointError, match="before its master"):
-        (Probe & {"probe": 1}).delete(prompt=False)
+        (Probe & {"probe": 1}).delete(prompt=False, part_integrity="enforce")
 
     assert len(Probe()) == 3
     assert len(Group()) == 3
@@ -216,11 +216,11 @@ def test_enforce_preview_refuses_split_master(schema_by_backend):
     Probe, Group = _declare_probe_groups(schema_by_backend)
 
     with pytest.raises(DataJointError, match="before its master"):
-        dj.Diagram.cascade(Probe & {"probe": 1})
+        (Probe & {"probe": 1}).cascade(part_integrity="enforce")
     with pytest.raises(DataJointError, match="before its master"):
-        dj.Diagram.cascade(Probe & {"probe": 1}, part_integrity="enforce")
+        (Probe & {"probe": 1}).cascade(part_integrity="enforce")
 
-    counts = dj.Diagram.cascade(Probe & {"probe": 1}, part_integrity="ignore").counts()
+    counts = (Probe & {"probe": 1}).cascade(part_integrity="ignore").counts()
     assert counts[Group.full_table_name] == 1
     assert counts[Group.Member.full_table_name] == 2
 
@@ -243,14 +243,14 @@ def test_enforce_refuses_part_seed(schema_by_backend):
     through the Part class and through a FreeTable of the part table."""
     Probe, Group = _declare_probe_groups(schema_by_backend)
 
-    with pytest.raises(DataJointError):
-        (Group.Member & {"group_id": 7, "probe": 1}).delete(prompt=False)
+    with pytest.raises(DataJointError, match="before its master"):
+        (Group.Member & {"group_id": 7, "probe": 1}).delete(prompt=False, part_integrity="enforce")
 
     part = dj.FreeTable(schema_by_backend.connection, Group.Member.full_table_name)
     with pytest.raises(DataJointError, match="before its master"):
-        (part & {"group_id": 7, "probe": 1}).delete(prompt=False)
+        (part & {"group_id": 7, "probe": 1}).delete(prompt=False, part_integrity="enforce")
     with pytest.raises(DataJointError, match="before its master"):
-        dj.Diagram.cascade(part & {"group_id": 7, "probe": 1})
+        (part & {"group_id": 7, "probe": 1}).cascade(part_integrity="enforce")
 
     assert len(Group.Member()) == 5
     assert len(Group()) == 3
@@ -280,33 +280,22 @@ def test_cascade_deletes_split_master(schema_by_backend):
     assert len(Group.Member()) == 2
 
 
-def test_enforce_checks_part_reached_through_renamed_master_reference(schema_by_backend):
-    """A part that references its master a second time under a renamed
-    attribute is checked even when every edge into it comes from the master:
-    deleting group 2 reaches link (1, 2) of group 1, which is kept."""
+def test_part_with_renamed_master_reference_is_refused(schema_by_backend):
+    """A part that references its master a second time under a renamed attribute
+    would reach rows of other entity instances; its declaration is refused."""
 
-    @schema_by_backend
-    class Group(dj.Manual):
-        definition = """
-        group_id : int32
-        """
+    with pytest.raises(DataJointError, match="cannot reference its master"):
 
-        class Link(dj.Part):
+        @schema_by_backend
+        class Group(dj.Entry):
             definition = """
-            -> master
-            -> Group.proj(target="group_id")
+            group_id : int32
             """
 
-    Group.insert([{"group_id": 1}, {"group_id": 2}])
-    Group.Link.insert([{"group_id": 1, "target": 2}, {"group_id": 2, "target": 2}])
+            class Link(dj.Part):
+                definition = """
+                -> master
+                -> Group.proj(target="group_id")
+                """
 
-    with pytest.raises(DataJointError, match="before its master"):
-        (Group & {"group_id": 2}).delete(prompt=False)
-    assert len(Group()) == 2
-    assert len(Group.Link()) == 2
-
-    # Without a link from a kept group, the master rows go with their parts.
-    (Group.Link & {"group_id": 1}).delete(prompt=False, part_integrity="ignore")
-    (Group & {"group_id": 2}).delete(prompt=False)
-    assert set(Group.to_arrays("group_id")) == {1}
-    assert len(Group.Link()) == 0
+    assert "group__link" not in schema_by_backend.list_tables()

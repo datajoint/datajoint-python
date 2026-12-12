@@ -39,19 +39,24 @@ class Topic(dj.Manual):
         self.insert1(dict(topic_id=uuid.uuid5(top_level_namespace_id, topic), topic=topic))
 
 
+class Word(dj.Lookup):
+    definition = """
+    # A word that names an item of each topic
+    word : varchar(32)
+    """
+    contents = [("Habenula",), ("Hippocampus",), ("Hypothalamus",), ("Hypophysis",)]
+
+
 class Item(dj.Computed):
     definition = """
-    item_id : uuid  # internal identification of
-    ---
     -> Topic
-    word : varchar(8000)
+    -> Word
+    ---
+    item_id : uuid  # internal identification of the item, from its topic and word
     """
 
-    key_source = Topic  # test key source that is not instantiated
-
     def make(self, key):
-        for word in ("Habenula", "Hippocampus", "Hypothalamus", "Hypophysis"):
-            self.insert1(dict(key, word=word, item_id=uuid.uuid5(key["topic_id"], word)))
+        self.insert1(dict(key, item_id=uuid.uuid5(key["topic_id"], key["word"])))
 
 
 LOCALS_UUID = {k: v for k, v in locals().items() if inspect.isclass(v)}
