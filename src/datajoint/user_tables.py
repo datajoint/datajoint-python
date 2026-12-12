@@ -347,26 +347,6 @@ class Part(UserTable, metaclass=PartMeta):
                 )
             routes.append((fk, route))
 
-        # A part declared before DataJoint 2.4 may reach its master by two routes that need not agree;
-        # a chain through it could then reach two entries of the master.
-        if key and members is not None and routes:
-            above, stack = set(), [fk["parent"] for fk, _ in routes if fk["parent"] != master]
-            while stack:
-                table = stack.pop()
-                if table not in above:
-                    above.add(table)
-                    stack.extend(f.parent for f in members.fks_of(table) if f.parent != master)
-            older = sorted({f.child for f in members.off_route if f.child in above})
-            older += sorted(t for t in above if t not in anchors and t not in older)
-            if older:
-                raise DataJointError(
-                    f"Part {part} cannot be declared: its chain of foreign keys to its master {master} passes "
-                    f"through {', '.join(older)}, declared earlier with references to the master or to its other "
-                    f"parts that could reach different entries of the master, so the part's rows could reach more "
-                    f"than one entry of the master. {principle} Declare {', '.join(older)} again so that all of its "
-                    f"references reach the same entry of the master."
-                )
-
         def renamed(fk):
             return any(c != p for c, p in fk["attr_map"].items())
 

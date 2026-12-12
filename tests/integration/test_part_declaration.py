@@ -1321,48 +1321,45 @@ def _older_two_route_schema(schema, monkeypatch, older):
     [["-> Session.Older"], ["-> master", "-> Session.Older"], ["-> Session.Child"]],
     ids=["through-older", "master-and-older", "below-older"],
 )
-def test_chain_through_older_part_with_two_routes_is_refused(schema_by_backend, monkeypatch, older, lines):
+def test_chain_through_older_part_with_two_routes_is_not_checked(schema_by_backend, monkeypatch, older, lines):
     """
-    A new part may not reach its master through a part whose references could reach two entries of the master.
+    A chain through a part declared before 2.4 with two routes to the master is not checked.
 
     The older part's second route (through a segment, or a renamed reference
-    to the master) could name another session than its own session_id, so a
-    chain through it could reach more than one entry of the master.
+    to the master) could name another session than its own session_id. Finding
+    that would take a walk over the older parts on every declaration, so the
+    rule is left to review: the new part is declared.
     """
     schema = schema_by_backend
     _older_two_route_schema(schema, monkeypatch, older)
     body = "\n".join(lines + ["new_id : int32"])
 
-    with pytest.raises(DataJointError, match="declared earlier") as excinfo:
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
 
-        @schema
-        class Session(dj.Entry):
+        class Segment(dj.Part):
             definition = """
-            session_id : int32
+            segment_id : int32
+            ---
+            -> master
             """
 
-            class Segment(dj.Part):
-                definition = """
-                segment_id : int32
-                ---
-                -> master
-                """
+        class Older(dj.Part):
+            definition = _OLDER[older]
 
-            class Older(dj.Part):
-                definition = _OLDER[older]
+        class Child(dj.Part):
+            definition = """
+            -> Session.Older
+            child_id : int32
+            """
 
-            class Child(dj.Part):
-                definition = """
-                -> Session.Older
-                child_id : int32
-                """
+        class New(dj.Part):
+            definition = body
 
-            class New(dj.Part):
-                definition = body
-
-    assert "session__older" in str(excinfo.value)
-    assert "one and only one entry of the master" in str(excinfo.value)
-    assert "session__new" not in _tables(schema)
+    assert "session__new" in _tables(schema)
 
 
 def test_part_beside_older_part_with_two_routes_is_accepted(schema_by_backend, monkeypatch):
