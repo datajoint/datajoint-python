@@ -97,6 +97,7 @@ class Table(QueryExpression):
 
     _table_name = None  # must be defined in subclass
     _declaring_foreign_keys = None  # the foreign keys while declare() runs the declaration hook
+    _declaring_attributes = None  # every attribute name while declare() runs the declaration hook
 
     # These properties must be set by the schema decorator (schemas.py) at class level
     # or by FreeTable at instance level
@@ -170,6 +171,7 @@ class Table(QueryExpression):
                 "Class names must be in CamelCase, starting with a capital letter."
             )
         foreign_keys = []
+        columns = {}
         sql, _external_stores, primary_key, fk_attribute_map, pre_ddl, post_ddl = declare(
             self.full_table_name,
             self.definition,
@@ -177,6 +179,7 @@ class Table(QueryExpression):
             self.connection.adapter,
             config=self.connection._config,
             foreign_keys=foreign_keys,
+            columns=columns,
         )
 
         # Declaration hook for validation (Part overrides it).
@@ -184,6 +187,7 @@ class Table(QueryExpression):
         # works: it is called without the foreign keys, and the hooks of this
         # library read them from the table while it is being declared.
         self._declaring_foreign_keys = foreign_keys
+        self._declaring_attributes = list(columns)
         try:
             try:
                 inspect.signature(self._declare_check).bind(primary_key, fk_attribute_map, foreign_keys)
@@ -193,6 +197,7 @@ class Table(QueryExpression):
                 self._declare_check(primary_key, fk_attribute_map, foreign_keys)
         finally:
             self._declaring_foreign_keys = None
+            self._declaring_attributes = None
         from .autopopulate import AutoPopulate
 
         if isinstance(self, AutoPopulate):

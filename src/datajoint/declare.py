@@ -872,6 +872,7 @@ def declare(
     *,
     config=None,
     foreign_keys: list[dict] | None = None,
+    columns: dict | None = None,
 ) -> tuple[str, list[str], list[str], dict[str, tuple[str, str]], list[str], list[str]]:
     r"""
     Parse a definition and generate SQL CREATE TABLE statement.
@@ -891,6 +892,9 @@ def declare(
     foreign_keys : list, optional
         Receives one entry per foreign key; see :func:`prepare_declare`.
         Updated in place.
+    columns : dict, optional
+        Filled in place with every attribute of the table, in declaration
+        order; see :func:`prepare_declare`.
 
     Returns
     -------
@@ -933,7 +937,15 @@ def declare(
         external_stores,
         fk_attribute_map,
         column_comments,
-    ) = prepare_declare(definition, context, adapter, table_name=table_name, config=config, foreign_keys=foreign_keys)
+    ) = prepare_declare(
+        definition,
+        context,
+        adapter,
+        table_name=table_name,
+        config=config,
+        columns=columns,
+        foreign_keys=foreign_keys,
+    )
 
     pre_ddl = []  # DDL to run BEFORE CREATE TABLE (e.g., CREATE TYPE for enums)
     post_ddl = []  # DDL to run AFTER CREATE TABLE (e.g., COMMENT ON)

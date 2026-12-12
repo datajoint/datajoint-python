@@ -1207,8 +1207,10 @@ def test_references_to_parts_on_different_chains_are_refused(schema_by_backend):
         ["-> Session.Label", "session_id : int32"],
         ["-> Session.Label", "---", "-> Day"],
         ["-> Session.Segment", "mark_id : int32", "---", "-> Day"],
+        ["-> Session.Label", "---", "session_id : int32"],
+        ["-> Session.Segment", "score_id : int32", "---", "session_id : int32"],
     ],
-    ids=["own-attribute", "outside-reference", "below-segment"],
+    ids=["own-attribute", "outside-reference", "below-segment", "secondary-attribute", "secondary-below-segment"],
 )
 def test_master_key_below_a_secondary_chain_is_refused(schema_by_backend, lines):
     """A part that reaches its master through a part's secondary attributes may not hold the master's key itself."""

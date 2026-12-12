@@ -363,7 +363,8 @@ class Part(UserTable, metaclass=PartMeta):
         # a part holds the master's key attributes only as its anchor attributes.
         if expected is not None and expected[0] != master:
             anchor_attributes = {c for c, _ in expected[1]}
-            held = (set(primary_key) | set(fk_attribute_map)) - anchor_attributes
+            declared = getattr(self, "_declaring_attributes", None) or ()
+            held = (set(primary_key) | set(fk_attribute_map) | set(declared)) - anchor_attributes
             if clash := [a for a in master_key if a in held]:
                 raise DataJointError(
                     f"Part {part} cannot hold {', '.join(clash)}, an attribute of the primary key of its master "
