@@ -166,7 +166,7 @@ def test_second_renamed_reference_to_master_is_refused(schema_by_backend):
                 """
 
     message = str(excinfo.value)
-    assert "other_session" in message and "here session_id" in message
+    assert "other_session" in message and "reaches it through session_id" in message
     assert "session__link" not in _tables(schema)
 
 
@@ -244,7 +244,7 @@ def test_renamed_reference_to_sibling_beside_master_is_refused(schema_by_backend
                 """
 
     message = str(excinfo.value)
-    assert "here session_id" in message and "independent" in message
+    assert "reaches it through session_id" in message and "independent" in message
     assert "references its master directly" in message
     assert "session__pair" not in _tables(schema)
 
@@ -1212,8 +1212,16 @@ def test_references_to_parts_on_different_chains_are_refused(schema_by_backend):
     ],
     ids=["own-attribute", "outside-reference", "below-segment", "secondary-attribute", "secondary-below-segment"],
 )
-def test_master_key_below_a_secondary_chain_is_refused(schema_by_backend, lines):
-    """A part that reaches its master through a part's secondary attributes may not hold the master's key itself."""
+def test_attribute_named_like_the_master_key_below_a_secondary_chain_is_accepted(schema_by_backend, lines):
+    """
+    A part below a secondary chain may hold its own attribute named like an attribute of the master's key.
+
+    The attribute is not a foreign key to the master, so it opens no second
+    chain: the part reaches its master only along its chain. The traversal
+    follows the chain's attribute pairs, not attribute names, so a part row
+    whose own session_id differs from its segment's session belongs to the
+    segment's session.
+    """
     schema = schema_by_backend
     _segment_master(schema)
 
@@ -1224,7 +1232,108 @@ def test_master_key_below_a_secondary_chain_is_refused(schema_by_backend, lines)
         """
 
     body = "\n".join(lines)
-    with pytest.raises(DataJointError, match="cannot hold session_id") as excinfo:
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Label(dj.Part):
+            definition = """
+            label_id : int32
+            ---
+            -> Session.Segment
+            """
+
+        class Odd(dj.Part):
+            definition = body
+
+    assert "session__odd" in _tables(schema)
+    Day.insert([(1,), (2,)])
+    Session.insert([(1,), (2,)])
+    Session.Segment.insert1(dict(segment_id=10, session_id=1))
+    Session.Label.insert1(dict(label_id=100, segment_id=10))
+    values = dict(label_id=100, segment_id=10, mark_id=1, score_id=1, session_id=2)
+    Session.Odd.insert1({k: v for k, v in values.items() if k in Session.Odd.heading.names})
+    tables = [Session, Session.Segment, Session.Label, Session.Odd]
+    assert _counts((Session & {"session_id": 2}).cascade(), tables)["Odd"] == 0
+    assert _counts((Session & {"session_id": 1}).cascade(), tables)["Odd"] == 1
+    assert _deleted(Session & {"session_id": 1}, tables)["Odd"] == 1
+
+
+# --- parts declared before DataJoint 2.4 with two routes to the master -------------------
+
+
+_OLDER = {
+    "sibling": "-> master\n-> Session.Segment",
+    "renamed": "-> master\nolder_id : int32\n---\n-> Session.proj(other_session='session_id')",
+}
+
+
+def _older_two_route_schema(schema, monkeypatch, older):
+    """
+    Declare Session with a part Older that reaches the master by two routes that need not agree.
+
+    Such a part is refused when declared now, so it is declared without the part
+    checks, as a part declared before DataJoint 2.4. Below it, Child follows Older
+    along its route; Child alone breaks no rule.
+    """
+    monkeypatch.setattr(dj.Part, "_declare_check", lambda self, primary_key, fk_attribute_map, foreign_keys=None: None)
+    body = _OLDER[older]
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Older(dj.Part):
+            definition = body
+
+        class Child(dj.Part):
+            definition = """
+            -> Session.Older
+            child_id : int32
+            """
+
+    monkeypatch.undo()
+    return Session
+
+
+@pytest.mark.parametrize("older", ["sibling", "renamed"])
+@pytest.mark.parametrize(
+    "lines",
+    [["-> Session.Older"], ["-> master", "-> Session.Older"], ["-> Session.Child"]],
+    ids=["through-older", "master-and-older", "below-older"],
+)
+def test_chain_through_older_part_with_two_routes_is_refused(schema_by_backend, monkeypatch, older, lines):
+    """
+    A new part may not reach its master through a part whose references could reach two entries of the master.
+
+    The older part's second route (through a segment, or a renamed reference
+    to the master) could name another session than its own session_id, so a
+    chain through it could reach more than one entry of the master.
+    """
+    schema = schema_by_backend
+    _older_two_route_schema(schema, monkeypatch, older)
+    body = "\n".join(lines + ["new_id : int32"])
+
+    with pytest.raises(DataJointError, match="declared earlier") as excinfo:
 
         @schema
         class Session(dj.Entry):
@@ -1239,18 +1348,57 @@ def test_master_key_below_a_secondary_chain_is_refused(schema_by_backend, lines)
                 -> master
                 """
 
-            class Label(dj.Part):
+            class Older(dj.Part):
+                definition = _OLDER[older]
+
+            class Child(dj.Part):
                 definition = """
-                label_id : int32
-                ---
-                -> Session.Segment
+                -> Session.Older
+                child_id : int32
                 """
 
-            class Odd(dj.Part):
+            class New(dj.Part):
                 definition = body
 
-    assert "independent of the others" in str(excinfo.value)
-    assert "session__odd" not in _tables(schema)
+    assert "session__older" in str(excinfo.value)
+    assert "one and only one entry of the master" in str(excinfo.value)
+    assert "session__new" not in _tables(schema)
+
+
+def test_part_beside_older_part_with_two_routes_is_accepted(schema_by_backend, monkeypatch):
+    """A new part that reaches its master by another chain than the older part's is accepted."""
+    schema = schema_by_backend
+    _older_two_route_schema(schema, monkeypatch, "sibling")
+
+    @schema
+    class Session(dj.Entry):
+        definition = """
+        session_id : int32
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment_id : int32
+            ---
+            -> master
+            """
+
+        class Older(dj.Part):
+            definition = _OLDER["sibling"]
+
+        class Child(dj.Part):
+            definition = """
+            -> Session.Older
+            child_id : int32
+            """
+
+        class New(dj.Part):
+            definition = """
+            -> Session.Segment
+            new_id : int32
+            """
+
+    assert "session__new" in _tables(schema)
 
 
 def test_master_key_carried_by_the_chain_is_accepted(schema_by_backend):
