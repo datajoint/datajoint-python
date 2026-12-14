@@ -711,15 +711,31 @@ class QueryExpression:
         QueryExpression
             The derived query expression.
 
+        Notes
+        -----
+        By default, a row of ``self`` with no match in ``group`` is joined to one row of
+        NULLs, so ``count(*)`` returns 1 for it, not 0. To count matching rows, count an
+        attribute that is NULL exactly when there is no match: the first primary-key
+        attribute of ``group`` that is not in the primary key of ``self``.
+
+        When every primary-key attribute of ``group`` is in the primary key of ``self``
+        (one-to-one), count a secondary attribute that is never NULL, or count a constant
+        added with ``proj``. To keep or remove the rows of ``self`` that have a match, use
+        a restriction instead: ``self & group`` or ``self - group``.
+
         Examples
         --------
-        Count sessions per subject (keeps all subjects, even those with 0 sessions)::
+        Count sessions per subject (keeps all subjects; 0 for a subject with no sessions)::
 
-            Subject.aggr(Session, n="count(*)")
+            Subject.aggr(Session, n="count(session_idx)")
 
         Count sessions per subject (only subjects with at least one session)::
 
             Subject.aggr(Session, n="count(*)", exclude_nonmatching=True)
+
+        One-to-one: 1 if the subject has a ``SubjectNote`` row, else 0::
+
+            Subject.aggr(SubjectNote.proj(present="1"), n="count(present)")
         """
         if Ellipsis in attributes:
             # expand ellipsis to include only attributes from the left table
