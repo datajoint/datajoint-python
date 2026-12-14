@@ -405,6 +405,8 @@ class Table(QueryExpression):
         QueryExpression
             A query expression with the table's heading, restriction and limit.
         """
+        # Copy every field that QueryExpression declares: a field added there and not
+        # copied here would be silently dropped from projections of tables.
         result = QueryExpression()
         result._connection = self.connection
         result._support = [self.full_table_name]
