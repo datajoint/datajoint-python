@@ -504,3 +504,24 @@ def test_projection_declares_the_same_table(two_schemas):
         renamed_sql = renamed[0].replace(quote("k"), quote("kind")).replace(quote("i"), quote("idx"))
         assert renamed_sql == plain[0]
         assert Kind.full_table_name in renamed[0]
+
+
+def test_projection_copies_every_query_field(subject):
+    """
+    A projection of a table sets every field that QueryExpression declares.
+
+    Table._copy_for_projection copies the fields one by one. A field added to
+    QueryExpression later and not copied there would be silently dropped from
+    projections; this test fails in that case.
+    """
+    declared = {
+        name
+        for name, value in vars(QueryExpression).items()
+        if name.startswith("_")
+        and not name.startswith("__")
+        and name != "_subquery_alias_count"
+        and not callable(value)
+        and not isinstance(value, (property, classmethod, staticmethod))
+    }
+    projection = subject()._copy_for_projection()
+    assert declared <= set(vars(projection)), declared - set(vars(projection))
