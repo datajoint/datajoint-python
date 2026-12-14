@@ -28,6 +28,7 @@ import networkx as nx
 from .condition import AndList, quoted_identifiers, strip_literals
 from .dependencies import extract_master, topo_sort
 from .errors import DataJointError
+from .expression import QueryExpression
 from .table import Table, lookup_class_name
 from .user_tables import Computed, Imported, Lookup, Manual, Part, _get_tier
 
@@ -165,10 +166,51 @@ def _has_subquery(condition, backend="mysql"):
     return re.search(r"\bselect\b", text, re.IGNORECASE) is not None
 
 
+def _require_table(arg, operation):
+    """
+    Raise if ``arg`` is a query expression that is not a table.
+
+    A table, a table class, and a restriction of a table (``Session & cond``,
+    ``Session - cond``, ``Session & cond & dj.Top(...)``) name a node of the
+    dependency graph. A projection, join, aggregation or union is a query, not a
+    table, and names none. So is a restriction applied after ``dj.Top``
+    (``Session & dj.Top(...) & cond``): the limit must be applied first, so the
+    result is a query that selects from the limited table.
+
+    Parameters
+    ----------
+    arg : object
+        The argument to check.
+    operation : str
+        The operation, for the error message, such as ``"Diagram.cascade()"``.
+
+    Raises
+    ------
+    DataJointError
+        If ``arg`` is a query expression that is not a table.
+    """
+    if not isinstance(arg, QueryExpression) or isinstance(arg, Table):
+        return
+    if len(arg.support) == 1 and isinstance(arg.support[0], Table) and arg.support[0]._top is not None:
+        raise DataJointError(
+            f"{operation} takes a table or a restriction of one, not a query. A restriction "
+            f"applied after dj.Top makes a query that selects from the limited table: "
+            f"apply dj.Top after the other restrictions, as in `Table & cond & dj.Top(...)`."
+        )
+    raise DataJointError(
+        f"{operation} takes a table or a restriction of one, not a projection, join, "
+        f"aggregation or other query; restrict the table instead of projecting it: "
+        f"`Table & cond` selects the same rows as `Table.proj() & cond`."
+    )
+
+
 def _seed_restriction(table_expr):
     """
     Return a traversal seed's restriction, the attributes it names, and
     whether those attributes are known exactly.
+
+    The seed is a table or a restriction of one (see ``_require_table``), so
+    its attributes are the table's own columns.
 
     Two kinds of seed are replaced by the primary keys they select:
 
@@ -188,13 +230,7 @@ def _seed_restriction(table_expr):
     if table_expr._top is not None or any(
         _has_subquery(c, table_expr.connection.adapter.backend) for c in table_expr.restriction
     ):
-        # A projection may rename primary-key attributes (``T.proj(sid="subject")``).
-        # The keys must name the table's own columns: a key that names no column
-        # of the table is no condition at all, and would select every row.
-        heading = table_expr.heading
-        names = {k: heading[k].original_name for k in table_expr.primary_key}
-        keys = [{names[k]: v for k, v in key.items()} for key in table_expr.keys()]
-        return AndList([keys]), set(names.values()), True
+        return AndList([table_expr.keys()]), set(table_expr.primary_key), True
     # The seed's conditions are compiled SQL, with each % already escaped as %%
     # for the driver. The traversal applies them again through restrict(), which
     # escapes again, so the escape is undone here.
@@ -275,6 +311,8 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             del frame
         else:
             self.context = context
+
+        _require_table(source, "Diagram()")
 
         # find connection in the source
         try:
@@ -393,6 +431,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         Diagram
             Combined or expanded diagram.
         """
+        _require_table(arg, "Diagram + ...")
         result = Diagram(self)  # copy
         try:
             # Merge nodes and edges from the other diagram. Edges are keyed by
@@ -434,6 +473,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         Diagram
             Reduced or expanded diagram.
         """
+        _require_table(arg, "Diagram - ...")
         self = Diagram(self)  # copy
         try:
             self.nodes_to_show.difference_update(arg.nodes_to_show)
@@ -482,9 +522,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
 
         Parameters
         ----------
-        table_expr : QueryExpression
-            A (possibly restricted) table expression
-            (e.g., ``Session & 'subject_id=1'``).
+        table_expr : Table
+            A table or a restriction of one (e.g., ``Session & 'subject_id=1'``).
+            A projection, join or aggregation is not accepted.
         part_integrity : str, optional
             ``"enforce"`` (default), ``"ignore"``, or ``"cascade"``.
 
@@ -499,6 +539,8 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         DataJointError
             With ``part_integrity="enforce"``, if the cascade reaches a part
             row whose master row it does not also reach.
+        DataJointError
+            If ``table_expr`` is a query expression that is not a table.
 
         Examples
         --------
@@ -512,6 +554,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         # otherwise silently degrade to enforce/ignore behavior.
         if part_integrity not in ("enforce", "ignore", "cascade"):
             raise ValueError(f"part_integrity must be 'enforce', 'ignore', or 'cascade', got {part_integrity!r}")
+        _require_table(table_expr, "Diagram.cascade()")
         conn = table_expr.connection
         conn.dependencies.load_all_downstream()
         node = table_expr.full_table_name
@@ -626,9 +669,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
 
         Parameters
         ----------
-        table_expr : QueryExpression
-            A (possibly restricted) table expression.
-            (e.g., ``Spectrum & key``).
+        table_expr : Table
+            A table or a restriction of one (e.g., ``Spectrum & key``).
+            A projection, join or aggregation is not accepted.
 
         Returns
         -------
@@ -650,6 +693,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         --------
         :meth:`cascade` — the downstream mirror.
         """
+        _require_table(table_expr, "Diagram.trace()")
         conn = table_expr.connection
         conn.dependencies.load_all_upstream()
         node = table_expr.full_table_name
@@ -855,8 +899,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
 
         Parameters
         ----------
-        table_expr : QueryExpression
-            A restricted table expression.
+        table_expr : Table
+            A restriction of a table in the diagram. A projection, join or
+            aggregation is not accepted.
 
         Returns
         -------
@@ -868,6 +913,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                 "Cannot apply restrict() on a Diagram produced by Diagram.cascade(). "
                 "cascade and restrict are mutually exclusive modes."
             )
+        _require_table(table_expr, "Diagram.restrict()")
         result = Diagram(self)
         node = table_expr.full_table_name
         if node not in result.nodes():
