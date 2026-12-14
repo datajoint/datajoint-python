@@ -476,6 +476,30 @@ def _column(
     )
 
 
+def _check_namesake_lineage(attr, ref, earlier, line):
+    """
+    Refuse a foreign key that brings an attribute already brought by another foreign key
+    of the table, when the two have different lineages (#1748).
+
+    Namesakes with the same lineage, such as ``subject_id`` reached through two parents
+    that both inherit it from ``Subject``, share one column as before. Namesakes with
+    different lineages would be merged into one column that pairs unrelated values.
+    Nothing is checked when either lineage is unknown (a schema without lineage).
+    """
+    from .lineage import get_lineage
+
+    new = ref.heading[attr].lineage
+    earlier_table, earlier_attr = earlier
+    database, table_name = ref.connection.adapter.split_full_table_name(earlier_table)
+    old = get_lineage(ref.connection, database, table_name, earlier_attr)
+    if new and old and new != old:
+        raise DataJointError(
+            f'Foreign key "{line}" brings attribute `{attr}`, which another foreign key of this table '
+            f"already brings with a different lineage ({old} vs {new}). The two would share one "
+            f'column and pair unrelated values. Rename one of them, as in "-> Parent.proj(other_{attr}="{attr}")".'
+        )
+
+
 def compile_foreign_key(
     line: str,
     context: dict,
@@ -567,6 +591,8 @@ def compile_foreign_key(
 
     # declare new foreign key attributes
     for attr in ref.primary_key:
+        if attr in attributes and fk_attribute_map is not None and attr in fk_attribute_map:
+            _check_namesake_lineage(attr, ref, fk_attribute_map[attr], line)
         if attr not in attributes:
             attributes.append(attr)
             if primary_key is not None:
