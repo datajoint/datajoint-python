@@ -226,10 +226,23 @@ def _seed_restriction(table_expr):
     Replacing a seed by its keys reads every selected primary key into Python
     and sends them back as one condition, so a very large seed makes a large
     query; restrict by the keys in batches if that becomes a problem.
+
+    An unhidden table (``T.unhide(...) & cond``) is a restriction of its table:
+    its conditions may name the attributes it unhides, which are columns of the
+    table, and they are applied as written. Its keys are read with the table's
+    declared primary key. The attributes the conditions name are kept, so a
+    condition on a hidden attribute is never copied to a child, which has its
+    own column of that name; the child is restricted by the selected rows.
     """
+    if isinstance(table_expr, Table):
+        table_expr = table_expr._plain()
     if table_expr._top is not None or any(
         _has_subquery(c, table_expr.connection.adapter.backend) for c in table_expr.restriction
     ):
+        if not table_expr.primary_key:
+            # A table without a declared primary key holds at most one row: the
+            # seed selects either all of it or none of it.
+            return AndList([bool(table_expr)]), set(), True
         return AndList([table_expr.keys()]), set(table_expr.primary_key), True
     # The seed's conditions are compiled SQL, with each % already escaped as %%
     # for the driver. The traversal applies them again through restrict(), which

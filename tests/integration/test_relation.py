@@ -35,12 +35,12 @@ def test_misnamed_attribute1(user):
 
 
 def test_misnamed_attribute2(user):
-    with pytest.raises(KeyError):
+    with pytest.raises(dj.DataJointError):
         user.insert1(dict(user="Bob"))
 
 
 def test_extra_attribute1(user):
-    with pytest.raises(KeyError):
+    with pytest.raises(dj.DataJointError):
         user.insert1(dict(username="Robert", spouse="Alice"))
 
 

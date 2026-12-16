@@ -363,10 +363,11 @@ def rebuild_schema_lineage(connection, database):
         table_pk = pk_columns.get(table, set())
         table_fk_cols = {col for (t, col) in fk_map if t == table}
 
-        # Process all attributes that need lineage (PK and FK)
+        # Process all attributes that need lineage (PK and FK). This includes
+        # `_singleton`, the primary key of a table that declares none: declaration
+        # records its lineage, and `unhide()` shows it.
         for col in table_pk | table_fk_cols:
-            if not col.startswith("_"):
-                resolve_lineage(table, col)
+            resolve_lineage(table, col)
 
     # Insert all lineages in one batch
     if lineage_cache:
