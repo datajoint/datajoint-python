@@ -94,6 +94,9 @@ class ObjectCodec(SchemaCodec):
         key : dict, optional
             Context for path construction with keys ``_schema``, ``_table``,
             ``_field``, plus primary key values.
+        context : dict, optional
+            Encode context: ``schema``, ``table``, ``field``, ``config`` and
+            ``connection``.
         store_name : str, optional
             Store to use. If None, uses default store.
 
@@ -101,6 +104,14 @@ class ObjectCodec(SchemaCodec):
         -------
         dict
             Metadata dict suitable for ``ObjectRef.from_json()``.
+
+        Raises
+        ------
+        DataJointError
+            For a value given as metadata with a ``path`` (the route staged
+            inserts use): if the context carries no connection, if garbage
+            collection was interrupted while deleting the object, or if the
+            object does not exist in the store.
         """
         from datetime import datetime, timezone
         from pathlib import Path
@@ -111,8 +122,16 @@ class ObjectCodec(SchemaCodec):
 
         # Check for pre-computed metadata (from staged insert)
         if isinstance(value, dict) and "path" in value:
-            # Already encoded, pass through once the path is known to stay in the store
+            # Already encoded: pass through once the path is known to stay in
+            # the store, its garbage collection label is cleared, and the
+            # object is known to exist.
+            from ..gc_lock import check_unit
+
             self._get_backend(value.get("store"), config=config)._full_path(value["path"])
+            connection = (context or {}).get("connection")
+            if connection is None:
+                raise DataJointError("<object> metadata with a path needs the calling connection in the encode context.")
+            check_unit(connection, value["path"], value.get("store"), config)
             return value
 
         # Determine content type and extension

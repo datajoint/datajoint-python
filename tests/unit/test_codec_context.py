@@ -145,15 +145,19 @@ def test_builtin_codecs_read_the_schema_from_context():
 
     `HashCodec.encode` read the schema from `key["_schema"]` while reading the
     config from `context`. A caller that passes `context` with a key holding only
-    primary-key values -- which is every caller once 2.4 removes the underscore
-    keys -- stored its content under `unknown/`, silently and in the wrong place.
+    primary-key values stored its content under `unknown/`, silently and in the
+    wrong place. From 2.4 the schema and the connection come from `context` only,
+    and `<hash>` raises when either is missing.
     """
     from datajoint.builtin_codecs.hash import HashCodec
+    from datajoint.errors import DataJointError
 
     stored = {}
+    connection = object()
 
-    def fake_put_hash(value, *, schema_name, store_name=None, config=None):
+    def fake_put_hash(value, *, schema_name, store_name=None, config=None, connection=None):
         stored["schema_name"] = schema_name
+        stored["connection"] = connection
         return {"hash": "h", "path": f"{schema_name}/h", "schema": schema_name, "store": store_name, "size": 0}
 
     import datajoint.hash_registry as hash_registry
@@ -161,12 +165,16 @@ def test_builtin_codecs_read_the_schema_from_context():
     original = hash_registry.put_hash
     hash_registry.put_hash = fake_put_hash
     try:
-        HashCodec().encode(b"x", key={"subject_id": 1}, context={"schema": "lab", "config": None})
+        HashCodec().encode(b"x", key={"subject_id": 1}, context={"schema": "lab", "config": None, "connection": connection})
         assert stored["schema_name"] == "lab", "context['schema'] must win over the key"
+        assert stored["connection"] is connection
 
-        # and the pre-2.3.4 caller is unaffected
+        # The pre-2.3.4 key form no longer names the schema, and no connection is passed
         stored.clear()
-        HashCodec().encode(b"x", key={"_schema": "legacy_lab", "subject_id": 1})
-        assert stored["schema_name"] == "legacy_lab"
+        with pytest.raises(DataJointError, match="schema"):
+            HashCodec().encode(b"x", key={"_schema": "legacy_lab", "subject_id": 1})
+        with pytest.raises(DataJointError, match="connection"):
+            HashCodec().encode(b"x", context={"schema": "lab", "config": None})
+        assert not stored
     finally:
         hash_registry.put_hash = original

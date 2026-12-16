@@ -352,9 +352,20 @@ class TestObjectConfinement:
         with pytest.raises(DataJointError, match="outside the store location"):
             ObjectCodec().encode({"path": path, "store": "local", "size": 1}, context={"config": cfg})
 
-    def test_encode_passes_precomputed_metadata_inside_store(self, cfg):
+    def test_encode_passes_precomputed_metadata_inside_store(self, cfg, monkeypatch):
+        import datajoint.gc_lock as gc_lock
+
+        checked = []
+        monkeypatch.setattr(gc_lock, "check_unit", lambda conn, path, store, config: checked.append((conn, path, store)))
+        connection = object()
         meta = {"path": "_schema/s/t/k/f_tok", "store": "local", "size": 1}
-        assert ObjectCodec().encode(meta, context={"config": cfg}) is meta
+        assert ObjectCodec().encode(meta, context={"config": cfg, "connection": connection}) is meta
+        assert checked == [(connection, "_schema/s/t/k/f_tok", "local")]
+
+    def test_encode_of_precomputed_metadata_needs_connection(self, cfg):
+        meta = {"path": "_schema/s/t/k/f_tok", "store": "local", "size": 1}
+        with pytest.raises(DataJointError, match="connection"):
+            ObjectCodec().encode(meta, context={"config": cfg})
 
     def test_decode_of_row_outside_store_does_not_reach_it(self, cfg, layout):
         root, _, _ = layout

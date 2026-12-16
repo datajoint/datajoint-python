@@ -15,6 +15,7 @@ migrated attachment, without a database.
 
 import hashlib
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -185,3 +186,14 @@ def test_legacy_kind_and_new_comment(comment, kind, store, new):
 
 def test_2x_comment_is_not_a_legacy_kind():
     assert _legacy_kind(":<blob@legacy>:raw signal") == (None, None)
+
+
+@pytest.mark.parametrize("dest", ["copy=v", "copy/v"])
+def test_parallel_schema_refuses_names_with_equals_or_slash(dest):
+    """create_parallel_schema refuses a destination name with '=' or '/' before it connects."""
+    from datajoint.migrate import create_parallel_schema
+
+    connection = MagicMock()
+    with pytest.raises(DataJointError, match="must not contain '=' or '/'"):
+        create_parallel_schema("src", dest, connection=connection)
+    connection.query.assert_not_called()
