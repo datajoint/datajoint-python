@@ -1298,7 +1298,13 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         graph = self._connection.dependencies
         for parent, child in reversed(list(zip(path, path[1:]))):
             attr_map = _reference_edge(graph, parent, child)[1]["attr_map"]  # child attribute -> parent attribute
-            keys = (U(*attr_map) & rows).proj(**{pk: fk for fk, pk in attr_map.items() if fk != pk})
+            # A reference to a singleton master is a hidden attribute, which dj.U cannot
+            # name and which needs no matching: the master's one row owns every part row.
+            visible = [fk for fk in attr_map if not fk.startswith("_")]
+            if visible:
+                keys = (U(*visible) & rows).proj(**{attr_map[fk]: fk for fk in visible if fk != attr_map[fk]})
+            else:
+                keys = rows.proj()  # no common attributes: all of the parent if any rows, else none
             rows = FreeTable(self._connection, parent) & keys
         return rows
 
