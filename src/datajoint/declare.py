@@ -489,6 +489,7 @@ def compile_foreign_key(
     fk_index_candidates: list[list[str]] | None = None,
     column_comments: dict[str, str] | None = None,
     columns: dict[str, dict] | None = None,
+    foreign_keys: list[dict] | None = None,
 ) -> None:
     """
     Parse a foreign key line and update declaration components.
@@ -527,6 +528,12 @@ def compile_foreign_key(
     columns : dict, optional
         Mapping of ``column -> parts`` (see ``_column``) for ``alter``.
         Updated in place.
+    foreign_keys : list, optional
+        Receives one entry per foreign key: a dict with ``parent`` (the
+        referenced table's full name), ``attr_map`` (each attribute of the
+        child mapped to the parent attribute it references) and ``line`` (the
+        declaration line). Unlike ``fk_attribute_map``, it keeps every foreign
+        key when several share an attribute. Updated in place.
 
     Raises
     ------
@@ -616,6 +623,14 @@ def compile_foreign_key(
     foreign_key_sql.append(
         f"FOREIGN KEY ({fk_cols}) REFERENCES {ref_table_name} ({pk_cols}) ON UPDATE CASCADE ON DELETE RESTRICT"
     )
+    if foreign_keys is not None:
+        foreign_keys.append(
+            dict(
+                parent=ref_table_name,
+                attr_map={attr: ref.heading[attr].original_name for attr in ref.primary_key},
+                line=re.sub(r"\s*#.*$", "", line).strip(),
+            )
+        )
 
     # Supporting index on the foreign-key columns.
     #
@@ -671,7 +686,14 @@ def _tier_attributes(table_name: str | None, config) -> tuple[str, ...]:
 
 
 def prepare_declare(
-    definition: str, context: dict, adapter, *, table_name: str | None = None, config=None, columns: dict | None = None
+    definition: str,
+    context: dict,
+    adapter,
+    *,
+    table_name: str | None = None,
+    config=None,
+    columns: dict | None = None,
+    foreign_keys: list[dict] | None = None,
 ) -> tuple[str, list[str], list[str], list[str], list[str], list[str], dict[str, tuple[str, str]], dict[str, str]]:
     """
     Parse a table definition into its components.
@@ -699,6 +721,10 @@ def prepare_declare(
     columns : dict, optional
         Filled in place with ``column -> parts`` (see ``_column``) for every
         attribute, in declaration order.
+    foreign_keys : list, optional
+        Receives one entry per foreign key (see :func:`compile_foreign_key`),
+        completed with ``primary`` (all its attributes are in the primary key)
+        and ``nullable`` (some of its attributes accept NULL). Updated in place.
 
     Returns
     -------
@@ -730,6 +756,8 @@ def prepare_declare(
     fk_attribute_map = {}  # child_attr -> (parent_table, parent_attr)
     column_comments = {}  # column_name -> comment (for PostgreSQL COMMENT ON)
     fk_index_candidates = []  # PostgreSQL: FK column-lists that may need a support index (#1512)
+    if foreign_keys is not None and columns is None:
+        columns = {}  # read below for the nullability of each foreign key
 
     def add_attribute(line: str, in_key: bool) -> None:
         column = {}
@@ -765,6 +793,7 @@ def prepare_declare(
                 fk_index_candidates,
                 column_comments,
                 columns,
+                foreign_keys,
             )
         elif re.match(r"^(unique\s+)?index\s*\(.*\)\s*(#.*)?$", line, re.I):  # index
             compile_index(re.sub(r"\s*#.*$", "", line), index_sql, adapter)
@@ -789,6 +818,12 @@ def prepare_declare(
         add_attribute(SINGLETON_DEFINITION, True)
     for line in _tier_attributes(table_name, config):
         add_attribute(line, False)
+
+    # A foreign key is in the primary key when all its attributes are, wherever it
+    # is declared, and nullable when any of its attributes accepts NULL.
+    for fk in foreign_keys or ():
+        fk["primary"] = set(fk["attr_map"]) <= set(primary_key)
+        fk["nullable"] = any(columns[attr]["nullable"] for attr in fk["attr_map"] if attr in columns)
 
     # Foreign-key support indexes (PostgreSQL; #1512). Now that the whole
     # definition is parsed, emit an index on each candidate foreign key's columns
@@ -830,7 +865,13 @@ def prepare_declare(
 
 
 def declare(
-    full_table_name: str, definition: str, context: dict, adapter, *, config=None
+    full_table_name: str,
+    definition: str,
+    context: dict,
+    adapter,
+    *,
+    config=None,
+    foreign_keys: list[dict] | None = None,
 ) -> tuple[str, list[str], list[str], dict[str, tuple[str, str]], list[str], list[str]]:
     r"""
     Parse a definition and generate SQL CREATE TABLE statement.
@@ -847,6 +888,9 @@ def declare(
         Database adapter for backend-specific SQL generation.
     config : Config, optional
         Configuration object. If None, falls back to global config.
+    foreign_keys : list, optional
+        Receives one entry per foreign key; see :func:`prepare_declare`.
+        Updated in place.
 
     Returns
     -------
@@ -889,7 +933,7 @@ def declare(
         external_stores,
         fk_attribute_map,
         column_comments,
-    ) = prepare_declare(definition, context, adapter, table_name=table_name, config=config)
+    ) = prepare_declare(definition, context, adapter, table_name=table_name, config=config, foreign_keys=foreign_keys)
 
     pre_ddl = []  # DDL to run BEFORE CREATE TABLE (e.g., CREATE TYPE for enums)
     post_ddl = []  # DDL to run AFTER CREATE TABLE (e.g., COMMENT ON)

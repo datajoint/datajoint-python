@@ -63,7 +63,7 @@ def test_top_seed_deletes_only_the_top_rows(schema_by_backend):
     Child.insert([(i, 0) for i in range(5)])
 
     seed = Item & dj.Top(2, order_by="item_id")
-    counts = dj.Diagram.cascade(seed).counts()
+    counts = seed.cascade(part_integrity="enforce").counts()
     assert counts[Item.full_table_name] == 2
     assert counts[Child.full_table_name] == 2
 
@@ -96,7 +96,7 @@ def test_top_seed_that_selects_no_rows_deletes_nothing(schema_by_backend):
     Child.insert([(i, 0) for i in range(3)])
 
     seed = Item & "item_id > 100" & dj.Top(2, order_by="item_id")
-    counts = dj.Diagram.cascade(seed).counts()
+    counts = seed.cascade(part_integrity="enforce").counts()
     assert counts[Item.full_table_name] == 0
     assert counts[Child.full_table_name] == 0
 
@@ -124,7 +124,7 @@ def test_top_seed_in_trace(schema_by_backend):
     Item.insert([(i,) for i in range(5)])
     Child.insert([(i, 0) for i in range(5)])
 
-    traced = dj.Diagram.trace(Child & dj.Top(2, order_by="item_id"))
+    traced = (Child & dj.Top(2, order_by="item_id")).trace()
     assert traced.counts()[Child.full_table_name] == 2
     assert traced.counts()[Item.full_table_name] == 2
 
@@ -165,7 +165,7 @@ def test_nullable_fk_sharing_a_primary_key_column(schema_by_backend):
     )
 
     seed = Surgery & {"subject_id": 1}
-    assert dj.Diagram.cascade(seed).counts()[Session.full_table_name] == 1
+    assert seed.cascade(part_integrity="enforce").counts()[Session.full_table_name] == 1
 
     seed.delete(prompt=False)
     assert len(Surgery()) == 0
@@ -204,7 +204,7 @@ def test_diamond_child_is_reached_through_its_secondary_fk(schema_by_backend):
     D.insert([{"b_id": 2, "d_id": 1, "c_id": 10}])
 
     seed = B & {"b_id": 1}
-    assert dj.Diagram.cascade(seed).counts()[D.full_table_name] == 1
+    assert seed.cascade(part_integrity="enforce").counts()[D.full_table_name] == 1
 
     seed.delete(prompt=False)
     assert B.to_arrays("b_id").tolist() == [2]
@@ -240,7 +240,7 @@ def test_part_cascade_lifts_only_masters_that_have_a_matching_part(schema_by_bac
     Downstream.insert([(1, 1), (2, 1)])
 
     seed = Master.P & [{"master_id": 1}, {"master_id": 2}]
-    assert dj.Diagram.cascade(seed, part_integrity="cascade").counts()[Master.full_table_name] == 1
+    assert seed.cascade(part_integrity="cascade").counts()[Master.full_table_name] == 1
 
     seed.delete(prompt=False, part_integrity="cascade")
     assert Master.to_arrays("master_id").tolist() == [2]
@@ -283,7 +283,7 @@ def test_seed_restricted_by_a_downstream_query(schema_by_backend, seed_kind):
     make_seed, subjects, sessions = SUBQUERY_SEEDS[seed_kind]
     seed = make_seed(Subject, Session)
 
-    counts = dj.Diagram.cascade(seed).counts()
+    counts = seed.cascade(part_integrity="enforce").counts()
     assert counts[Subject.full_table_name] == len(subjects)
     assert counts[Session.full_table_name] == len(sessions)
 
@@ -320,7 +320,7 @@ def test_seed_condition_with_a_percent_sign(schema_by_backend):
         (Label & "name = '5%%'", 3),
     ]:
         assert seed.to_arrays("label_id").tolist() == [label]
-        assert dj.Diagram.cascade(seed).counts()[Use.full_table_name] == 1
+        assert seed.cascade(part_integrity="enforce").counts()[Use.full_table_name] == 1
 
     (Label & "name LIKE '50%'").delete(prompt=False)
     assert sorted(Label.to_arrays("label_id").tolist()) == [2, 3]
@@ -382,7 +382,7 @@ def test_cascade_string_restriction_projects_through_parent(schema_by_backend, f
     assert sorted(seed.to_arrays("subject").tolist()) == sorted([a, "w"])
     assert not seed._restriction_attributes_exact
 
-    counts = dj.Diagram.cascade(seed).counts()
+    counts = seed.cascade(part_integrity="enforce").counts()
     assert counts[Parent.full_table_name] == 2
     assert counts[Child.full_table_name] == 3
 
@@ -405,7 +405,7 @@ def test_cascade_string_seed_with_backslash_before_quote(schema_by_backend):
     assert sorted(seed.to_arrays("subject").tolist()) == sorted([a, "w"])
     assert not seed._restriction_attributes_exact
 
-    counts = dj.Diagram.cascade(seed).counts()
+    counts = seed.cascade(part_integrity="enforce").counts()
     assert counts[Parent.full_table_name] == 2
     assert counts[Child.full_table_name] == 3
 
@@ -423,9 +423,9 @@ def test_cascade_dict_restriction_is_copied_to_child(schema_by_backend):
     seed = Parent & {"subject": "a"}
     assert seed._restriction_attributes_exact
 
-    diagram = dj.Diagram.cascade(seed)
-    parent_restriction = diagram._cascade_restrictions[Parent.full_table_name]
-    assert diagram._cascade_restrictions[Child.full_table_name] == parent_restriction
+    diagram = seed.cascade(part_integrity="enforce")
+    # passed unchanged: the child's restriction is the parent's own, not a subquery
+    assert diagram._restrictions[Child.full_table_name] is diagram._restrictions[Parent.full_table_name]
     assert diagram.counts()[Child.full_table_name] == 2
 
     seed.delete(prompt=False)
@@ -435,11 +435,11 @@ def test_cascade_dict_restriction_is_copied_to_child(schema_by_backend):
 
 @pytest.mark.parametrize("form", list(STRING_FORMS))
 def test_restrict_string_restriction_projects_through_parent(schema_by_backend, form):
-    """``Diagram.restrict`` selects every child of the selected parents."""
+    """A downward expansion from a string-restricted parent selects every child of the selected parents."""
     Parent, Child = _string_seed_schema(schema_by_backend)
     _insert_string_seed_rows(Parent, Child, STRING_FORMS[form])
 
-    restricted = dj.Diagram(schema_by_backend).restrict(Parent & _string_condition(Parent, form))
+    restricted = dj.Diagram.expand(Parent & _string_condition(Parent, form), "down")
     counts = restricted.counts()
     assert counts[Parent.full_table_name] == 2
     assert counts[Child.full_table_name] == 3
@@ -457,7 +457,7 @@ def test_trace_string_restriction_projects_through_child(schema_by_backend, form
     seed = Child & _string_condition(Child, form)
     assert seed.to_arrays("subject").tolist() == [a]
 
-    traced = dj.Diagram.trace(seed)
+    traced = seed.trace()
     assert traced[Parent.full_table_name].to_arrays("subject").tolist() == [a]
 
 
@@ -489,7 +489,7 @@ def test_part_cascade_string_restriction_lifts_to_master(schema_by_backend):
     seed = Master.P & _string_condition(Master.P, form)
     assert seed.to_arrays("subject").tolist() == [a, a]
 
-    counts = dj.Diagram.cascade(seed, part_integrity="cascade").counts()
+    counts = seed.cascade(part_integrity="cascade").counts()
     assert counts[Master.full_table_name] == 1
     assert counts[Master.P.full_table_name] == 2
 
@@ -499,15 +499,14 @@ def test_part_cascade_string_restriction_lifts_to_master(schema_by_backend):
 
 
 def test_trace_string_seed_selects_referenced_parents(schema_by_backend):
-    """``trace`` from a string-restricted child selects only the parents that
-    the selected child rows reference. A dict seed is copied to the parent
-    as a condition, so it selects every parent row that satisfies it."""
+    """``trace`` selects only the parents that the selected child rows reference,
+    for a string seed and for a dict seed alike: nothing is passed upward."""
     Parent, Child = _string_seed_schema(schema_by_backend)
     Parent.insert([("a", "1"), ("b", "1"), ("c", "1")])
     Child.insert([("a", 1, "1")])
 
     string_seed = Child & "subject < 'c'"
-    assert len(dj.Diagram.trace(string_seed)[Parent.full_table_name]) == 1
+    assert len(string_seed.trace()[Parent.full_table_name]) == 1
 
     dict_seed = Child & [{"subject": "a"}, {"subject": "b"}]
-    assert len(dj.Diagram.trace(dict_seed)[Parent.full_table_name]) == 2
+    assert len(dict_seed.trace()[Parent.full_table_name]) == 1

@@ -1,7 +1,7 @@
 """
 Job queue management for AutoPopulate 2.0.
 
-Each auto-populated table (Computed/Imported) has an associated jobs table
+Each auto-populated table (Compute or Ingest) has an associated jobs table
 with the naming pattern ``~~table_name``. The jobs table tracks job status,
 priority, scheduling, and error information.
 """
@@ -22,6 +22,48 @@ ERROR_MESSAGE_LENGTH = 2047
 TRUNCATION_APPENDIX = "...truncated"
 
 logger = logging.getLogger(__name__.split(".")[0])
+
+
+def missing_jobs_table_error(jobs: Job) -> DataJointError:
+    """
+    The error for an auto-populated table whose jobs table is not declared.
+
+    A jobs table is declared together with its table, and running ``populate()``
+    never creates one.
+    """
+    return DataJointError(
+        f"The jobs table {jobs.full_table_name} of {jobs.target.full_table_name} is not declared. "
+        f"A jobs table is declared together with its table, and populate() and jobs never create one. "
+        f"For a table declared without one, as before DataJoint 2.4, declare the missing jobs tables of "
+        f"its schema with schema.declare_jobs(), using a login that can create tables."
+    )
+
+
+def declare_jobs_table(table: Table) -> Job | None:
+    """
+    Declare the jobs table of an auto-populated table, if it is not declared yet.
+
+    Parameters
+    ----------
+    table : Table
+        A declared Compute or Ingest table (dj.Computed or dj.Imported).
+
+    Returns
+    -------
+    Job or None
+        The jobs table it declared, or None if it was already declared.
+
+    Raises
+    ------
+    DataJointError
+        If the jobs table cannot be declared. A table is declared together with
+        its jobs table, so declaring the table fails too.
+    """
+    jobs = Job(table)
+    if jobs.is_declared:
+        return None
+    jobs.declare()
+    return jobs
 
 
 def _get_job_version(config=None) -> str:
@@ -62,14 +104,14 @@ class Job(Table):
     """
     Per-table job queue for AutoPopulate 2.0.
 
-    Each auto-populated table (Computed/Imported) has an associated job table
+    Each auto-populated table (Compute or Ingest) has an associated job table
     with the naming pattern ``~~table_name``. The job table tracks job status,
     priority, scheduling, and error information.
 
     Parameters
     ----------
     target_table : Table
-        The Computed/Imported table instance this jobs table manages.
+        The Compute or Ingest table instance this jobs table manages.
 
     Attributes
     ----------
@@ -100,7 +142,7 @@ class Job(Table):
         Parameters
         ----------
         target_table : Table
-            The Computed/Imported table instance this jobs table manages.
+            The Compute or Ingest table instance this jobs table manages.
         """
         self._target = target_table
         self._connection = target_table.connection
@@ -111,7 +153,9 @@ class Job(Table):
         base_name = target_name.lstrip("_")
         self._table_name = f"~~{base_name}"
 
-        # Generate definition from target's FK-derived primary key
+        # The target's FK-derived primary key, computed once: it generates the
+        # definition and is what an existing jobs table's primary key must match
+        self._pk_attrs = self._get_fk_derived_pk_attrs()
         self._definition = self._generate_definition()
 
         # Initialize heading and support
@@ -147,7 +191,10 @@ class Job(Table):
         str
             DataJoint table definition string.
         """
-        pk_attrs = self._get_fk_derived_pk_attrs()
+        try:
+            pk_attrs = self._pk_attrs
+        except AttributeError:
+            pk_attrs = self._get_fk_derived_pk_attrs()
 
         if not pk_attrs:
             raise DataJointError(
@@ -375,9 +422,8 @@ class Job(Table):
 
         4. Remove orphaned jobs: reserved jobs older than orphan_timeout (if specified)
         """
-        # Ensure jobs table exists
         if not self.is_declared:
-            self.declare()
+            raise missing_jobs_table_error(self)
 
         # Get defaults from config
         if priority is None:

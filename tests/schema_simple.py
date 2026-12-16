@@ -56,10 +56,17 @@ class A(dj.Lookup):
     contents = [(i, i % 4 > i % 3) for i in range(10)]
 
 
+class IdB(dj.Lookup):
+    definition = """
+    id_b :int
+    """
+    contents = [(i,) for i in range(4)]
+
+
 class B(dj.Computed):
     definition = """
     -> A
-    id_b :int
+    -> IdB
     ---
     mu :float  # mean value
     sigma :float  # standard deviation
@@ -76,14 +83,11 @@ class B(dj.Computed):
 
     def make(self, key):
         random.seed(str(key))
-        sub = B.C()
-        for i in range(4):
-            key["id_b"] = i
-            mu = random.normalvariate(0, 10)
-            sigma = random.lognormvariate(0, 4)
-            n = random.randint(0, 10)
-            self.insert1(dict(key, mu=mu, sigma=sigma, n=n))
-            sub.insert(dict(key, id_c=j, value=random.normalvariate(mu, sigma)) for j in range(n))
+        mu = random.normalvariate(0, 10)
+        sigma = random.lognormvariate(0, 4)
+        n = random.randint(0, 10)
+        self.insert1(dict(key, mu=mu, sigma=sigma, n=n))
+        B.C().insert(dict(key, id_c=j, value=random.normalvariate(mu, sigma)) for j in range(n))
 
 
 class L(dj.Lookup):
@@ -95,10 +99,17 @@ class L(dj.Lookup):
     contents = [(i, i % 3 >= i % 5) for i in range(30)]
 
 
+class IdD(dj.Lookup):
+    definition = """
+    id_d :int
+    """
+    contents = [(i,) for i in range(4)]
+
+
 class D(dj.Computed):
     definition = """
     -> A
-    id_d :int
+    -> IdD
     ---
     -> L
     """
@@ -107,7 +118,7 @@ class D(dj.Computed):
         # make reference to a random tuple from L
         random.seed(str(key))
         lookup = list(L().keys())
-        self.insert(dict(key, id_d=i, **random.choice(lookup)) for i in range(4))
+        self.insert1(dict(key, **random.choice(lookup)))
 
 
 class E(dj.Computed):

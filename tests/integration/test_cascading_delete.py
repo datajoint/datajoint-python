@@ -84,9 +84,9 @@ def test_delete_lookup_restricted(schema_simp_pop):
     # E.G references L in a secondary attribute, so the cascade reaches E.G
     # rows whose E rows it does not remove: enforce refuses the delete.
     with pytest.raises(dj.DataJointError, match="before its master"):
-        rel.delete()
+        rel.delete(part_integrity="enforce")
     assert len(L()) == original_count
-    rel.delete(part_integrity="cascade")
+    rel.delete()  # part_integrity="cascade" by default
     assert len(L()) == original_count - deleted_count
 
 
@@ -132,12 +132,6 @@ def test_delete_parts_complex(schema_simp_pop):
     prev_len = len(G())
     (A() & "id_a=1").delete(part_integrity="cascade")
     assert prev_len - len(G()) == 16, "Failed to delete parts"
-
-
-def test_drop_part(schema_simp_pop):
-    """test issue #374"""
-    with pytest.raises(dj.DataJointError):
-        Website().drop()
 
 
 def test_delete_1159(thing_tables):

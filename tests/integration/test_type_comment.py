@@ -87,12 +87,15 @@ def test_line_break_in_comment_type(schema_by_backend, comment):
     assert _attribute_lines(definition) == [f"item : {attr.type}"]
     assert "Other" not in definition
 
+    # Declare the jobs table again from the planted comment; populate() declares nothing
+    dj.FreeTable(schema.connection, Job(Result()).full_table_name).drop_quick()
+    assert [jobs.table_name for jobs in schema.declare_jobs()] == ["~~result"]
     tables = _all_tables(schema)
+    jobs = Result.jobs
     Item.insert1({"item": 1})
     Result.populate(reserve_jobs=True)
     assert Result().to_dicts() == [{"item": 1, "value": 1}]
-    jobs = Result.jobs
-    assert _all_tables(schema) - tables == {jobs.table_name}
+    assert _all_tables(schema) == tables
     assert jobs.heading.primary_key == ["item"]
     assert jobs.parents() == []
 
