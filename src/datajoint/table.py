@@ -446,9 +446,10 @@ class Table(QueryExpression):
         tables that both unhide the same name (two unrelated ``_job_start_time``
         columns) is refused; unhide only the names needed, or rename one side.
 
-        A condition string that names a hidden column of a table that is not
-        unhidden is not supported: it is passed to the database as written and
-        its result is not specified. Write it on the unhidden table, as in
+        A condition string that names a hidden column of the table is passed to
+        the database as written and works: ``Analysis & "_job_version = 'v1'"``
+        selects the rows whose ``_job_version`` is ``'v1'``. Writing it on the
+        unhidden table states the intent more clearly, as in
         ``Subject.unhide("_prov") & "_prov IS NULL"``.
 
         ``insert``, ``insert1`` and ``update1`` never write a hidden column, also

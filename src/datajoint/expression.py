@@ -347,8 +347,9 @@ class QueryExpression:
         A mapping (or numpy record, or DataFrame) key that names an attribute absent from
         the expression is ignored, except a hidden attribute of the table being restricted
         (``_job_version``, ``_prov``, ...), which raises: restrict the table's ``unhide()``
-        instead. A condition string that names a hidden column of a table that is not
-        unhidden is not supported; it is passed to the database as written.
+        instead. A condition string that names a hidden column of the table being
+        restricted is passed to the database as written and works, also when the result
+        is joined with another table that hides a column of the same name.
 
         Parameters
         ----------
