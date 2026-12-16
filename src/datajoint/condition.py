@@ -13,6 +13,7 @@ import decimal
 import inspect
 import json
 import logging
+import math
 import numbers
 import re
 import uuid
@@ -84,6 +85,40 @@ def translate_attribute(key: str, adapter=None) -> tuple[dict | None, str]:
             return match, "json_value(`{}`, _utf8mb4'$.{}'{})".format(
                 *[((f" returning {v}" if k == "type" else v) if v else "") for k, v in match.items()]
             )
+
+
+# Python values that a JSON path restriction compares as JSON values, not as text
+_JSON_SCALAR_TYPES = (bool, numpy.bool_, int, numpy.integer, float, numpy.floating, decimal.Decimal)
+
+
+def _json_literal(value: Any) -> str:
+    """
+    Render a bool or number as a JSON literal for a JSON path comparison.
+
+    Parameters
+    ----------
+    value : bool, int, float, or decimal.Decimal
+        Value to render (numpy scalars included).
+
+    Returns
+    -------
+    str
+        JSON literal, e.g. ``'true'``, ``'64'``, ``'2.5'``.
+
+    Raises
+    ------
+    DataJointError
+        If the value is NaN or infinite, which JSON cannot represent.
+    """
+    if isinstance(value, (bool, numpy.bool_)):
+        return "true" if value else "false"
+    if isinstance(value, (int, numpy.integer)):
+        return str(int(value))
+    if isinstance(value, decimal.Decimal) and value.is_finite():
+        return str(value)
+    if isinstance(value, (float, numpy.floating)) and math.isfinite(value):
+        return json.dumps(float(value))
+    raise DataJointError(f"Cannot restrict a JSON path by the non-finite number {value}.")
 
 
 class PromiscuousOperand:
@@ -265,15 +300,11 @@ def assert_join_compatibility(
     With semantic_check=False:
         All namesake attributes are matched (natural join behavior).
     """
-    from .expression import QueryExpression, U
+    from .expression import QueryExpression
 
     for rel in (expr1, expr2):
-        if not isinstance(rel, (U, QueryExpression)):
+        if not isinstance(rel, QueryExpression):
             raise DataJointError("Object %r is not a QueryExpression and cannot be joined." % rel)
-
-    # dj.U is always compatible (it represents all possible lineages)
-    if isinstance(expr1, U) or isinstance(expr2, U):
-        return
 
     # Check that both expressions use the same connection
     if expr1.connection is not expr2.connection:
@@ -389,6 +420,11 @@ def make_condition(
             v = v.astype("timedelta64[us]").item()
         if v is None:
             return f"{k} IS NULL"
+        if is_json_path and not key_match["type"] and isinstance(v, _JSON_SCALAR_TYPES):
+            # The extracted value is text: PostgreSQL refuses to compare it with a
+            # bool or number, and MySQL matches no bool. Compare JSON values instead,
+            # which gives the same result on both (64 matches 64.0, true only true).
+            return adapter.json_path_equals(key_match["attr"], key_match["path"], _json_literal(v))
         if query_expression.heading[key_match["attr"]].uuid:
             if not isinstance(v, uuid.UUID):
                 try:
@@ -452,6 +488,18 @@ def make_condition(
             "use dj.Top(None, order_by=..., offset=n)."
         )
 
+    # A universal set is not a restriction condition, whether negated or nested in a list or AndList
+    if isinstance(condition, U) or (inspect.isclass(condition) and issubclass(condition, U)):
+        attrs = ", ".join(map(repr, condition.primary_key)) if isinstance(condition, U) else "..."
+        hint = (
+            f"To get the distinct values of these attributes in the query, write dj.U({attrs}) & query."
+            if attrs
+            else "Name the attributes, as in dj.U('attr') & query, to get their distinct values in the query."
+        )
+        raise DataJointError(
+            f"Cannot restrict a query by dj.U({attrs}): restricting by a universal set is not supported. {hint}"
+        )
+
     # restrict by string
     if isinstance(condition, str):
         columns.update(extract_column_names(condition, adapter.backend))
@@ -472,10 +520,6 @@ def make_condition(
         if not items:
             return not negate  # and empty AndList is True
         return combine_conditions(negate, conditions=items)
-
-    # restriction by dj.U evaluates to True
-    if isinstance(condition, U):
-        return not negate
 
     # restrict by boolean
     if isinstance(condition, bool):

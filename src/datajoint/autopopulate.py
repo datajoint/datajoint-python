@@ -763,8 +763,8 @@ class AutoPopulate:
         """
         Report the progress of populating the table.
 
-        Uses a single aggregation query to efficiently compute both total and
-        remaining counts.
+        ``total`` counts the keys of key_source; ``remaining`` counts those
+        that have no matching row in the table yet.
 
         Parameters
         ----------
@@ -779,60 +779,8 @@ class AutoPopulate:
             (remaining, total) - number of keys yet to populate and total keys.
         """
         todo = self._jobs_to_do(restrictions)
-
-        # Get primary key attributes from key_source for join condition
-        # These are the "job keys" - the granularity at which populate() works
-        pk_attrs = todo.primary_key
-        assert pk_attrs, "key_source must have a primary key"
-
-        # Find common attributes between key_source and self for the join
-        # This handles cases where self has additional PK attributes
-        common_attrs = [attr for attr in pk_attrs if attr in self.heading.names]
-
-        if not common_attrs:
-            # No common attributes - fall back to two-query method
-            total = len(todo)
-            remaining = len(todo - self.proj())
-        else:
-            # Build a single query that computes both total and remaining
-            # Using LEFT JOIN with COUNT(DISTINCT) to handle 1:many relationships
-            todo_sql = todo.make_sql()
-            target_sql = self.make_sql()
-
-            # Get adapter for backend-specific quoting
-            adapter = self.connection.adapter
-            q = adapter.quote_identifier
-
-            # Alias names for subqueries
-            ks_alias = q("$ks")
-            tgt_alias = q("$tgt")
-
-            # Build join condition on common attributes
-            join_cond = " AND ".join(f"{ks_alias}.{q(attr)} = {tgt_alias}.{q(attr)}" for attr in common_attrs)
-
-            # Build DISTINCT key expression for counting unique jobs
-            # Use CONCAT_WS for composite keys (supported by both MySQL and PostgreSQL)
-            if len(pk_attrs) == 1:
-                distinct_key = f"{ks_alias}.{q(pk_attrs[0])}"
-                null_check = f"{tgt_alias}.{q(common_attrs[0])}"
-            else:
-                key_cols = ", ".join(f"{ks_alias}.{q(attr)}" for attr in pk_attrs)
-                distinct_key = f"CONCAT_WS('|', {key_cols})"
-                null_check = f"{tgt_alias}.{q(common_attrs[0])}"
-
-            # Single aggregation query:
-            # - COUNT(DISTINCT key) gives total unique jobs in key_source
-            # - Remaining = jobs where no matching target row exists
-            sql = f"""
-                SELECT
-                    COUNT(DISTINCT {distinct_key}) AS total,
-                    COUNT(DISTINCT CASE WHEN {null_check} IS NULL THEN {distinct_key} END) AS remaining
-                FROM ({todo_sql}) AS {ks_alias}
-                LEFT JOIN ({target_sql}) AS {tgt_alias} ON {join_cond}
-            """
-
-            result = self.connection.query(sql).fetchone()
-            total, remaining = result
+        total = len(todo)
+        remaining = len(todo - self.proj())
 
         if display:
             logger.info(
