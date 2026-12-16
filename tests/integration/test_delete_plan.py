@@ -112,7 +112,7 @@ def test_only_diagrams_closed_downward_can_be_deleted(k_schema):
         "remove()": seed.cascade().remove(Trial),
         "prune()": seed.cascade().prune(),
         "right operand is not closed upward": seed.cascade() - (Session & {"session_id": 2}),
-        "right operand is not": seed.cascade() + dj.Diagram(Flag),
+        "right operand is not closed downward": seed.cascade() + dj.Diagram(Flag),
     }
     before = _rows([Subject, Session, Trial, Flag])
     for reason, diagram in refused.items():

@@ -248,9 +248,11 @@ class Part(UserTable, metaclass=PartMeta):
            always passes. A part that references its master directly
            (``-> master``) may not also reference a part that holds the master's
            key among its secondary attributes, since nothing would make that
-           part's master row the same. A part's chain may not pass through a
-           part declared before DataJoint 2.4 whose own references could reach
-           different entries of the master. A master with no primary key has
+           part's master row the same. Only the part being declared is checked:
+           a part declared before DataJoint 2.4 whose own references could reach
+           different entries of the master is not checked when a new part
+           references it or a part below it; that is left to review. A master
+           with no primary key has
            one entry, which every chain reaches.
         3. The graph of master-part groups stays acyclic: a foreign key of the part
            to a table outside its group may not reach a table that depends on the
@@ -357,14 +359,22 @@ class Part(UserTable, metaclass=PartMeta):
             first, expected = ranked[0]
             for fk, route in routes:
                 if route != expected:
+                    # The advice on -> master applies only when one route ends at the master and the
+                    # other at a part that holds the master's key among its secondary attributes.
+                    through_part = {route[0] == master, expected[0] == master} == {True, False}
+                    direct_advice = (
+                        "A part that references its master directly (-> master) cannot also reference a part "
+                        "that holds the master's key among its secondary attributes: reference that part alone, "
+                        "which reaches the master along its chain. "
+                        if through_part
+                        else ""
+                    )
                     raise DataJointError(
                         f"Part {part} cannot reference {target(fk['parent'])} through `{fk['line']}`: this "
                         f"reference and `{first['line']}` could reach different entries of the master. "
                         f"`{fk['line']}` reaches the master through {_describe_route(route, master)}; "
                         f"`{first['line']}` reaches it through {_describe_route(expected, master)}. {principle} "
-                        f"A part that references its master directly (-> master) cannot also reference a part that "
-                        f"holds the master's key among its secondary attributes: reference that part alone, which "
-                        f"reaches the master along its chain. To relate an entry of the master to another entry, "
+                        f"{direct_advice}To relate an entry of the master to another entry, "
                         f"declare the reference in a table downstream of the master."
                     )
 

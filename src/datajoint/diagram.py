@@ -393,13 +393,13 @@ class _Gone:
 _BUILT_BY_CONSTRUCTOR = "it was built by dj.Diagram(), which follows no foreign keys"
 
 
-def _operand_reasons(left_reason, left_closed, right_reason, right_closed) -> str:
+def _operand_reasons(kind, left_reason, left_closed, right_reason, right_closed) -> str:
     """Why a ``+`` or ``*`` of two diagrams lacks a closure property: each operand's reason, in order."""
     reasons = []
     if not left_closed:
-        reasons.append(f"its left operand is not ({left_reason})")
+        reasons.append(f"its left operand is not closed {kind} ({left_reason})")
     if not right_closed:
-        reasons.append(f"its right operand is not ({right_reason})")
+        reasons.append(f"its right operand is not closed {kind} ({right_reason})")
     return " and ".join(reasons)
 
 
@@ -698,8 +698,10 @@ class Diagram:  # noqa: C901
         """The closure flags of ``left + right`` and ``left * right``: closed when both operands are."""
         self._closed_down = left._closed_down and right._closed_down
         self._closed_up = left._closed_up and right._closed_up
-        self._down_reason = _operand_reasons(left._down_reason, left._closed_down, right._down_reason, right._closed_down)
-        self._up_reason = _operand_reasons(left._up_reason, left._closed_up, right._up_reason, right._closed_up)
+        self._down_reason = _operand_reasons(
+            "downward", left._down_reason, left._closed_down, right._down_reason, right._closed_down
+        )
+        self._up_reason = _operand_reasons("upward", left._up_reason, left._closed_up, right._up_reason, right._closed_up)
         self._enforced = left._enforced + right._enforced
 
     def __mul__(self, arg) -> "Diagram":

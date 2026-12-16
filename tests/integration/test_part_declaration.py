@@ -279,6 +279,8 @@ def test_sibling_with_master_anchor_beside_master_is_refused(schema_by_backend):
                 """
 
     assert "m_id" in str(excinfo.value)
+    # Both routes end at the master, so the advice on a part holding the master's key does not apply
+    assert "references its master directly" not in str(excinfo.value)
     assert "session__alias" in _tables(schema)
     assert "session__bad" not in _tables(schema)
 
