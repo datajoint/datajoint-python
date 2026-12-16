@@ -190,6 +190,56 @@ def test_restricting_the_aggregation_result(tables):
     assert set(counts(query)) == {2, 3}
 
 
+# --- counting matches in a left aggregation (#1709) ---
+# count(*) counts the row of NULLs that a left join adds for a row with no match.
+# Count an attribute that is NULL exactly when there is no match instead.
+
+
+def test_count_star_counts_the_unmatched_row(tables):
+    Parent, Child, _, _ = tables
+    query = Parent.aggr(Child, n="count(*)", last_child="max(child_id)")
+    assert counts(query) == {1: 2, 2: 1, 3: 1}
+    assert {row["parent_id"]: row["last_child"] for row in query.to_dicts()} == {1: 2, 2: 1, 3: None}
+
+
+def test_count_key_attribute_counts_matches(tables):
+    Parent, Child, _, _ = tables
+    assert counts(Parent.aggr(Child, n="count(child_id)")) == {1: 2, 2: 1, 3: 0}
+    assert counts(Parent.aggr(Child, n="count(*)", exclude_nonmatching=True)) == {1: 2, 2: 1}
+
+
+def test_count_key_attribute_with_restricted_groups(tables):
+    Parent, Child, Tag, _ = tables
+    query = Parent.aggr(
+        (Child * Tag) & "color='red'",
+        n="count(child_id)",
+        distinct_children="count(distinct child_id)",
+    )
+    rows = {row["parent_id"]: (row["n"], row["distinct_children"]) for row in query.to_dicts()}
+    assert rows == {1: (1, 1), 2: (0, 0), 3: (0, 0)}
+    assert counts(Parent.aggr(Child & dj.Top(1, order_by="color DESC"), n="count(child_id)")) == {1: 1, 2: 0, 3: 0}
+    assert set(counts(Parent.aggr(Child & "color='red'", n="count(child_id)") & "n=0")) == {2, 3}
+
+
+def test_count_one_to_one_group(tables):
+    """Every key attribute of ParentInfo is shared with Parent, so there is no key attribute to count."""
+    Parent, _, _, ParentInfo = tables
+    group = ParentInfo & "info = 'x'"
+    assert counts(Parent.aggr(group, n="count(parent_id)")) == {1: 1, 2: 1, 3: 1}
+    assert counts(Parent.aggr(group, n="count(info)")) == {1: 1, 2: 0, 3: 0}
+    assert counts(Parent.aggr(group.proj(present="1"), n="count(present)")) == {1: 1, 2: 0, 3: 0}
+
+
+def test_count_one_to_one_group_without_secondary_attributes(tables):
+    """Tag has only Child's key: count a constant added with proj, or use a restriction."""
+    _, Child, Tag, _ = tables
+    query = Child.aggr(Tag.proj(present="1"), n="count(present)")
+    rows = {(row["parent_id"], row["child_id"]): row["n"] for row in query.to_dicts()}
+    assert rows == {(1, 1): 1, (1, 2): 0, (2, 1): 0}
+    assert (Child & Tag).keys() == [{"parent_id": 1, "child_id": 1}]
+    assert len(Child - Tag) == 2
+
+
 # --- inner joins are unchanged: the restriction stays in WHERE, without a subquery ---
 
 
