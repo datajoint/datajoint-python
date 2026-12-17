@@ -1164,7 +1164,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                 restrictions.setdefault(child_node, []).append(child_item)
             else:
                 restrictions.setdefault(child_node, AndList()).append(child_item)
-            child_attrs = set(attr_map.values())
+            child_attrs = set(attr_map.keys())
 
         self._restriction_attrs.setdefault(child_node, set()).update(child_attrs)
 
@@ -1225,7 +1225,10 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             # ``proj()`` already returns the PK. For non-primary FKs this
             # explicitly carries the FK columns into the projection so the
             # subsequent restriction on the parent joins on the right columns.
-            parent_item = child_ft.proj(*attr_map.keys())
+            # A part of a singleton master references it through a hidden attribute,
+            # which a projection cannot name and which needs no matching: the
+            # master's one row is selected when any selected part row references it.
+            parent_item = child_ft.proj(*(name for name in attr_map if not name.startswith("_")))
             if mode == "cascade":
                 restrictions.setdefault(parent_node, []).append(parent_item)
             else:
@@ -1295,7 +1298,13 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         graph = self._connection.dependencies
         for parent, child in reversed(list(zip(path, path[1:]))):
             attr_map = _reference_edge(graph, parent, child)[1]["attr_map"]  # child attribute -> parent attribute
-            keys = (U(*attr_map) & rows).proj(**{pk: fk for fk, pk in attr_map.items() if fk != pk})
+            # A reference to a singleton master is a hidden attribute, which dj.U cannot
+            # name and which needs no matching: the master's one row owns every part row.
+            visible = [fk for fk in attr_map if not fk.startswith("_")]
+            if visible:
+                keys = (U(*visible) & rows).proj(**{attr_map[fk]: fk for fk in visible if fk != attr_map[fk]})
+            else:
+                keys = rows.proj()  # no common attributes: all of the parent if any rows, else none
             rows = FreeTable(self._connection, parent) & keys
         return rows
 

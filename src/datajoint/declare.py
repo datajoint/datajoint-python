@@ -17,6 +17,7 @@ import pyparsing as pp
 from .codecs import lookup_codec
 from .condition import translate_attribute
 from .errors import DataJointError
+from .utils import to_camel_case
 
 # Core DataJoint types - scientist-friendly names that are fully supported
 # These are recorded in field comments using :type: syntax for reconstruction
@@ -550,8 +551,6 @@ def compile_foreign_key(
             raise DataJointError('Invalid foreign key option "{opt}"'.format(opt=opt))
     is_nullable = "NULLABLE" in options
     is_unique = "UNIQUE" in options
-    if is_nullable and primary_key is not None:
-        raise DataJointError('Primary dependencies cannot be nullable in line "{line}"'.format(line=line))
 
     if isinstance(ref, type) and issubclass(ref, Table):
         ref = ref()
@@ -564,6 +563,28 @@ def compile_foreign_key(
         or not isinstance(ref.support[0], str)
     ):
         raise DataJointError('Dependency "%s" is not supported (yet). Use a base table or its projection.' % result.ref_table)
+
+    if not ref.primary_key:
+        # Every table has a primary key; only a singleton table's is empty.
+        _compile_singleton_reference(
+            line.strip(),
+            ref,
+            is_projection=_is_projection(result.ref_table),
+            in_key=primary_key is not None,
+            is_nullable=is_nullable,
+            is_unique=is_unique,
+            context=context,
+            attributes=attributes,
+            attr_sql=attr_sql,
+            foreign_key_sql=foreign_key_sql,
+            adapter=adapter,
+            column_comments=column_comments,
+            columns=columns,
+        )
+        return
+
+    if is_nullable and primary_key is not None:
+        raise DataJointError('Primary dependencies cannot be nullable in line "{line}"'.format(line=line))
 
     # declare new foreign key attributes
     for attr in ref.primary_key:
@@ -633,6 +654,114 @@ def compile_foreign_key(
         fk_index_candidates.append(fk_attrs)
 
 
+def _is_projection(ref_table: str) -> bool:
+    """Whether the reference text of a foreign key line is a projection, ``Parent.proj(...)``."""
+    return any(step[0] == "proj" for step in parse_foreign_key_reference(ref_table.strip()))
+
+
+def _reserved_attributes() -> set[str]:
+    """The hidden attributes the library declares itself, which a singleton reference may not take."""
+    definitions = (SINGLETON_DEFINITION, *JOB_METADATA_DEFINITION, PROV_DEFINITION)
+    return {definition.split("=", 1)[0].strip() for definition in definitions}
+
+
+def _singleton_reference_attribute(table_name: str) -> str:
+    """
+    The hidden attribute that stores a reference to the singleton table ``table_name``.
+
+    It is the table's name without its tier prefix, after an underscore, which
+    hides it: ``#settings`` gives ``_settings``.
+    """
+    return "_" + table_name.lstrip("#_")
+
+
+def _compile_singleton_reference(
+    line: str,
+    ref,
+    *,
+    is_projection: bool,
+    in_key: bool,
+    is_nullable: bool,
+    is_unique: bool,
+    context: dict,
+    attributes: list[str],
+    attr_sql: list[str],
+    foreign_key_sql: list[str],
+    adapter,
+    column_comments: dict[str, str] | None,
+    columns: dict[str, dict] | None,
+) -> None:
+    """
+    Declare a reference to a singleton table, such as ``-> Settings``.
+
+    A singleton table's primary key is empty, so it holds one row or none. A
+    reference to it adds nothing to the child's primary key and is declared among
+    the secondary attributes, where every row of the child references the one
+    row. It is stored in a hidden attribute named after the referenced table
+    (``_settings``), with the default ``true``, so that inserts need not name it,
+    and a foreign key to the singleton's hidden key ``_singleton``. Each
+    singleton table referenced gets its own attribute and foreign key.
+
+    The forms that would need special cases elsewhere are refused: a reference
+    in the primary key, a nullable or unique reference, a projection, and a
+    second reference to the same table.
+    """
+
+    database, table_name = adapter.split_full_table_name(ref.support[0])
+    parent = ".".join(to_camel_case(name) for name in table_name.lstrip("#_").split("__"))
+    prefix = f'Cannot declare "{line}": {parent} is a singleton table, whose primary key is empty.'
+    if is_nullable:
+        raise DataJointError(
+            f"{prefix} Every row of a table that references it references its one row, so the reference "
+            f"cannot be nullable. To model an optional dependency, declare a separate table, keyed by this one, "
+            f"that references {parent}, or decide in make() whether to use {parent}."
+        )
+    if in_key:
+        raise DataJointError(
+            f"{prefix} A reference to it would add no attributes to the primary key, so it is declared "
+            'among the secondary attributes, below the "---" separator.'
+        )
+    if is_projection:
+        raise DataJointError(f'{prefix} A projection has nothing to rename. Write "-> {parent}".')
+    if is_unique:
+        raise DataJointError(
+            f"{prefix} A unique reference to it would allow this table one row. A table that holds at most "
+            'one row is declared with an empty primary key: start its definition with "---".'
+        )
+    name = _singleton_reference_attribute(table_name)
+    if name in _reserved_attributes():
+        raise DataJointError(
+            f"{prefix} A reference to it would be stored in the hidden attribute {name}, which DataJoint "
+            f"reserves for its own use. Rename the table {parent} to reference it."
+        )
+    if name in attributes:
+        raise DataJointError(
+            f"{prefix} A reference to it is stored in the hidden attribute {name}, which this definition already "
+            f"declares: {parent} is referenced twice, or another singleton table has the same name. A table can "
+            "reference a singleton table only once."
+        )
+    column = {}
+    name, sql, _, comment = compile_attribute(
+        f"{name} = 1 : bool # reference to the singleton table {parent}",
+        False,
+        foreign_key_sql,
+        context,
+        adapter,
+        column=column,
+    )
+    attributes.append(name)
+    attr_sql.append(sql)
+    if comment and column_comments is not None:
+        column_comments[name] = comment
+    if columns is not None:
+        columns[name] = column
+    ref_table_name = adapter.make_full_table_name(database, table_name)
+    foreign_key_sql.append(
+        f"FOREIGN KEY ({adapter.quote_identifier(name)}) REFERENCES {ref_table_name} "
+        f"({adapter.quote_identifier(SINGLETON_ATTRIBUTE)}) ON UPDATE CASCADE ON DELETE RESTRICT"
+    )
+
+
 # =============================================================================
 # Platform-managed attributes
 #
@@ -643,6 +772,9 @@ def compile_foreign_key(
 
 #: Primary key for a table that declares none of its own.
 SINGLETON_DEFINITION = "_singleton = 1 : bool # singleton primary key"
+
+#: The hidden attribute that keys a singleton table's one row.
+SINGLETON_ATTRIBUTE = "_singleton"
 
 #: Per-row execution record on the auto-populated tiers.
 JOB_METADATA_DEFINITION = (
