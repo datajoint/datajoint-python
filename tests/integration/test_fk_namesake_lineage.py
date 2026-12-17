@@ -4,6 +4,7 @@ only when the two attributes have the same lineage (#1748).
 """
 
 import time
+import types
 
 import pytest
 
@@ -97,6 +98,30 @@ def test_refusal_of_a_projected_namesake_suggests_the_referenced_name(schema_by_
     assert "the foreign key to W already brings" in message
     assert '"-> Y.proj(other_k="ix")"' in message
     assert "v" not in [t.strip('`"') for t in schema.list_tables()]
+
+
+def test_refusal_names_a_table_the_context_search_misses_as_written(schema_by_backend):
+    """
+    A table reached through an object that is not a module, such as a namespace, is not
+    found by the context search. The suggestion then names it as the reference does.
+    """
+    schema = schema_by_backend
+    A, X, Y = _parents(schema)
+    context = dict(A=A, X=X, ns=types.SimpleNamespace(Y=Y))
+
+    class Z(dj.Entry):
+        definition = """
+        -> X
+        -> ns.Y
+        """
+
+    with pytest.raises(dj.DataJointError, match="different lineage") as excinfo:
+        schema(Z, context=context)
+
+    message = str(excinfo.value)
+    assert "the foreign key to X already brings" in message
+    assert '"-> ns.Y.proj(other_ix="ix")"' in message
+    assert "z" not in [t.strip('`"') for t in schema.list_tables()]
 
 
 def test_namesakes_with_the_same_lineage_share_a_column(schema_by_backend):
