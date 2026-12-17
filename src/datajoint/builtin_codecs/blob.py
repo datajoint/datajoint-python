@@ -29,7 +29,7 @@ class BlobCodec(Codec):
     Example::
 
         @schema
-        class ProcessedData(dj.Manual):
+        class ProcessedData(dj.Entry):
             definition = '''
             data_id : int
             ---

@@ -1,5 +1,6 @@
 """
-Hosts the table tiers, user tables should be derived from.
+The table tiers that user table classes inherit from: Lookup, Entry, Ingest,
+and Compute, with Part for the parts of a master table.
 """
 
 import re
@@ -108,6 +109,15 @@ class TableMeta(type):
             return None
         return cls._connection.adapter.make_full_table_name(cls.database, cls.table_name)
 
+    @property
+    def tier(cls):
+        """The table's tier: ``"Lookup"``, ``"Entry"``, ``"Ingest"`` or ``"Compute"``.
+
+        A part table has its master's tier. ``None`` for a class with no tier,
+        such as ``dj.Part`` itself or a part not yet attached to a master.
+        """
+        return _tier_of_class(cls)
+
 
 class UserTable(Table, metaclass=TableMeta):
     """
@@ -132,44 +142,53 @@ class UserTable(Table, metaclass=TableMeta):
         raise NotImplementedError('Subclasses of Table must implement the property "definition"')
 
 
-class Manual(UserTable):
+class Entry(UserTable):
     """
-    Inherit from this class if the table's values are entered manually.
+    Base class for Entry tables (also available as ``dj.Manual``).
+
+    Rows enter an Entry table from outside the pipeline: a person, an
+    instrument, or a script inserts them directly. An Entry table has no
+    ``make()``.
     """
 
     _prefix = r""
-    tier_regexp = r"(?P<manual>" + _prefix + _base_regexp + ")"
+    tier_regexp = r"(?P<entry>" + _prefix + _base_regexp + ")"
 
 
 class Lookup(UserTable):
     """
-    Inherit from this class if the table's values are for lookup. This is
-    currently equivalent to defining the table as Manual and serves semantic
-    purposes only.
+    Base class for Lookup tables.
+
+    A Lookup table holds a small, stable set of reference rows, usually listed
+    in its ``contents`` attribute, which the schema inserts automatically.
     """
 
     _prefix = "#"
-    tier_regexp = r"(?P<lookup>" + _prefix + _base_regexp.replace("TIER", "lookup") + ")"
+    tier_regexp = r"(?P<lookup>" + _prefix + _base_regexp + ")"
 
 
-class Imported(UserTable, AutoPopulate):
+class Ingest(UserTable, AutoPopulate):
     """
-    Inherit from this class if the table's values are imported from external data sources.
-    The inherited class must at least provide the function `_make_tuples`.
+    Base class for Ingest tables (also available as ``dj.Imported``).
+
+    ``populate()`` fills an Ingest table by calling its ``make()``, which reads
+    an external source such as a file or an instrument's output for each key.
     """
 
     _prefix = "_"
-    tier_regexp = r"(?P<imported>" + _prefix + _base_regexp + ")"
+    tier_regexp = r"(?P<ingest>" + _prefix + _base_regexp + ")"
 
 
-class Computed(UserTable, AutoPopulate):
+class Compute(UserTable, AutoPopulate):
     """
-    Inherit from this class if the table's values are computed from other tables in the schema.
-    The inherited class must at least provide the function `_make_tuples`.
+    Base class for Compute tables (also available as ``dj.Computed``).
+
+    ``populate()`` fills a Compute table by calling its ``make()``, which
+    computes each row from other tables in the pipeline.
     """
 
     _prefix = "__"
-    tier_regexp = r"(?P<computed>" + _prefix + _base_regexp + ")"
+    tier_regexp = r"(?P<compute>" + _prefix + _base_regexp + ")"
 
 
 class PartMeta(TableMeta):
@@ -195,10 +214,12 @@ class PartMeta(TableMeta):
 
 class Part(UserTable, metaclass=PartMeta):
     """
-    Inherit from this class if the table's values are details of an entry in another table
-    and if this table is populated by the other table. For example, the entries inheriting from
-    dj.Part could be single entries of a matrix, while the parent table refers to the entire matrix.
-    Part tables are implemented as classes inside classes.
+    Base class for part tables.
+
+    A part table is declared as a class inside its master table's class. Its
+    rows belong to a row of the master and are inserted together with it, for
+    example the units found by one spike sorting. A part is not a tier of its
+    own: it has its master's tier.
     """
 
     _connection = None
@@ -206,7 +227,7 @@ class Part(UserTable, metaclass=PartMeta):
 
     tier_regexp = (
         r"(?P<master>"
-        + "|".join([c.tier_regexp for c in (Manual, Lookup, Imported, Computed)])
+        + "|".join([c.tier_regexp for c in (Entry, Lookup, Ingest, Compute)])
         + r"){1,1}"
         + "__"
         + r"(?P<part>"
@@ -262,20 +283,28 @@ class Part(UserTable, metaclass=PartMeta):
         super().alter(prompt=prompt, context=context or self.declaration_context)
 
 
-#: Tier names on a single axis -- what puts rows in the table. ``Manual`` names
-#: its writer but means the origin; ``Imported`` names the origin but means the
-#: writer. ``Entry``, ``Ingest`` and ``Compute`` put all of them on the one
-#: question, and the grammar carries it: nouns are tables something else fills,
-#: verbs are the two things ``populate()`` does.
+#: The tier names sit on a single axis -- what puts rows in the table. Entry
+#: tables are filled from outside the pipeline; Ingest and Compute tables are
+#: filled by ``populate()``, reading an external source or other tables.
 #:
-#: These are the same classes, not subclasses, so a table declared either way is
-#: identical -- same SQL prefix, same ``Role``, same tier detection. The old
-#: names are permanent aliases, never deprecated. See #1546.
-Entry = Manual
-Ingest = Imported
-Compute = Computed
+#: ``Manual``, ``Imported`` and ``Computed`` are the original names. They are
+#: bound to the same classes, not subclasses, so a table declared either way is
+#: identical -- same SQL prefix, same ``Role``, same tier detection. They are
+#: permanent aliases and are never deprecated. See #1546 and #1773.
+Manual = Entry
+Imported = Ingest
+Computed = Compute
 
-user_table_classes = (Manual, Lookup, Computed, Imported, Part)
+#: The four tiers, in the order the library reports them.
+tier_classes = (Lookup, Entry, Ingest, Compute)
+
+user_table_classes = (Entry, Lookup, Compute, Ingest, Part)
+
+#: The library's own base classes. Their ``heading`` is ``None`` rather than an
+#: error, so ``help()`` and introspection work on them. Compared by identity, so
+#: a user table that happens to be named ``Ingest`` or ``Compute`` is not
+#: mistaken for one.
+_base_tier_classes = frozenset({Table, UserTable, Lookup, Entry, Ingest, Compute, Part})
 
 
 def is_tier(table_name: str, tier) -> bool:
@@ -298,3 +327,28 @@ def _get_tier(table_name):
         return next(tier for tier in user_table_classes if is_tier(extracted_name, tier))
     except StopIteration:
         return None
+
+
+def _tier_of_class(cls):
+    """
+    Name of the tier a table class belongs to, or None.
+
+    A part table has its master's tier; an unattached part class has none.
+    """
+    if issubclass(cls, Part):
+        master = cls._master
+        return None if master is None else _tier_of_class(master)
+    return next((tier.__name__ for tier in tier_classes if issubclass(cls, tier)), None)
+
+
+def _tier_of_table_name(table_name):
+    """
+    Name of the tier a stripped SQL table name belongs to, or None.
+
+    A part table's name carries its master's name, and the part has the master's tier.
+    """
+    if table_name is None:
+        return None
+    if is_tier(table_name, Part):
+        table_name = re.fullmatch(Part.tier_regexp, table_name).group("master")
+    return next((tier.__name__ for tier in tier_classes if is_tier(table_name, tier)), None)
