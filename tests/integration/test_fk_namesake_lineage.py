@@ -56,8 +56,47 @@ def test_namesakes_with_different_lineages_are_refused(schema_by_backend):
             -> Y
             """
 
-    assert "`ix`" in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "`ix`" in message
+    assert "the foreign key to X already brings" in message
+    assert '"-> Y.proj(other_ix="ix")"' in message
     assert "z" not in [t.strip('`"') for t in schema.list_tables()]
+
+
+def test_refusal_of_a_projected_namesake_suggests_the_referenced_name(schema_by_backend):
+    """
+    For a projected foreign key, the suggested rename maps to the attribute name of
+    the referenced table, not to the name the projection gave it.
+    """
+    schema = schema_by_backend
+    A, X, Y = _parents(schema)
+
+    @schema
+    class K(dj.Lookup):
+        definition = """
+        k : int32
+        """
+
+    @schema
+    class W(dj.Entry):
+        definition = """
+        -> K
+        """
+
+    with pytest.raises(dj.DataJointError, match="different lineage") as excinfo:
+
+        @schema
+        class V(dj.Entry):
+            definition = """
+            -> W
+            -> Y.proj(k="ix")
+            """
+
+    message = str(excinfo.value)
+    assert "`k`" in message
+    assert "the foreign key to W already brings" in message
+    assert '"-> Y.proj(other_k="ix")"' in message
+    assert "v" not in [t.strip('`"') for t in schema.list_tables()]
 
 
 def test_namesakes_with_the_same_lineage_share_a_column(schema_by_backend):
