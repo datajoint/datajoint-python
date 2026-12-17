@@ -259,6 +259,17 @@ def test_complement_on_computed_attribute(tables, schema_by_backend):
     # a further restriction of the result still applies
     narrowed = counts.restrict(dj.Not(Excluded.proj("n")), semantic_check=False) & "n > 1"
     assert rows(narrowed, keys) == {(i,) for i, n in by_subject.items() if n not in excluded and n > 1}
+    # the negated lists rewrite to the same correlated NOT EXISTS on `n`:
+    # NOT (A OR B) = NOT A AND NOT B, and NOT (A AND B) = NOT A OR NOT B
+    nor = {(i,) for i, n in by_subject.items() if n not in excluded and not i < 6}
+    nand = {(i,) for i, n in by_subject.items() if n not in excluded or not i < 6}
+    assert nor and nor != expected and nand != expected and nand != {(i,) for i in by_subject}
+    negated_or = counts.restrict(dj.Not([Excluded.proj("n"), "subject_id < 6"]), semantic_check=False)
+    assert rows(negated_or, keys) == nor
+    assert len(negated_or) == len(nor)
+    negated_and = counts.restrict(dj.Not(dj.AndList([Excluded.proj("n"), "subject_id < 6"])), semantic_check=False)
+    assert rows(negated_and, keys) == nand
+    assert len(negated_and) == len(nand)
 
 
 def test_complement_left_join(tables):
