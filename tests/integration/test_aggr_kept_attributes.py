@@ -246,6 +246,16 @@ def test_kept_attribute_in_select_is_any_value(tables):
     assert f"ANY_VALUE({quote('subject_id')})" not in sql
 
 
+def test_top_ordered_by_aggregate_expression(tables):
+    """On PostgreSQL, dj.Top ordered by an aggregate expression stays in the grouped query."""
+    Subject, Session, Trial = tables
+    if Subject.connection.adapter.backend != "postgresql":
+        pytest.skip("MySQL takes the quoted function name for a stored function (see the dj.Top docstring)")
+    per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
+    top = per_subject & dj.Top(limit=1, order_by="count(session_id) DESC")
+    assert rows(top, "subject_id", "n_sessions") == [(1, 2)]
+
+
 # --- Only a grouping operand built from keyed tables has one value per group ----------------------
 
 

@@ -763,8 +763,10 @@ class QueryExpression:
         it in ``ANY_VALUE(...)``, which states that it has one value per group. PostgreSQL
         requires this; MySQL accepts it too.
 
-        To order the result with ``dj.Top``, order by the name of a computed attribute, not
-        by its expression: ``order_by="n DESC"``, not ``order_by="count(session_idx) DESC"``.
+        To order the result with ``dj.Top``, order by the name of a computed attribute,
+        such as ``order_by="n DESC"``, which works on every backend. Its expression, such as
+        ``order_by="count(session_idx) DESC"``, fails on MySQL and, when the result is also
+        restricted, on PostgreSQL.
 
         Examples
         --------
@@ -1549,9 +1551,23 @@ class Aggregation(QueryExpression):
     def where_clause(self):
         return "" if not self._left_restrict else " WHERE (%s)" % ")AND(".join(str(s) for s in self._left_restrict)
 
+    def _orders_by_selected(self, selected):
+        """
+        Whether the ORDER BY of dj.Top names only attributes that the SELECT returns.
+
+        It can then be applied outside the GROUP BY, where an expression on a kept
+        attribute, such as ``length(species)``, refers to its one value per group. An
+        ORDER BY that names an input column, as an aggregate such as ``count(session_id)``
+        does, must stay in the grouped query, where that column exists.
+        """
+        order_by = self._top.order_by if self._top.order_by is not None else ["KEY"]
+        ordering = ", ".join(_flatten_attribute_list(self.primary_key, order_by))
+        return extract_column_names(ordering, self.connection.adapter.backend) <= set(selected)
+
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
-        fields = _select_list(self.heading, fields or self.heading.names, adapter, any_value=self._any_value)
+        selected = fields or self.heading.names
+        fields = _select_list(self.heading, selected, adapter, any_value=self._any_value)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
@@ -1568,10 +1584,11 @@ class Aggregation(QueryExpression):
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
-        # dj.Top uses the same wrapper, so that its ORDER BY, like the WHERE, refers to the
-        # selected attributes: an expression on a kept attribute would otherwise name the
-        # ungrouped input column.
-        if adapter.backend == "postgresql" and (self.restriction or self._top is not None):
+        # dj.Top uses the same wrapper when its ORDER BY names only selected attributes, so
+        # that it, like the WHERE, refers to them: an expression on a kept attribute would
+        # otherwise name the ungrouped input column.
+        top_outside = self._top is not None and self._orders_by_selected(selected)
+        if adapter.backend == "postgresql" and (self.restriction or top_outside):
             # Generate the inner query without the restriction, which goes in the outer WHERE
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",
@@ -1585,8 +1602,8 @@ class Aggregation(QueryExpression):
             where = f" WHERE ({conditions})" if self.restriction else ""
             return f"SELECT * FROM ({inner_sql}) AS {subquery_alias}{where}{self.sorting_clauses()}"
         else:
-            # MySQL, or neither a restriction nor dj.Top: use HAVING directly, which both accept
-            # without GROUP BY
+            # MySQL, or PostgreSQL with neither a restriction nor a dj.Top ordered by selected
+            # attributes: use HAVING directly, which both accept without GROUP BY
             having = ([f"({conditions})"] if self.restriction else []) + nonempty
             return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(
                 distinct="DISTINCT " if distinct else "",

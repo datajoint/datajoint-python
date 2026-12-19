@@ -130,3 +130,15 @@ def test_computed_kept_attribute_is_computed_in_a_subquery(tables):
     sql = parent.proj(double="weight * 2").aggr(child, "double", n="count(child_id)").make_sql()
     assert f"ANY_VALUE({q('double')}) as {q('double')}" in sql
     assert "weight * 2" in sql
+
+
+def test_top_ordered_by_an_input_column_stays_in_the_grouped_query(tables):
+    """On PostgreSQL, dj.Top moves outside the GROUP BY only when its ORDER BY names selected attributes."""
+    dj = importlib.import_module("datajoint")
+    parent, child, q = tables
+    per_parent = parent.aggr(child, "label", n="count(child_id)")
+    outer = "SELECT * FROM ("
+    by_input = (per_parent & dj.Top(1, order_by="count(child_id) DESC")).make_sql()
+    by_selected = (per_parent & dj.Top(1, order_by="length(label) DESC")).make_sql()
+    assert not by_input.startswith(outer)
+    assert by_selected.startswith(outer) == (per_parent.connection.adapter.backend == "postgresql")

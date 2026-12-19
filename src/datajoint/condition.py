@@ -174,8 +174,8 @@ class Top:
         Attributes to order by. ``"KEY"`` for primary key order.
         ``None`` means inherit ordering from an existing Top (or default to KEY).
         Default ``"KEY"``. On an aggregation, order by the name of a computed
-        attribute, not by its aggregate expression: ``"n DESC"``, not
-        ``"count(session_idx) DESC"``.
+        attribute, such as ``"n DESC"``, which works on every backend, rather than
+        by its aggregate expression, such as ``"count(session_idx) DESC"``.
     offset : int, optional
         Number of rows to skip. Default 0.
 
