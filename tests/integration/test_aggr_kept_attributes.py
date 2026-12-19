@@ -254,6 +254,8 @@ def test_top_ordered_by_aggregate_expression(tables):
     per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
     top = per_subject & dj.Top(limit=1, order_by="count(session_id) DESC")
     assert rows(top, "subject_id", "n_sessions") == [(1, 2)]
+    top = per_subject & dj.Top(limit=1, order_by="count(*) DESC")
+    assert rows(top, "subject_id", "n_sessions") == [(1, 2)]
 
 
 # --- Only a grouping operand built from keyed tables has one value per group ----------------------
@@ -309,6 +311,14 @@ def test_keyless_grouping_operand_is_refused(tables, tag):
         assert f"ANY_VALUE({quote('tag')})" not in q.make_sql()
         with pytest.raises(error):
             q.to_dicts()
+
+
+def test_aggregation_over_keyless_group_keeps_attribute(tables, tag):
+    """``Subject.aggr(Subject.proj() * tag, ...)`` has one row per subject: a later aggr keeps its attributes."""
+    Subject, Session, Trial = tables
+    per_subject = Subject.aggr(Subject.proj() * tag, n_tags="count(tag)")
+    q = per_subject.aggr(Session, "n_tags", n="count(session_id)")
+    assert rows(q, "subject_id", "n_tags", "n") == [(1, 2, 2), (2, 2, 1), (3, 2, 0)]
 
 
 def test_singleton_grouping_operand_keeps_attribute(tables, settings):

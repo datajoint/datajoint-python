@@ -134,7 +134,9 @@ class QueryExpression:
 
         Checks the tables in the FROM clause and, recursively, every subquery in it,
         including the operands of a union. Joins, aggregations and ``dj.U(...) & expr``
-        record the answer in ``_keyed``: their primary key no longer shows it.
+        record the answer in ``_keyed``: their primary key no longer shows it. An
+        aggregation records the answer for its grouping operand alone: GROUP BY returns
+        one row per key of that operand, whatever the aggregated operand is built from.
 
         Returns
         -------
@@ -1524,7 +1526,10 @@ class Aggregation(QueryExpression):
         result._heading = join.heading.set_primary_key(groupby.primary_key)
         result._support = join.support
         result._joins = join._joins
-        result._keyed = join._built_from_keyed_tables()
+        # GROUP BY returns one row per primary key of the grouping operand, whatever the
+        # aggregated operand is built from. So the result has no repeated rows when the
+        # grouping operand has none: Subject.aggr(keyless, ...) has one row per subject.
+        result._keyed = keyed
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
         result._drop_empty_group = not result._grouping_attributes
@@ -1551,18 +1556,25 @@ class Aggregation(QueryExpression):
     def where_clause(self):
         return "" if not self._left_restrict else " WHERE (%s)" % ")AND(".join(str(s) for s in self._left_restrict)
 
-    def _orders_by_selected(self, selected):
+    def _orders_by_kept_attribute(self, selected):
         """
-        Whether the ORDER BY of dj.Top names only attributes that the SELECT returns.
+        Whether the ORDER BY of dj.Top names a kept attribute, and only selected attributes.
 
-        It can then be applied outside the GROUP BY, where an expression on a kept
-        attribute, such as ``length(species)``, refers to its one value per group. An
-        ORDER BY that names an input column, as an aggregate such as ``count(session_id)``
-        does, must stay in the grouped query, where that column exists.
+        A kept attribute, such as ``species`` in ``order_by="length(species) DESC"``, is
+        selected as ``ANY_VALUE(species)``. The ORDER BY is then applied outside the GROUP
+        BY, where it refers to that one value per group. Any other ORDER BY stays in the
+        grouped query: an aggregate, such as ``count(*)`` or ``count(session_id)``, is
+        valid only there.
         """
+        kept = {
+            name for name in selected if _source_attribute(self.heading[name].attribute_expression, name) in self._any_value
+        }
+        if not kept:
+            return False
         order_by = self._top.order_by if self._top.order_by is not None else ["KEY"]
         ordering = ", ".join(_flatten_attribute_list(self.primary_key, order_by))
-        return extract_column_names(ordering, self.connection.adapter.backend) <= set(selected)
+        names = extract_column_names(ordering, self.connection.adapter.backend)
+        return bool(names & kept) and names <= set(selected)
 
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
@@ -1584,10 +1596,10 @@ class Aggregation(QueryExpression):
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
-        # dj.Top uses the same wrapper when its ORDER BY names only selected attributes, so
-        # that it, like the WHERE, refers to them: an expression on a kept attribute would
-        # otherwise name the ungrouped input column.
-        top_outside = self._top is not None and self._orders_by_selected(selected)
+        # dj.Top uses the same wrapper when its ORDER BY names a kept attribute, so that it,
+        # like the WHERE, refers to the selected ANY_VALUE: in the grouped query it would
+        # name the ungrouped input column.
+        top_outside = self._top is not None and self._orders_by_kept_attribute(selected)
         if adapter.backend == "postgresql" and (self.restriction or top_outside):
             # Generate the inner query without the restriction, which goes in the outer WHERE
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
@@ -1602,8 +1614,8 @@ class Aggregation(QueryExpression):
             where = f" WHERE ({conditions})" if self.restriction else ""
             return f"SELECT * FROM ({inner_sql}) AS {subquery_alias}{where}{self.sorting_clauses()}"
         else:
-            # MySQL, or PostgreSQL with neither a restriction nor a dj.Top ordered by selected
-            # attributes: use HAVING directly, which both accept without GROUP BY
+            # MySQL, or PostgreSQL with neither a restriction nor a dj.Top ordered by a kept
+            # attribute: use HAVING directly, which both accept without GROUP BY
             having = ([f"({conditions})"] if self.restriction else []) + nonempty
             return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(
                 distinct="DISTINCT " if distinct else "",

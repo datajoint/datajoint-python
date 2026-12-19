@@ -138,7 +138,19 @@ def test_top_ordered_by_an_input_column_stays_in_the_grouped_query(tables):
     parent, child, q = tables
     per_parent = parent.aggr(child, "label", n="count(child_id)")
     outer = "SELECT * FROM ("
-    by_input = (per_parent & dj.Top(1, order_by="count(child_id) DESC")).make_sql()
-    by_selected = (per_parent & dj.Top(1, order_by="length(label) DESC")).make_sql()
-    assert not by_input.startswith(outer)
-    assert by_selected.startswith(outer) == (per_parent.connection.adapter.backend == "postgresql")
+    postgresql = per_parent.connection.adapter.backend == "postgresql"
+    for order_by in ("count(child_id) DESC", "count(*) DESC", "max(n) DESC", "n DESC", "KEY"):
+        assert not (per_parent & dj.Top(1, order_by=order_by)).make_sql().startswith(outer), order_by
+    for order_by in ("length(label) DESC", "label, n DESC"):
+        assert (per_parent & dj.Top(1, order_by=order_by)).make_sql().startswith(outer) == postgresql, order_by
+    renamed = parent.aggr(child, name="label", n="count(child_id)")
+    assert (renamed & dj.Top(1, order_by="length(name) DESC")).make_sql().startswith(outer) == postgresql
+
+
+def test_aggregation_over_a_keyless_group_is_keyed(tables, keyless):
+    """GROUP BY gives one row per key of the grouping operand, whatever the aggregated operand holds."""
+    parent, child, q = tables
+    per_parent = parent.aggr(parent.proj() * keyless, n_tags="count(tag)")
+    assert per_parent._built_from_keyed_tables()
+    sql = per_parent.aggr(child, "n_tags", n="count(child_id)").make_sql()
+    assert f"ANY_VALUE({q('n_tags')}) as {q('n_tags')}" in sql
