@@ -17,7 +17,7 @@ def U(*attributes):
     return importlib.import_module("datajoint").U(*attributes)
 
 
-def make_table(connection, name, primary_key, secondary, lineage):
+def make_table(connection, name, primary_key, secondary, lineage, hidden_key=()):
     """A table expression with a fixed heading, standing in for a declared table."""
     # Resolve the classes at call time: another unit test reimports datajoint, and
     # the query code checks isinstance against the classes currently imported.
@@ -27,6 +27,8 @@ def make_table(connection, name, primary_key, secondary, lineage):
     expr._connection = connection
     expr._support = [connection.adapter.quote_identifier(name)]
     specs = [
+        dict(heading.default_attribute_properties, name=n, type="int", in_key=True, is_hidden=True) for n in hidden_key
+    ] + [
         dict(heading.default_attribute_properties, name=n, type="int", in_key=n in primary_key, lineage=lineage.get(n))
         for n in (*primary_key, *secondary)
     ]
@@ -42,6 +44,20 @@ def tables(request):
     parent = make_table(connection, "parent", ["parent_id"], ["label", "weight"], lineage)
     child = make_table(connection, "child", ["parent_id", "child_id"], ["color"], lineage)
     return parent, child, connection.adapter.quote_identifier
+
+
+@pytest.fixture
+def keyless(tables):
+    """A table without a primary key, which can hold repeated rows."""
+    parent, _, _ = tables
+    return make_table(parent.connection, "tag", [], ["tag"], {})
+
+
+@pytest.fixture
+def singleton(tables):
+    """A singleton table: its visible primary key is empty, its declared key the hidden _singleton."""
+    parent, _, _ = tables
+    return make_table(parent.connection, "settings", [], ["level"], {}, hidden_key=["_singleton"])
 
 
 def test_kept_attribute_is_any_value(tables):
@@ -90,3 +106,27 @@ def test_universal_set_aggregation_has_no_any_value(tables):
     parent, child, q = tables
     assert "ANY_VALUE" not in U("label").aggr(parent, n="count(*)").make_sql()
     assert "ANY_VALUE" not in U().aggr(child, n="count(*)").make_sql()
+
+
+def test_keyless_grouping_operand_has_no_any_value(tables, keyless):
+    """Built from a table without a primary key, a group can hold different values: the server refuses."""
+    parent, child, q = tables
+    assert "ANY_VALUE" not in (parent * keyless).aggr(child, "tag", "label", n="count(child_id)").make_sql()
+    assert "ANY_VALUE" not in keyless.aggr(parent, "tag", n="count(*)").make_sql()
+
+
+def test_singleton_grouping_operand_is_any_value(tables, singleton):
+    """A singleton table holds one row or none: its attributes have one value per group."""
+    parent, child, q = tables
+    sql = (parent * singleton).aggr(child, "level", n="count(child_id)").make_sql()
+    assert f"ANY_VALUE({q('level')}) as {q('level')}" in sql
+    sql = singleton.aggr(child, "level", n="count(child_id)").make_sql()
+    assert f"ANY_VALUE({q('level')}) as {q('level')}" in sql
+
+
+def test_computed_kept_attribute_is_computed_in_a_subquery(tables):
+    """The grouping operand computes a kept attribute before grouping; the SELECT wraps the column."""
+    parent, child, q = tables
+    sql = parent.proj(double="weight * 2").aggr(child, "double", n="count(child_id)").make_sql()
+    assert f"ANY_VALUE({q('double')}) as {q('double')}" in sql
+    assert "weight * 2" in sql

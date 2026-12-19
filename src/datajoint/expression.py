@@ -14,7 +14,7 @@ from .condition import (
     make_condition,
     translate_attribute,
 )
-from .declare import CONSTANT_LITERALS
+from .declare import CONSTANT_LITERALS, SINGLETON_ATTRIBUTE
 import numpy as np
 import pandas
 
@@ -128,6 +128,10 @@ class QueryExpression:
         ``Heading.join`` treats an empty primary key as determined by any heading,
         so ``Parent * keyless`` has the primary key of ``Parent``.
 
+        A singleton table counts as keyed. Its primary key is empty, but the database
+        keys it by the hidden ``_singleton``, so it holds one row or none, and
+        ``Parent * Singleton`` has one row per key of ``Parent``.
+
         Checks the tables in the FROM clause and, recursively, every subquery in it,
         including the operands of a union. Joins, aggregations and ``dj.U(...) & expr``
         record the answer in ``_keyed``: their primary key no longer shows it.
@@ -142,8 +146,19 @@ class QueryExpression:
             return self._keyed
         # A base table, and its restrictions and projections, keep the table's primary key.
         if not self.primary_key and any(isinstance(src, str) for src in self.support):
-            return False
+            return self._is_singleton_table()
         return all(src._built_from_keyed_tables() for src in self.support if isinstance(src, QueryExpression))
+
+    def _is_singleton_table(self):
+        """
+        Whether this query is a singleton table, or a restriction or projection of one.
+
+        Its primary key as declared in the database is the hidden ``_singleton`` alone.
+        The heading before projections keeps the hidden attributes.
+        """
+        heading = self.original_heading
+        heading.attributes  # load the heading  # noqa: B018
+        return [name for name, attr in heading._attributes.items() if attr.in_key] == [SINGLETON_ATTRIBUTE]
 
     _subquery_alias_count = count()  # count for alias names used in the FROM clause
 
@@ -1447,7 +1462,8 @@ class Aggregation(QueryExpression):
     # Attributes of the grouping operand that are not in GROUP BY. Each has one value
     # per group, and the SELECT states this with ANY_VALUE(...). PostgreSQL infers it
     # only for the columns of a table grouped by its primary key, not for the columns
-    # of a subquery (#1809).
+    # of a subquery (#1809). Empty when the grouping operand is built from a table
+    # without a primary key, whose attributes need not have one value per group.
     _any_value = frozenset()
     # True once aggr() has applied its projection. A later projection that computes on
     # a kept attribute then needs a subquery (see QueryExpression.proj).
@@ -1489,6 +1505,14 @@ class Aggregation(QueryExpression):
 
         if keep_all_rows and len(group.support) > 1 or group.heading.new_attributes:
             group = group.make_subquery()  # subquery if left joining a join
+        keyed = groupby._built_from_keyed_tables()
+        if keyed and any(
+            _source_attribute(groupby.heading[name].attribute_expression, name) is None
+            for name in groupby.heading.secondary_attributes
+        ):
+            # A kept attribute that the grouping operand computes is computed before
+            # grouping, in a subquery, so that the SELECT wraps a column in ANY_VALUE.
+            groupby = groupby.make_subquery()
         # When keep_all_rows=True, we use a left join which normally requires A → B.
         # Aggregation has the opposite requirement (B → A). We bypass the left join
         # constraint because GROUP BY resets the PK to groupby's PK (never NULL).
@@ -1503,13 +1527,22 @@ class Aggregation(QueryExpression):
         result._grouping_attributes = result.primary_key
         result._drop_empty_group = not result._grouping_attributes
         # Source names, so that an attribute that the grouping operand renamed without a
-        # subquery is matched by the name that as_sql selects.
+        # subquery is matched by the name that as_sql selects. Only when the grouping
+        # operand is built from keyed tables: its primary key then has one row, and each
+        # kept attribute one value, per group. With a table that has no primary key, as in
+        # ``(Parent * keyless).aggr(...)``, a group can hold different values, and the
+        # backend refuses the query instead of returning an arbitrary one.
         grouped = set(result._grouping_attributes)
-        result._any_value = frozenset(
-            _source_attribute(join.heading[name].attribute_expression, name)
-            for name in groupby.heading.names
-            if name not in grouped
-        ) - {None}
+        result._any_value = (
+            frozenset(
+                _source_attribute(join.heading[name].attribute_expression, name)
+                for name in groupby.heading.names
+                if name not in grouped
+            )
+            - {None}
+            if keyed
+            else frozenset()
+        )
 
         return result
 

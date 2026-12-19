@@ -63,9 +63,9 @@ def tables(schema_by_backend):
         trial_id : int32
         """
 
-    Subject.insert([(1, "mouse"), (2, "rat"), (3, "mouse")])
-    Session.insert([(1, 1), (1, 2), (2, 1)])
-    Trial.insert([(1, 1, 1), (1, 1, 2), (1, 2, 1), (2, 1, 1)])
+    Subject.insert([dict(subject_id=s, species=sp) for s, sp in [(1, "mouse"), (2, "rat"), (3, "mouse")]])
+    Session.insert([dict(subject_id=s, session_id=n) for s, n in [(1, 1), (1, 2), (2, 1)]])
+    Trial.insert([dict(subject_id=s, session_id=n, trial_id=t) for s, n, t in [(1, 1, 1), (1, 1, 2), (1, 2, 1), (2, 1, 1)]])
     return Subject, Session, Trial
 
 
@@ -98,16 +98,20 @@ def test_keep_renamed_attribute(tables):
 
 
 def test_keep_attribute_renamed_in_grouping_operand(tables):
+    """The grouping operand renames an attribute of a subquery, an aggregation."""
     Subject, Session, Trial = tables
-    q = Subject.proj(kind="species").aggr(Session, "kind", n="count(session_id)")
-    assert rows(q, "subject_id", "kind", "n") == [(1, "mouse", 2), (2, "rat", 1), (3, "mouse", 0)]
+    per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
+    q = per_subject.proj(kind="species").aggr(Trial, "kind", n="count(trial_id)")
+    assert rows(q, "subject_id", "kind", "n") == [(1, "mouse", 3), (2, "rat", 1), (3, "mouse", 0)]
 
 
 def test_keep_attribute_of_computed_projection(tables):
+    """The grouping operand computes an attribute from a kept attribute of an aggregation."""
     Subject, Session, Trial = tables
-    labeled = Subject.proj(label="concat(species, '!')")
-    q = labeled.aggr(Session, "label", n="count(session_id)")
-    assert rows(q, "subject_id", "label", "n") == [(1, "mouse!", 2), (2, "rat!", 1), (3, "mouse!", 0)]
+    per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
+    labeled = per_subject.proj(label="concat(species, '!')")
+    q = labeled.aggr(Trial, "label", n="count(trial_id)")
+    assert rows(q, "subject_id", "label", "n") == [(1, "mouse!", 3), (2, "rat!", 1), (3, "mouse!", 0)]
 
 
 def test_computation_on_kept_attribute(tables):
@@ -240,3 +244,72 @@ def test_kept_attribute_in_select_is_any_value(tables):
     quote = q.connection.adapter.quote_identifier
     assert f"ANY_VALUE({quote('species')}) as {quote('species')}" in sql
     assert f"ANY_VALUE({quote('subject_id')})" not in sql
+
+
+# --- Only a grouping operand built from keyed tables has one value per group ----------------------
+
+
+def grouping_error(connection):
+    """The error the backend raises for an attribute that is neither grouped nor aggregated."""
+    if connection.adapter.backend == "postgresql":
+        import psycopg2.errors
+
+        return psycopg2.errors.GroupingError
+    import pymysql.err
+
+    return pymysql.err.OperationalError
+
+
+@pytest.fixture
+def tag(schema_by_backend):
+    """A table without a primary key, created by plain SQL: two tags, so each subject repeats."""
+    conn = schema_by_backend.connection
+    quote = conn.adapter.quote_identifier
+    full_table_name = f"{quote(schema_by_backend.database)}.{quote('tag')}"
+    conn.query(f"CREATE TABLE {full_table_name} (tag varchar(16) NOT NULL)")
+    conn.query(f"INSERT INTO {full_table_name} VALUES ('a'), ('b')")
+    return dj.FreeTable(conn, full_table_name)
+
+
+@pytest.fixture
+def settings(schema_by_backend, tables):
+    """A singleton table: one row or none."""
+
+    @schema_by_backend
+    class Settings(dj.Lookup):
+        definition = """
+        ---
+        level : int32
+        """
+
+    return Settings
+
+
+def test_keyless_grouping_operand_is_refused(tables, tag):
+    """``Subject * tag`` has two rows per subject with different tags: no ANY_VALUE picks one."""
+    Subject, Session, Trial = tables
+    per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
+    error = grouping_error(Subject.connection)
+    quote = Subject.connection.adapter.quote_identifier
+    for q in (
+        (Subject * tag).aggr(Session, "tag", n="count(session_id)"),
+        (per_subject * tag).aggr(Trial, "tag", n="count(trial_id)"),
+        tag.aggr(Subject, "tag", n="count(*)"),
+    ):
+        assert f"ANY_VALUE({quote('tag')})" not in q.make_sql()
+        with pytest.raises(error):
+            q.to_dicts()
+
+
+def test_singleton_grouping_operand_keeps_attribute(tables, settings):
+    """A singleton table has one row: its attributes have one value per group."""
+    Subject, Session, Trial = tables
+    per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
+    q = settings.aggr(Session, "level", n="count(session_id)")
+    assert q.to_dicts() == []  # no settings row: no group
+    settings.insert1({"level": 3})
+    assert q.to_dicts() == [{"level": 3, "n": 3}]
+    q = (Subject * settings).aggr(Session, "level", n="count(session_id)")
+    assert rows(q, "subject_id", "level", "n") == [(1, 3, 2), (2, 3, 1), (3, 3, 0)]
+    q = (per_subject * settings).aggr(Trial, "level", "n_sessions", n="count(trial_id)")
+    assert rows(q, "subject_id", "level", "n_sessions", "n") == [(1, 3, 2, 3), (2, 3, 1, 1), (3, 3, 0, 0)]
