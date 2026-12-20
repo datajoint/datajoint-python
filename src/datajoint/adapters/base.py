@@ -938,7 +938,7 @@ class DatabaseAdapter(ABC):
     @staticmethod
     def _column_index_name(table_name: str, columns: list[str]) -> str:
         """
-        Name an index on plain columns, unique within the schema.
+        Name an index on plain columns.
 
         The name is ``idx_<table>_<columns>`` when it fits in 63 characters,
         PostgreSQL's limit. A longer name is cut to 54 characters and ends in
@@ -949,6 +949,12 @@ class DatabaseAdapter(ABC):
         Names used to keep only the first 30 characters of the column list,
         which also made such pairs collide. Names with at most 30 characters
         of columns that fit in 63 are as before.
+
+        The name is not guaranteed unique within the schema. Joining names
+        with ``_`` can make different indexes read the same: ``(a, b_c)`` and
+        ``(a_b, c)`` on one table, or ``c`` on table ``a_b`` and ``(b, c)`` on
+        table ``a``. Such a pair still fails on PostgreSQL. Names that fit are
+        left without a hash so that existing names do not change.
         """
         index_name = f"idx_{table_name}_{'_'.join(columns)}"
         if len(index_name) <= 63:
