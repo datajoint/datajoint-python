@@ -923,18 +923,38 @@ class DatabaseAdapter(ABC):
         if index_name is None:
             # Extract table name from full_table_name for index naming
             _, table_part = self.split_full_table_name(full_table_name)
-            col_part = "_".join(columns)[:30]  # Truncate for long column lists
             if any(col.startswith("(") for col in columns):
                 # Expressions are not valid in an identifier: keep the word
                 # characters and add a hash so distinct expressions get distinct names.
                 # Cut before adding the hash, so it survives the 63-character limit.
                 digest = hashlib.md5("_".join(columns).encode()).hexdigest()[:8]
-                col_part = re.sub(r"\W+", "_", col_part).strip("_")
+                col_part = re.sub(r"\W+", "_", "_".join(columns)[:30]).strip("_")
                 index_name = f"idx_{table_part}_{col_part}"[:54] + "_" + digest
             else:
-                index_name = f"idx_{table_part}_{col_part}"[:63]
+                index_name = self._column_index_name(table_part, columns)
         unique_clause = "UNIQUE " if unique else ""
         return f"CREATE {unique_clause}INDEX {self.quote_identifier(index_name)} ON {full_table_name} ({quoted_cols})"
+
+    @staticmethod
+    def _column_index_name(table_name: str, columns: list[str]) -> str:
+        """
+        Name an index on plain columns, unique within the schema.
+
+        The name is ``idx_<table>_<columns>`` when it fits in 63 characters,
+        PostgreSQL's limit. A longer name is cut to 54 characters and ends in
+        ``_`` and a hash of the table name and the full column list. Cutting
+        alone gave two indexes the same name when their column lists differed
+        only after the cut (#1825).
+
+        Names used to keep only the first 30 characters of the column list,
+        which also made such pairs collide. Names with at most 30 characters
+        of columns that fit in 63 are as before.
+        """
+        index_name = f"idx_{table_name}_{'_'.join(columns)}"
+        if len(index_name) <= 63:
+            return index_name
+        digest = hashlib.md5(f"{table_name}.{','.join(columns)}".encode()).hexdigest()[:8]
+        return index_name[:54] + "_" + digest
 
     # =========================================================================
     # Introspection
