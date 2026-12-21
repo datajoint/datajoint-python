@@ -382,10 +382,35 @@ def test_renamed_foreign_keys_with_enum_parent_key(two_schemas, caplog):
         Master.Item()._refresh_lineage(context={"master": Master})
     assert "Could not refresh lineage" not in caplog.text
 
-    if connection.adapter.backend == "duckdb":
-        return  # the in-memory backend refuses alter()
 
-    # alter a table whose foreign key goes through a projection
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
+def test_alter_renamed_foreign_keys_with_enum_parent_key(two_schemas):
+    """Alter tables whose foreign key goes through a projection of a parent with an enum key (#1797)."""
+    first, second = two_schemas
+
+    @first
+    class Kind(dj.Lookup):
+        definition = """
+        kind : enum('a', 'b')
+        idx : int32
+        """
+        contents = [("a", 1), ("b", 1)]
+
+    @first
+    class Same(dj.Entry):
+        definition = """
+        -> Kind.proj(other_kind="kind")
+        """
+
+    @second
+    class Remote(dj.Entry):
+        definition = """
+        -> Kind.proj(r_kind="kind")
+        """
+
+    Same.insert1(("a", 1))
+    Remote.insert1(("b", 1))
+
     Same.definition = """
     -> Kind.proj(other_kind="kind")
     ---
