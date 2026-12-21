@@ -35,7 +35,7 @@ def _declare_pipeline(subject_schema, session_schema):
         definition = """
         species : varchar(32)
         """
-        contents = [("mouse",), ("rat",)]
+        contents = [{"species": "mouse"}, {"species": "rat"}]
 
     @subject_schema
     class Subject(dj.Manual):
@@ -51,7 +51,7 @@ def _declare_pipeline(subject_schema, session_schema):
         ---
         threshold : float64
         """
-        contents = [(0.5,)]
+        contents = [{"threshold": 0.5}]
 
     @session_schema
     class Session(dj.Manual):
@@ -199,6 +199,7 @@ def test_migration_from_prefixed_schema_names(db_creds_by_backend, connection_by
     Session.insert1(dict(subject_id=1, session_id=1, trainer_id=1))
     Session.Trial.insert([dict(subject_id=1, session_id=1, trial_id=t) for t in (1, 2)])
 
+    conn2 = conn3 = None
     try:
         # Move the schemas, then reconnect: a new session sees only the plain names
         _rename_schema(conn, old_up, new_up)
@@ -244,7 +245,8 @@ def test_migration_from_prefixed_schema_names(db_creds_by_backend, connection_by
         assert counts[Session.full_table_name] == 1
         assert counts[Session.Trial.full_table_name] == 2
         assert counts[TrialCount.full_table_name] == 1
-        conn2.close()
-        conn3.close()
     finally:
+        for extra in (conn2, conn3):
+            if extra is not None:
+                extra.close()
         _drop_schemas(conn, old_down, old_up, new_down, new_up)
