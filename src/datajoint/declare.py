@@ -505,7 +505,8 @@ def _check_namesake_lineage(attr, ref, earlier, line, context, ref_table):
 
     The error names the table of the earlier foreign key and suggests renaming the
     attribute in the new one. The rename maps a new name to the referenced table's own
-    attribute name, which differs from ``attr`` when the new foreign key is a projection.
+    attribute name, which differs from ``attr`` when the new foreign key is a projection,
+    and keeps the projection's other renames, so the suggestion can replace the line as is.
     The table in the suggestion is named as the context names it, or as ``ref_table``,
     the reference the user wrote, names it when the context search does not find it.
     """
@@ -519,11 +520,17 @@ def _check_namesake_lineage(attr, ref, earlier, line, context, ref_table):
     if new and old and new != old:
         earlier_name = lookup_class_name(earlier_table, context) or earlier_table
         ref_name = lookup_class_name(ref.support[0], context) or _referenced_table_text(ref_table)
-        original = ref.heading[attr].original_name
+        renames = []
+        for name in ref.primary_key:
+            original = ref.heading[name].original_name
+            if name == attr:
+                renames.append(f'other_{attr}="{original}"')
+            elif name != original:
+                renames.append(f'{name}="{original}"')
         raise DataJointError(
             f'Foreign key "{line}" brings attribute `{attr}`, which the foreign key to {earlier_name} '
             f"already brings with a different lineage ({old} vs {new}). The two would share one "
-            f'column and pair unrelated values. Rename one of them, as in "-> {ref_name}.proj(other_{attr}="{original}")".'
+            f'column and pair unrelated values. Rename one of them, as in "-> {ref_name}.proj({", ".join(renames)})".'
         )
 
 
