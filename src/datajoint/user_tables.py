@@ -5,6 +5,7 @@ Hosts the table tiers, user tables should be derived from.
 import re
 
 from .autopopulate import AutoPopulate
+from .declare import SINGLETON_ATTRIBUTE
 from .dependencies import CHAIN_LEGEND, extract_master, group_cycle
 from .errors import DataJointError
 from .expand import TraversalSchema, anchor_through
@@ -349,8 +350,8 @@ class Part(UserTable, metaclass=PartMeta):
                 )
             routes.append((fk, route))
 
-        def renamed(fk):
-            return any(c != p for c, p in fk["attr_map"].items())
+        def renamed(fk):  # as ForeignKey.renamed: a reference to a singleton table renames nothing
+            return any(c != p for c, p in fk["attr_map"].items() if p != SINGLETON_ATTRIBUTE)
 
         if key and routes:
             # The route the other foreign keys must agree with: a required one, to the master if
@@ -411,6 +412,8 @@ def _describe_route(route, master) -> str:
     if route is None:
         return "no route"
     anchor, pairs = route
+    if anchor == master and all(a == SINGLETON_ATTRIBUTE for _, a in pairs):
+        return "the master's one row"
     attributes = ", ".join(c if c == a else f"{c} -> {a}" for c, a in pairs)
     if anchor == master:
         return attributes

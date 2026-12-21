@@ -104,8 +104,16 @@ class ForeignKey:
 
     @property
     def renamed(self) -> bool:
-        """True if any attribute has a different name in the child than in the parent."""
-        return any(c != p for c, p in self.attr_map)
+        """
+        True if any attribute has a different name in the child than in the parent.
+
+        A reference to a singleton table, stored in a hidden attribute named after
+        the table (``_settings``) and paired with the parent's ``_singleton``, renames
+        nothing: the parent has one row, which needs no matching.
+        """
+        from .declare import SINGLETON_ATTRIBUTE
+
+        return any(c != p for c, p in self.attr_map if p != SINGLETON_ATTRIBUTE)
 
 
 def anchor_through(parent: str, attr_map, anchors: Mapping, primary_key) -> tuple | None:
@@ -182,7 +190,8 @@ class TraversalSchema:
     off_route : tuple[ForeignKey, ...]
         Foreign keys between two members of one group that do not give the
         child's anchor: they are off the child's route to its master. Each is a
-        step, like a foreign key to a table outside the group.
+        step, like a foreign key to a table outside the group. A group whose
+        master is a singleton table has one entity instance and none.
     stray : tuple[ForeignKey, ...]
         Foreign keys between two members of one group that reach the master by
         another route than the child's anchor, such as a second, renamed
@@ -305,9 +314,19 @@ class TraversalSchema:
         return bool(set(fk.attributes) & self.tables[fk.child].nullable)
 
     def _is_off_route(self, fk: ForeignKey) -> bool:
-        """True if the foreign key lies inside one group but does not give its child's anchor."""
+        """
+        True if the foreign key lies inside one group but does not give its child's anchor.
+
+        A singleton master, whose primary key is its hidden ``_singleton``, has one
+        entity instance, which every chain of its parts reaches: no foreign key in its
+        group is off the route.
+        """
+        from .declare import SINGLETON_ATTRIBUTE
+
         group = self.group_of.get(fk.child)
         if group is None or self.group_of.get(fk.parent) != group:
+            return False
+        if set(self.primary_key(group)) <= {SINGLETON_ATTRIBUTE}:
             return False
         return anchor_through(fk.parent, fk.attr_map, self.anchor, self.primary_key) != self.anchor[fk.child]
 

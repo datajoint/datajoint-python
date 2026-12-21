@@ -118,7 +118,7 @@ def test_materialize_returns_false_when_no_row_is_selected():
     lists, conn, _ = _lists({})
     conn.query.return_value.fetchall.return_value = []
     heading = mock.MagicMock()
-    heading.attributes = {"a": mock.MagicMock(sql_type="int")}
+    heading._attributes = {"a": mock.MagicMock(sql_type="int")}
     with mock.patch("datajoint.table.FreeTable") as free:
         free.return_value.heading = heading
         assert lists.materialize("`s`.`t`", ("a",), Cond("`s`.`t`", ("`a` > 1",))) is False
@@ -129,7 +129,7 @@ def test_materialize_lists_each_key_once_and_reads_bytes():
     lists, conn, _ = _lists({}, PostgreSQLAdapter())
     conn.query.return_value.fetchall.return_value = [(1, memoryview(b"ab")), (1, memoryview(b"ab")), (2, memoryview(b"c"))]
     heading = mock.MagicMock()
-    heading.attributes = {"a": mock.MagicMock(sql_type="integer"), "b": mock.MagicMock(sql_type="bytea")}
+    heading._attributes = {"a": mock.MagicMock(sql_type="integer"), "b": mock.MagicMock(sql_type="bytea")}
     with mock.patch("datajoint.table.FreeTable") as free:
         free.return_value.heading = heading
         keys = lists.materialize('"s"."t"', ("a", "b"), True)

@@ -25,6 +25,18 @@ from .preview import preview, repr_html
 logger = logging.getLogger(__name__.split(".")[0])
 
 
+def _select_list(heading, fields, adapter) -> str:
+    """
+    The SELECT list for ``fields``.
+
+    An expression without attributes, such as the projection of a singleton
+    table onto its empty primary key, selects the constant 1: MySQL rejects
+    an empty SELECT list. Rows are read by attribute name, so the constant is
+    never returned.
+    """
+    return heading.as_sql(fields, adapter=adapter) if fields else "1"
+
+
 class QueryExpression:
     """
     QueryExpression implements query operators to derive new entity set from its input.
@@ -228,7 +240,7 @@ class QueryExpression:
         """
         return "SELECT {distinct}{fields} FROM {from_}{where}{sorting}".format(
             distinct="DISTINCT " if self._distinct else "",
-            fields=self.heading.as_sql(fields or self.heading.names, adapter=self.connection.adapter),
+            fields=_select_list(self.heading, fields or self.heading.names, self.connection.adapter),
             from_=self.from_clause(fields),
             where=self.where_clause(),
             sorting=self.sorting_clauses(),
@@ -295,6 +307,8 @@ class QueryExpression:
         common attributes.
         All shared attributes must be in the primary key of either rel or arg or both or an error
         will be raised.
+        A universal set is not a restriction condition: ``rel & dj.U(...)`` raises an error.
+        Write ``dj.U(...) & rel`` to get the distinct values of attributes in rel.
 
         QueryExpression.restrict is the only access point that modifies restrictions. All other
         operators must ultimately call restrict().
@@ -764,11 +778,12 @@ class QueryExpression:
         -----
         By default, a row of ``self`` with no match in ``group`` is joined to one row of
         NULLs, so ``count(*)`` returns 1 for it, not 0. To count matching rows, count an
-        attribute that is NULL exactly when there is no match: the first primary-key
-        attribute of ``group`` that is not in the primary key of ``self``.
+        attribute that is NULL exactly when there is no match: a primary-key attribute
+        of ``group`` that is not an attribute of ``self``. An attribute that ``self`` also
+        has, in its primary key or not, holds the value from ``self`` in the row of NULLs.
 
-        When every primary-key attribute of ``group`` is in the primary key of ``self``
-        (one-to-one), count a secondary attribute that is never NULL, or count a constant
+        When every primary-key attribute of ``group`` is an attribute of ``self``, count
+        a secondary attribute of ``group`` declared NOT NULL, or count a constant
         added with ``proj``. To keep or remove the rows of ``self`` that have a match, use
         a restriction instead: ``self & group`` or ``self - group``.
 
@@ -782,9 +797,10 @@ class QueryExpression:
 
             Subject.aggr(Session, n="count(*)", exclude_nonmatching=True)
 
-        One-to-one: 1 if the subject has a ``SubjectNote`` row, else 0::
+        One-to-one, with ``SubjectFlag`` keyed by ``-> Subject`` alone and no secondary
+        attributes: 1 if the subject has a ``SubjectFlag`` row, else 0::
 
-            Subject.aggr(SubjectNote.proj(present="1"), n="count(present)")
+            Subject.aggr(SubjectFlag.proj(present="1"), n="count(present)")
         """
         if Ellipsis in attributes:
             # expand ellipsis to include only attributes from the left table
@@ -1203,6 +1219,9 @@ class QueryExpression:
 
             if not rows:
                 return np.array([], dtype=heading.as_dtype)
+            if not heading.names:
+                # No attributes (see `_select_list`): one empty record per row
+                return np.empty(len(rows), dtype=heading.as_dtype)
 
             # Build dtype, detecting blob types from first row
             import numbers
@@ -1440,6 +1459,9 @@ class Aggregation(QueryExpression):
     """
 
     _left_restrict = None  # the pre-GROUP BY conditions for the WHERE clause
+    # True when grouping by a table whose primary key is empty (a singleton table):
+    # the result then has a row only when the input does, unlike ``dj.U().aggr(...)``.
+    _drop_empty_group = False
     _subquery_alias_count = count()
 
     @classmethod
@@ -1489,6 +1511,7 @@ class Aggregation(QueryExpression):
         result._keyed = join._built_from_keyed_tables()
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
+        result._drop_empty_group = not result._grouping_attributes
 
         return result
 
@@ -1518,7 +1541,7 @@ class Aggregation(QueryExpression):
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
         from_ = self.from_clause(fields)
-        fields = self.heading.as_sql(fields or self.heading.names, adapter=adapter)
+        fields = _select_list(self.heading, fields or self.heading.names, adapter)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
@@ -1529,30 +1552,34 @@ class Aggregation(QueryExpression):
             else ""
         )
         conditions = ")AND(".join(str(s) for s in self.restriction)
+        # Without GROUP BY, SQL returns one row even for an empty input. Grouping by a
+        # table with at most one row, that row must exist for the result to have one.
+        nonempty = ["(count(*) > 0)"] if self._drop_empty_group else []
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
         if adapter.backend == "postgresql" and self.restriction:
-            # Generate inner query without HAVING
+            # Generate the inner query without the restriction, which goes in the outer WHERE
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",
                 fields=fields,
                 from_=from_,
                 where=self.where_clause(),
                 group_by=group_by,
-            )
+            ) + "".join(" HAVING " + c for c in nonempty)
             # Wrap in subquery with WHERE for the HAVING conditions
             subquery_alias = adapter.quote_identifier(f"_aggr{next(self._subquery_alias_count)}")
             return f"SELECT * FROM ({inner_sql}) AS {subquery_alias} WHERE ({conditions}){self.sorting_clauses()}"
         else:
-            # MySQL path: use HAVING directly, which MySQL also accepts without GROUP BY
+            # MySQL, or no restriction: use HAVING directly, which both accept without GROUP BY
+            having = ([f"({conditions})"] if self.restriction else []) + nonempty
             return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(
                 distinct="DISTINCT " if distinct else "",
                 fields=fields,
                 from_=from_,
                 where=self.where_clause(),
                 group_by=group_by,
-                having=f" HAVING ({conditions})" if self.restriction else "",
+                having=" HAVING " + " AND ".join(having) if having else "",
                 sorting=self.sorting_clauses(),
             )
 
@@ -1681,6 +1708,8 @@ class U:
     >>> dj.U('contrast', 'brightness') & stimulus
 
     This yields all unique combinations of contrast and brightness in ``stimulus``.
+    Each attribute must be in the heading of ``stimulus``; otherwise a
+    ``DataJointError`` names the attributes that are not.
 
     **Aggregation** - Summary calculations over an entire set:
 
@@ -1692,15 +1721,15 @@ class U:
 
     >>> dj.U('attr1', 'attr2').aggr(expr, n='count(*)')  # Count per group
 
-    **Joins** - Promote attributes to primary key:
+    **Not supported** - A universal set cannot be a restriction condition or join operand:
 
-    If ``expr`` has attributes ``attr1`` and ``attr2``, then
-    ``expr * dj.U('attr1', 'attr2')`` yields the same result as ``expr``
-    but with ``attr1`` and ``attr2`` promoted to the primary key.
-
-    .. note::
-        The ``*`` operator with ``dj.U`` has been removed in DataJoint 2.0.
-        This pattern is no longer necessary with the new semantic matching system.
+    - ``expr & dj.U(...)`` and ``expr - dj.U(...)``, including ``dj.U`` inside a list, an
+      ``AndList``, ``dj.Not``, or ``expr.restrict(...)``, raise ``DataJointError``.
+      Write ``dj.U(...) & expr`` to restrict the universal set by ``expr``.
+    - ``expr * dj.U(...)`` and ``dj.U(...) * expr`` raise ``DataJointError``. The join that
+      promoted attributes to the primary key was removed in DataJoint 2.0;
+      ``dj.U(...) & expr`` makes the named attributes the primary key of its result.
+    - ``dj.U(...) - expr`` raises ``DataJointError``: it would be an infinite set.
     """
 
     def __init__(self, *primary_key):
@@ -1715,6 +1744,12 @@ class U:
             other = other()  # instantiate if a class
         if not isinstance(other, QueryExpression):
             raise DataJointError("Set U can only be restricted with a QueryExpression.")
+        missing = [attr for attr in self.primary_key if attr not in other.heading.names]
+        if missing:
+            raise DataJointError(
+                f"Cannot restrict dj.U({', '.join(map(repr, self.primary_key))}) by the expression: "
+                f"attributes {missing} are not in its heading."
+            )
         if other._top is not None:
             other = other.make_subquery()  # apply the limit before DISTINCT
         keyed = other._built_from_keyed_tables()
@@ -1775,7 +1810,10 @@ class U:
         # Verify U's primary key attributes exist in group
         missing = [attr for attr in self.primary_key if attr not in group.heading.names]
         if missing:
-            raise DataJointError(f"Attributes {missing} not found in the group expression.")
+            raise DataJointError(
+                f"Cannot aggregate dj.U({', '.join(map(repr, self.primary_key))}) over the group expression: "
+                f"attributes {missing} are not in its heading."
+            )
 
         # The aggregation below is built from the group's tables, joins and WHERE conditions.
         # Those describe a table, a join, or a restriction of these completely. Any other group

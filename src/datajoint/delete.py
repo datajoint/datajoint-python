@@ -113,7 +113,9 @@ class KeyLists:
         """The distinct keys of the rows of ``table`` that ``restriction`` selects, read as ``materialize`` reads them."""
         from .table import FreeTable
 
-        types = FreeTable(self.connection, table).heading.attributes
+        heading = FreeTable(self.connection, table).heading
+        heading.attributes  # loads the heading
+        types = heading._attributes  # hidden attributes too: a singleton master's key is `_singleton`
         columns = ", ".join(
             self.adapter.exact_key_column(self.adapter.quote_identifier(a), types[a].sql_type) for a in attributes
         )
