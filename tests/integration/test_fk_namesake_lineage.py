@@ -167,6 +167,31 @@ def test_refusal_of_a_projection_keeps_its_other_renames(schema_by_backend):
     assert "v" not in [t.strip('`"') for t in schema.list_tables()]
 
 
+def test_refusal_names_an_earlier_table_the_context_search_misses_as_written(schema_by_backend):
+    """
+    When the earlier foreign key reaches its table through an object that is not a
+    module, such as a namespace, the message names that table as its reference does,
+    not by its quoted full table name.
+    """
+    schema = schema_by_backend
+    A, X, Y = _parents(schema)
+    context = dict(A=A, Y=Y, ns=types.SimpleNamespace(X=X))
+
+    class Z(dj.Entry):
+        definition = """
+        -> ns.X
+        -> Y
+        """
+
+    with pytest.raises(dj.DataJointError, match="different lineage") as excinfo:
+        schema(Z, context=context)
+
+    message = str(excinfo.value)
+    assert "the foreign key to ns.X already brings" in message
+    assert '"-> Y.proj(other_ix="ix")"' in message
+    assert "z" not in [t.strip('`"') for t in schema.list_tables()]
+
+
 def test_namesakes_with_the_same_lineage_share_a_column(schema_by_backend):
     schema = schema_by_backend
     A, X, Y = _parents(schema)

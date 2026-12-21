@@ -493,7 +493,7 @@ def _referenced_table_text(ref_table: str) -> str:
     return ".".join(names)
 
 
-def _check_namesake_lineage(attr, ref, earlier, line, context, ref_table):
+def _check_namesake_lineage(attr, ref, earlier, line, context, ref_table, earlier_ref_table=None):
     """
     Refuse a foreign key that brings an attribute already brought by another foreign key
     of the table, when the two have different lineages (#1748).
@@ -507,8 +507,9 @@ def _check_namesake_lineage(attr, ref, earlier, line, context, ref_table):
     attribute in the new one. The rename maps a new name to the referenced table's own
     attribute name, which differs from ``attr`` when the new foreign key is a projection,
     and keeps the projection's other renames, so the suggestion can replace the line as is.
-    The table in the suggestion is named as the context names it, or as ``ref_table``,
-    the reference the user wrote, names it when the context search does not find it.
+    Each table is named as the context names it, or, when the context search does not
+    find it, as the reference the user wrote names it: ``ref_table`` for the new foreign
+    key and ``earlier_ref_table`` for the earlier one.
     """
     from .lineage import get_lineage
     from .table import lookup_class_name
@@ -518,7 +519,11 @@ def _check_namesake_lineage(attr, ref, earlier, line, context, ref_table):
     database, table_name = ref.connection.adapter.split_full_table_name(earlier_table)
     old = get_lineage(ref.connection, database, table_name, earlier_attr)
     if new and old and new != old:
-        earlier_name = lookup_class_name(earlier_table, context) or earlier_table
+        earlier_name = (
+            lookup_class_name(earlier_table, context)
+            or (earlier_ref_table and _referenced_table_text(earlier_ref_table))
+            or earlier_table
+        )
         ref_name = lookup_class_name(ref.support[0], context) or _referenced_table_text(ref_table)
         renames = []
         for name in ref.primary_key:
@@ -547,6 +552,7 @@ def compile_foreign_key(
     fk_index_candidates: list[list[str]] | None = None,
     column_comments: dict[str, str] | None = None,
     columns: dict[str, dict] | None = None,
+    fk_reference_text: dict[str, str] | None = None,
 ) -> None:
     """
     Parse a foreign key line and update declaration components.
@@ -585,6 +591,10 @@ def compile_foreign_key(
     columns : dict, optional
         Mapping of ``column -> parts`` (see ``_column``) for ``alter``.
         Updated in place.
+    fk_reference_text : dict, optional
+        Mapping of ``child_attr -> reference``, the reference of the foreign key that
+        brought the attribute as the user wrote it (e.g. ``"ns.Parent"``), kept beside
+        ``fk_attribute_map`` for error messages. Updated in place.
 
     Raises
     ------
@@ -653,7 +663,15 @@ def compile_foreign_key(
     # declare new foreign key attributes
     for attr in ref.primary_key:
         if attr in attributes and fk_attribute_map is not None and attr in fk_attribute_map:
-            _check_namesake_lineage(attr, ref, fk_attribute_map[attr], line, context, result.ref_table)
+            _check_namesake_lineage(
+                attr,
+                ref,
+                fk_attribute_map[attr],
+                line,
+                context,
+                result.ref_table,
+                (fk_reference_text or {}).get(attr),
+            )
         if attr not in attributes:
             attributes.append(attr)
             if primary_key is not None:
@@ -685,6 +703,8 @@ def compile_foreign_key(
             parent_table = ref.support[0]  # e.g., `schema`.`table`
             parent_attr = ref.heading[attr].original_name
             fk_attribute_map[attr] = (parent_table, parent_attr)
+            if fk_reference_text is not None:
+                fk_reference_text[attr] = result.ref_table
 
     # declare the foreign key using adapter for identifier quoting
     fk_cols = ", ".join(adapter.quote_identifier(col) for col in ref.primary_key)
@@ -919,6 +939,7 @@ def prepare_declare(
     index_sql = []
     external_stores = []
     fk_attribute_map = {}  # child_attr -> (parent_table, parent_attr)
+    fk_reference_text = {}  # child_attr -> foreign-key reference as written, for error messages
     column_comments = {}  # column_name -> comment (for PostgreSQL COMMENT ON)
     fk_index_candidates = []  # PostgreSQL: FK column-lists that may need a support index (#1512)
 
@@ -956,6 +977,7 @@ def prepare_declare(
                 fk_index_candidates,
                 column_comments,
                 columns,
+                fk_reference_text,
             )
         elif re.match(r"^(unique\s+)?index\s*\(.*\)\s*(#.*)?$", line, re.I):  # index
             compile_index(re.sub(r"\s*#.*$", "", line), index_sql, adapter)
