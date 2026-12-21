@@ -204,7 +204,13 @@ def insert_lineages(connection, database, entries):
     if not entries:
         return
     ensure_lineage_table(connection, database)
+    _write_lineages(connection, database, entries)
 
+
+def _write_lineages(connection, database, entries):
+    """Upsert lineage entries into an existing ~lineage table, in one statement."""
+    if not entries:
+        return
     adapter = connection.adapter
     lineage_table = f"{adapter.quote_identifier(database)}.{adapter.quote_identifier('~lineage')}"
 
@@ -253,19 +259,18 @@ def delete_table_lineages(connection, database, table_name):
     )
 
 
-def rebuild_schema_lineage(connection, database):
+def compute_schema_lineage(connection, database):
     """
-    Rebuild the ~lineage table for all tables in a schema.
+    Derive the lineage of every key attribute in a schema from its primary and foreign keys.
 
-    This utility recomputes lineage for all attributes in all tables
-    by querying FK relationships from the information_schema. Use this
-    to restore lineage after corruption or for schemas that predate
-    the lineage system.
+    Reads the keys through the backend adapter, as ``Dependencies.load`` does, so it works on
+    MySQL and PostgreSQL alike. Writes nothing.
 
-    This function assumes that any upstream schemas (referenced via
-    cross-schema foreign keys) have already had their lineage rebuilt.
-    If a referenced attribute in another schema has no lineage entry,
-    a DataJointError is raised and the existing ~lineage entries are kept.
+    A primary-key attribute that no foreign key brings in originates in its own table. An
+    attribute brought in by a foreign key takes the lineage of the attribute it references: for a
+    parent in the same schema, that lineage is derived here; for a parent in another schema, it is
+    read from that schema's ``~lineage`` table. These are the entries that declaring the tables
+    writes.
 
     Parameters
     ----------
@@ -274,68 +279,48 @@ def rebuild_schema_lineage(connection, database):
     database : str
         The schema/database name.
 
+    Returns
+    -------
+    list[tuple[str, str, str]]
+        Sorted ``(table_name, attribute_name, lineage)`` entries.
+
     Raises
     ------
     DataJointError
         If a referenced attribute in another schema has no lineage entry.
     """
-    # Ensure the lineage table exists
-    ensure_lineage_table(connection, database)
-
     adapter = connection.adapter
-    lineage_table = f"{adapter.quote_identifier(database)}.{adapter.quote_identifier('~lineage')}"
-
-    # Get all tables in the schema (excluding hidden tables)
-    tables_result = connection.query(
-        """
-        SELECT TABLE_NAME FROM information_schema.tables
-        WHERE TABLE_SCHEMA = %s AND TABLE_NAME NOT LIKE '~%%'
-        """,
-        args=(database,),
-    ).fetchall()
-    all_tables = {row[0] for row in tables_result}
-
-    # Read keys through the adapter, as Dependencies.load does: the catalog differs by backend
-    # Note: Both PyMySQL and psycopg use %s placeholders, so escape % as %%
     schemas_list = adapter.quote_string(database)
+    # Both PyMySQL and psycopg use %s placeholders, so % is written as %%
     like_pattern = "'~%%'"
 
-    # Get all primary key columns for all tables
-    # table -> set of PK columns
+    # table -> primary-key columns
     pk_columns = {}
     for full_name, col in connection.query(adapter.load_primary_keys_sql(schemas_list, like_pattern)):
         _, table = adapter.split_full_table_name(full_name)
         pk_columns.setdefault(table, set()).add(col)
 
-    # Get all FK relationships within and across schemas
-    fk_result = connection.query(adapter.load_foreign_keys_sql(schemas_list, like_pattern), as_dict=True)
-
-    # Build FK map: (table, column) -> (parent_schema, parent_table, parent_column)
+    # (table, column) -> (parent_schema, parent_table, parent_column)
     fk_map = {}
-    for row in fk_result:
-        key = {k.lower(): v for k, v in row.items()}
-        child_schema, child_table = adapter.split_full_table_name(key["referencing_table"])
-        # The adapter query also returns foreign keys that other schemas hold on this one
+    for row in connection.query(adapter.load_foreign_keys_sql(schemas_list, like_pattern), as_dict=True):
+        row = {k.lower(): v for k, v in row.items()}
+        child_schema, child_table = adapter.split_full_table_name(row["referencing_table"])
+        # The query also returns the foreign keys that other schemas hold on this one
         if child_schema == database:
-            ref_schema, ref_table = adapter.split_full_table_name(key["referenced_table"])
-            fk_map[(child_table, key["column_name"])] = (ref_schema, ref_table, key["referenced_column_name"])
+            ref_schema, ref_table = adapter.split_full_table_name(row["referenced_table"])
+            fk_map[(child_table, row["column_name"])] = (ref_schema, ref_table, row["referenced_column_name"])
 
-    # Lineage cache: (table, column) -> lineage string (for this schema)
     lineage_cache = {}
 
     def resolve_lineage(table, col):
-        """Recursively resolve lineage for an attribute."""
+        """Resolve the lineage of one attribute, following foreign keys to its origin."""
         if (table, col) in lineage_cache:
             return lineage_cache[(table, col)]
-
         if (table, col) in fk_map:
-            # FK attribute - get parent's lineage
             parent_schema, parent_table, parent_col = fk_map[(table, col)]
             if parent_schema == database:
-                # Same schema - recurse
                 lineage = resolve_lineage(parent_table, parent_col)
             else:
-                # Cross-schema - query parent's lineage table
                 lineage = get_lineage(connection, parent_schema, parent_table, parent_col)
                 if not lineage:
                     raise DataJointError(
@@ -344,26 +329,67 @@ def rebuild_schema_lineage(connection, database):
                         f"has no lineage. Rebuild lineage for schema `{parent_schema}` first."
                     )
         else:
-            # Native PK attribute - lineage is self
             lineage = f"{database}.{table}.{col}"
-
         lineage_cache[(table, col)] = lineage
         return lineage
 
-    # Resolve lineage for all PK and FK attributes
-    for table in all_tables:
-        table_pk = pk_columns.get(table, set())
-        table_fk_cols = {col for (t, col) in fk_map if t == table}
+    # As at declaration: every primary-key attribute, and every attribute a foreign key brings in,
+    # except the hidden attribute that references a singleton table
+    key_attributes = {(table, col) for table, cols in pk_columns.items() for col in cols}
+    key_attributes |= {(table, col) for table, col in fk_map if not col.startswith("_")}
+    for table, col in key_attributes:
+        resolve_lineage(table, col)
 
-        # Process all attributes that need lineage (PK and FK)
-        for col in table_pk | table_fk_cols:
-            if not col.startswith("_"):
-                resolve_lineage(table, col)
+    return sorted((table, col, lineage) for (table, col), lineage in lineage_cache.items())
 
-    # Replace the existing entries only now that every lineage has resolved
-    connection.query(f"DELETE FROM {lineage_table}")
 
-    # Insert all lineages in one batch
-    if lineage_cache:
-        entries = [(table, col, lineage) for (table, col), lineage in lineage_cache.items()]
-        insert_lineages(connection, database, entries)
+def rebuild_schema_lineage(connection, database):
+    """
+    Rebuild the ~lineage table for all tables in a schema.
+
+    Derives the lineage of every key attribute from the schema's primary and
+    foreign keys (see ``compute_schema_lineage``) and replaces the entries of
+    the ``~lineage`` table with them. Use this to restore lineage after
+    corruption, for schemas that predate the lineage system, or after a
+    schema is renamed.
+
+    Upstream schemas (referenced through cross-schema foreign keys) must
+    have their lineage rebuilt first. If a referenced attribute in another
+    schema has no lineage entry, a DataJointError is raised. The old entries
+    are replaced in one transaction, only after all new entries are derived,
+    so a failed rebuild leaves them unchanged.
+
+    Parameters
+    ----------
+    connection : Connection
+        A DataJoint connection object.
+    database : str
+        The schema/database name.
+
+    Returns
+    -------
+    list[tuple[str, str, str]]
+        The ``(table_name, attribute_name, lineage)`` entries written.
+
+    Raises
+    ------
+    DataJointError
+        If a referenced attribute in another schema has no lineage entry.
+    """
+    # Created before the transaction: on MySQL, CREATE TABLE ends an open transaction
+    ensure_lineage_table(connection, database)
+    entries = compute_schema_lineage(connection, database)
+
+    adapter = connection.adapter
+    lineage_table = f"{adapter.quote_identifier(database)}.{adapter.quote_identifier('~lineage')}"
+
+    def replace():
+        connection.query(f"DELETE FROM {lineage_table}")
+        _write_lineages(connection, database, entries)
+
+    if connection.in_transaction:
+        replace()
+    else:
+        with connection.transaction:
+            replace()
+    return entries
