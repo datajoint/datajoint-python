@@ -203,3 +203,50 @@ def test_pruning_keeps_having_alias(schema_narrow):
     # n stays for HAVING, so its counted column survives pruning inside the group subquery
     assert " as " in sql.lower() and "count(" in sql.lower()
     assert "max(" not in sql.lower()  # m is not used
+
+
+def _keyless_message_table(subject):
+    """A table without a primary key, created by plain SQL, with two distinct rows."""
+    conn = subject.connection
+    quote = conn.adapter.quote_identifier
+    full_table_name = f"{quote(subject.database)}.{quote('message')}"
+    conn.query(f"CREATE TABLE {full_table_name} (msg varchar(16) NOT NULL)")
+    conn.query(f"INSERT INTO {full_table_name} VALUES ('hello'), ('bye')")
+    return dj.FreeTable(conn, full_table_name)
+
+
+@pytest.mark.backend_agnostic
+def test_pruning_keeps_all_columns_of_union_with_keyless_operand(schema_narrow):
+    """
+    A union whose operand is built from a table without a primary key keeps every column
+    in its subquery: UNION removes repeated whole rows, so dropping msg would merge rows.
+    """
+    s = schema_narrow
+    msg = _keyless_message_table(s["Subject"])
+
+    def union():
+        return (s["Subject"] & "subject_id < 3").join(msg, semantic_check=False) + s["NoteB"]
+
+    def counts(expr):
+        return sorted(tuple(r.values()) for r in expr.to_dicts())
+
+    for prune in (True, False):
+        with dj.config.override(prune_subqueries=prune):
+            # subjects 1 and 2 with two messages each, plus subjects 3 and 4 from NoteB
+            counted = dj.U("subject_id").aggr(union(), c="count(*)")
+            assert counts(counted) == [(1, 2), (2, 2), (3, 1), (4, 1)]
+            assert len(union().proj().to_dicts()) == 6
+
+
+@pytest.mark.backend_agnostic
+def test_pruning_keeps_all_columns_of_aggregation_without_group_by(schema_narrow):
+    """
+    An aggregation without GROUP BY keeps every column in its subquery: keeping only a
+    computed column that is not an aggregate would return one row per input row.
+    """
+    s = schema_narrow
+    for prune in (True, False):
+        with dj.config.override(prune_subqueries=prune):
+            expr = (s["Subject"] * dj.U().aggr(s["Session"], n="count(*)", k="1")).proj("k")
+            rows = sorted((r["subject_id"], r["k"]) for r in expr.to_dicts())
+            assert rows == [(i, 1) for i in range(1, 6)]
