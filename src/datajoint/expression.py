@@ -229,6 +229,15 @@ class QueryExpression:
         )
 
     # --------- query operators -----------
+    def _copy_for_projection(self):
+        """
+        Return the copy of self that ``proj()`` modifies when it needs no subquery.
+
+        A shallow copy, which keeps the class: an ``Aggregation`` stays an
+        aggregation. ``Table`` overrides it to return a plain ``QueryExpression``.
+        """
+        return copy.copy(self)
+
     def make_subquery(self):
         """create a new SELECT statement where self is the FROM clause"""
         result = QueryExpression()
@@ -328,13 +337,18 @@ class QueryExpression:
             pass  # all ok
         # If the new condition uses any new attributes, a subquery is required.
         # However, Aggregation's HAVING statement works fine with aliased attributes,
-        # except inside a correlated NOT EXISTS on a kept attribute: MySQL then resolves
-        # the name to the input column, not to the selected ANY_VALUE, and rejects it. The
-        # aggregation is then wrapped and the condition goes in the WHERE clause around it.
+        # except inside a correlated NOT EXISTS on a computed or a kept attribute. MySQL
+        # rejects a reference to an aggregate alias from a subquery in HAVING (error 1247),
+        # and it resolves a kept attribute to the input column, not to the selected
+        # ANY_VALUE, and rejects that too. The aggregation is then wrapped and the
+        # condition goes in the WHERE clause around it.
         need_subquery = (
             isinstance(self, Union)
             or (not isinstance(self, Aggregation) and self.heading.new_attributes)
-            or (isinstance(self, Aggregation) and any(self._is_kept(name) for name in attributes.correlated))
+            or (
+                isinstance(self, Aggregation)
+                and any(name in self.heading.new_attributes or self._is_kept(name) for name in attributes.correlated)
+            )
             or self._top
         )
         if need_subquery:
@@ -589,7 +603,7 @@ class QueryExpression:
         Keyword arguments can be used to rename attributes as in ``name='attr'``, duplicate
         them as in ``name='(attr)'``, or compute new attributes.
 
-        - ``self.proj(...)`` or ``self.proj(Ellipsis)`` -- include all attributes (return self)
+        - ``self.proj(...)`` or ``self.proj(Ellipsis)`` -- include all attributes
         - ``self.proj()`` -- include only primary key
         - ``self.proj('attr1', 'attr2')`` -- include primary key and attributes attr1 and attr2
         - ``self.proj(..., '-attr1', '-attr2')`` -- include all attributes except attr1 and attr2
@@ -611,7 +625,11 @@ class QueryExpression:
         Returns
         -------
         QueryExpression
-            The projected expression.
+            The projected expression. The projection of a table, or of a restriction
+            of one, is a plain query expression, never a table: it has none of the
+            table's methods, such as ``insert``, ``delete`` or ``describe``. To act on
+            rows chosen through a projection, restrict the table and act on that.
+            The projection of an aggregation is still an aggregation.
         """
         adapter = self.connection.adapter if hasattr(self, "connection") and self.connection else None
         named_attributes = {k: translate_attribute(v, adapter)[1] for k, v in named_attributes.items()}
@@ -721,7 +739,7 @@ class QueryExpression:
                 if name in self.heading.names
             )
 
-        result = self.make_subquery() if need_subquery else copy.copy(self)
+        result = self.make_subquery() if need_subquery else self._copy_for_projection()
         result._original_heading = result.original_heading
         result._heading = result.heading.select(
             attributes,

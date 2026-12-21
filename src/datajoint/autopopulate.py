@@ -419,7 +419,8 @@ class AutoPopulate:
 
         **Distributed mode** (``reserve_jobs=True``): Uses job table
         (``~~table_name``) for multi-worker coordination with priority and
-        status tracking.
+        status tracking. Pending jobs are taken only for keys in
+        ``(key_source & restrictions) - target``, as in direct mode.
         """
         if self.connection.in_transaction:
             raise DataJointError("Populate cannot be called during a transaction.")
@@ -558,12 +559,15 @@ class AutoPopulate:
                 self.jobs.refresh(*restrictions, priority=priority, delay=-1)
 
             # Fetch pending jobs ordered by priority (use CURRENT_TIMESTAMP(3) for datetime(3) precision)
-            pending_query = self.jobs.pending & "scheduled_time <= CURRENT_TIMESTAMP(3)"
-            if restrictions:
-                # Restrict to jobs whose keys match the caller's restrictions.
-                # semantic_check=False is required because the jobs table PK has
-                # different lineage than key_source (see jobs.py refresh()).
-                pending_query = pending_query.restrict(self._jobs_to_do(restrictions), semantic_check=False)
+            # Take only jobs whose keys are still to do: in key_source (narrowed by the
+            # caller's restrictions) and not yet in the target. A queued key may have
+            # left key_source or been populated since it was queued; refresh() removes
+            # such jobs. This is one subquery in the fetch, not a check per key.
+            # semantic_check=False is required because the jobs table PK has
+            # different lineage than key_source (see jobs.py refresh()).
+            pending_query = (self.jobs.pending & "scheduled_time <= CURRENT_TIMESTAMP(3)").restrict(
+                self._jobs_to_do(restrictions) - self.proj(), semantic_check=False
+            )
             if priority is not None:
                 pending_query = pending_query & f"priority <= {priority}"
 
