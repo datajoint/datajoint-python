@@ -413,8 +413,7 @@ def test_parts_of_a_singleton_master_reach_its_one_row_by_every_chain(schema_sin
 def test_bounded_expansion_over_a_singleton_master_group(schema_singleton_refs):
     """
     max_steps counts the foreign keys from the seed to a row; the foreign keys
-    between a master and its parts cost no step, even when a part reaches its
-    singleton master by two chains.
+    between a master and its parts cost no step, here for a singleton master.
     """
 
     @schema_singleton_refs

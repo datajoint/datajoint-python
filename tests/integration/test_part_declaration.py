@@ -1458,9 +1458,9 @@ def test_older_part_with_renamed_reference_to_sibling(schema_by_backend, monkeyp
     monkeypatch.setattr(dj.Part, "_declare_check", lambda self, primary_key, fk_attribute_map, foreign_keys=None: None)
     M = _declare_part_with_renamed_reference_to_sibling(schema)
     monkeypatch.undo()
-    M.insert([(1,), (2,)])
-    M.A1.insert([(1, 1), (2, 1)])
-    M.A2.insert([(1, 1), (2, 1)])
+    M.insert([dict(m_id=1), dict(m_id=2)])
+    M.A1.insert([dict(m_id=1, a1=1), dict(m_id=2, a1=1)])
+    M.A2.insert([dict(m_id=1, a2=1), dict(m_id=2, a2=1)])
     M.B.insert([dict(m_id=1, a1=1, b=1, m2=2, x=1)])
     tables = [M, M.A1, M.A2, M.B]
     selected = M & {"m_id": 1} if seed == "master" else M.B & {"b": 1}
