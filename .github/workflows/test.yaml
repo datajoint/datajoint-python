@@ -124,8 +124,8 @@ jobs:
         run: pytest tests/unit -v
 
   # Minimum versions: run the full suite on the oldest supported Python with
-  # every runtime dependency ([project].dependencies; extras are not pinned) at
-  # the minimum pyproject.toml declares, so those minimums stay true.
+  # every runtime dependency, plus the arrow, polars and s3 extras, at the
+  # minimum pyproject.toml declares, so those minimums stay true.
   # minimum_requirements.py also fails the job when a runtime dependency
   # declares no minimum. Uses pip, not pixi, because pixi resolves the newest
   # versions from the lock file.
