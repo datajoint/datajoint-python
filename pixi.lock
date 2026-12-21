@@ -4468,12 +4468,12 @@ packages:
   requires_python: '>=3.8'
 - pypi: ./
   name: datajoint
-  version: 2.3.8.dev3+g8d45348da.d20261205
-  sha256: d27aa4bfad6ac2796baf17f870fffd2b365ca8c452ab9409824a6cdcaa45bdae
+  version: 2.3.8.dev71+g9fd69c8c0.d20261221
+  sha256: 1670fdf59917753112f8d17e1b162896eaaaec895c45f06ec31b811ad907fd41
   requires_dist:
   - deepdiff<9 ; python_full_version >= '3.15'
   - deepdiff>=6.6.0
-  - fsspec>=2023.1.0
+  - fsspec>=2024.5.0
   - networkx>=3.0
   - numpy>=1.23.2
   - packaging>=22.0
@@ -4492,10 +4492,10 @@ packages:
   - pytest ; extra == 'dev'
   - pytest-cov ; extra == 'dev'
   - ruff ; extra == 'dev'
-  - gcsfs>=2023.1.0 ; extra == 'gcs'
+  - gcsfs>=2024.5.0 ; extra == 'gcs'
   - polars>=0.20.0 ; extra == 'polars'
   - psycopg2-binary>=2.9.5 ; extra == 'postgres'
-  - s3fs>=2023.1.0 ; extra == 's3'
+  - s3fs>=2024.5.0 ; extra == 's3'
   - faker ; extra == 'test'
   - ipython ; extra == 'test'
   - matplotlib ; extra == 'test'
@@ -4505,7 +4505,7 @@ packages:
   - pytest ; extra == 'test'
   - pytest-cov ; extra == 'test'
   - requests ; extra == 'test'
-  - s3fs>=2023.1.0 ; extra == 'test'
+  - s3fs>=2024.5.0 ; extra == 'test'
   - testcontainers[mysql,postgres]>=4.0 ; extra == 'test'
   - ipython ; extra == 'viz'
   - matplotlib ; extra == 'viz'

@@ -4,12 +4,11 @@ Store follow-ups (#1713).
 - ``<filepath@>`` with no store named checks, and records, ``stores.filepath_default``
   even when ``stores.default`` names a different store.
 - A folder object in an S3 store downloads with every file under its own name,
-  including keys that contain glob characters, on any supported fsspec version.
+  including keys that contain glob characters.
 """
 
 import time
 
-import fsspec
 import pytest
 
 import datajoint as dj
@@ -85,10 +84,7 @@ def s3_folder(s3_client, stores_config):
     backend.fs.rm(backend._full_path(folder), recursive=True)
 
 
-@pytest.mark.parametrize("fsspec_version", [None, "2023.1.0"], ids=["installed", "old"])
-def test_download_folder_from_s3(s3_folder, tmp_path, monkeypatch, fsspec_version):
-    if fsspec_version:
-        monkeypatch.setattr(fsspec, "__version__", fsspec_version)
+def test_download_folder_from_s3(s3_folder, tmp_path):
     backend, folder = s3_folder
     ref = ObjectRef(path=folder, size=None, hash=None, ext=None, is_dir=True, timestamp=None, _backend=backend)
     dest = tmp_path / "dest"

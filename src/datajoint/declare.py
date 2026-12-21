@@ -477,7 +477,23 @@ def _column(
     )
 
 
-def _check_namesake_lineage(attr, ref, earlier, line):
+def _referenced_table_text(ref_table: str) -> str:
+    """
+    Return the part of a foreign-key reference that names the table, as the user wrote it.
+
+    The leading names and attributes are kept, and a ``()`` or ``.proj(...)`` step and
+    everything after it are dropped: ``"ns.Y.proj(k='ix')"`` gives ``"ns.Y"``. The text
+    names the table in the declaration context, since the reference resolved there.
+    """
+    names = []
+    for step in parse_foreign_key_reference(ref_table.strip()):
+        if step[0] not in ("name", "attr"):
+            break
+        names.append(step[1])
+    return ".".join(names)
+
+
+def _check_namesake_lineage(attr, ref, earlier, line, context, ref_table):
     """
     Refuse a foreign key that brings an attribute already brought by another foreign key
     of the table, when the two have different lineages (#1748).
@@ -486,18 +502,28 @@ def _check_namesake_lineage(attr, ref, earlier, line):
     that both inherit it from ``Subject``, share one column as before. Namesakes with
     different lineages would be merged into one column that pairs unrelated values.
     Nothing is checked when either lineage is unknown (a schema without lineage).
+
+    The error names the table of the earlier foreign key and suggests renaming the
+    attribute in the new one. The rename maps a new name to the referenced table's own
+    attribute name, which differs from ``attr`` when the new foreign key is a projection.
+    The table in the suggestion is named as the context names it, or as ``ref_table``,
+    the reference the user wrote, names it when the context search does not find it.
     """
     from .lineage import get_lineage
+    from .table import lookup_class_name
 
     new = ref.heading[attr].lineage
     earlier_table, earlier_attr = earlier
     database, table_name = ref.connection.adapter.split_full_table_name(earlier_table)
     old = get_lineage(ref.connection, database, table_name, earlier_attr)
     if new and old and new != old:
+        earlier_name = lookup_class_name(earlier_table, context) or earlier_table
+        ref_name = lookup_class_name(ref.support[0], context) or _referenced_table_text(ref_table)
+        original = ref.heading[attr].original_name
         raise DataJointError(
-            f'Foreign key "{line}" brings attribute `{attr}`, which another foreign key of this table '
+            f'Foreign key "{line}" brings attribute `{attr}`, which the foreign key to {earlier_name} '
             f"already brings with a different lineage ({old} vs {new}). The two would share one "
-            f'column and pair unrelated values. Rename one of them, as in "-> Parent.proj(other_{attr}="{attr}")".'
+            f'column and pair unrelated values. Rename one of them, as in "-> {ref_name}.proj(other_{attr}="{original}")".'
         )
 
 
@@ -583,6 +609,8 @@ def compile_foreign_key(
     if (
         not isinstance(ref, QueryExpression)
         or len(ref.restriction)
+        or ref._top is not None
+        or ref._distinct
         or len(ref.support) != 1
         or not isinstance(ref.support[0], str)
     ):
@@ -610,10 +638,15 @@ def compile_foreign_key(
     if is_nullable and primary_key is not None:
         raise DataJointError('Primary dependencies cannot be nullable in line "{line}"'.format(line=line))
 
+    # The parent's schema and table name, from its full table name: ref may be a
+    # projection, which is a query expression, not a table, and has no `database`.
+    # ref.support[0] may carry another backend's quoting.
+    parent_database, parent_table_name = adapter.split_full_table_name(ref.support[0])
+
     # declare new foreign key attributes
     for attr in ref.primary_key:
         if attr in attributes and fk_attribute_map is not None and attr in fk_attribute_map:
-            _check_namesake_lineage(attr, ref, fk_attribute_map[attr], line)
+            _check_namesake_lineage(attr, ref, fk_attribute_map[attr], line, context, result.ref_table)
         if attr not in attributes:
             attributes.append(attr)
             if primary_key is not None:
@@ -625,7 +658,7 @@ def compile_foreign_key(
             # For PostgreSQL enum types, qualify with schema name
             # Enum type names start with "enum_" (generated hash-based names)
             if sql_type.startswith("enum_") and adapter.backend == "postgresql":
-                sql_type = f"{adapter.quote_identifier(ref.database)}.{adapter.quote_identifier(sql_type)}"
+                sql_type = f"{adapter.quote_identifier(parent_database)}.{adapter.quote_identifier(sql_type)}"
             comment = parent_attr.sql_comment
             col_def = adapter.format_column_definition(
                 name=attr,
@@ -650,13 +683,8 @@ def compile_foreign_key(
     fk_cols = ", ".join(adapter.quote_identifier(col) for col in ref.primary_key)
     pk_cols = ", ".join(adapter.quote_identifier(ref.heading[name].original_name) for name in ref.primary_key)
 
-    # Build referenced table name with proper quoting
-    # ref.support[0] may have cached quoting from a different backend
-    # Extract database and table name and rebuild with current adapter
-    parent_full_name = ref.support[0]
-    # Parse as database.table using the adapter's quoting convention
-    parts = adapter.split_full_table_name(parent_full_name)
-    ref_table_name = adapter.make_full_table_name(parts[0], parts[1])
+    # Rebuild the referenced table name with the current adapter's quoting.
+    ref_table_name = adapter.make_full_table_name(parent_database, parent_table_name)
 
     foreign_key_sql.append(
         f"FOREIGN KEY ({fk_cols}) REFERENCES {ref_table_name} ({pk_cols}) ON UPDATE CASCADE ON DELETE RESTRICT"
