@@ -7,14 +7,16 @@ items become orphaned when all database rows referencing them are deleted.
 DataJoint uses two object storage patterns:
 
 Hash-addressed storage
-    Types: ``<hash@>``, ``<blob@>``, ``<attach@>``
+    Types: ``<hash@>``, ``<blob@>``, ``<attach@>``, and custom codecs that
+    store through them
     Path: ``{hash_prefix}/{schema}/{hash}`` (with optional subfolding;
     ``hash_prefix`` defaults to ``_hash``)
     Deduplication: Per-schema (identical data within a schema shares storage)
     Deletion: Requires garbage collection
 
 Schema-addressed storage
-    Types: ``<object@>``, ``<npy@>``
+    Types: ``<object@>``, ``<npy@>``, custom ``SchemaCodec`` subclasses, and
+    custom codecs that store through them
     Path: ``{schema_prefix}/{schema}/{table}/{pk}/...`` (``schema_prefix``
     defaults to ``_schema``; pre-2.3.1 stores hold root-level ``{schema}/...`` paths)
     Deduplication: None (each entity has unique path)
@@ -34,7 +36,31 @@ Both sections embed the schema name in every path, so garbage collection is
 **per-schema**: each schema is scanned against its own subtree only. Orphan
 detection is therefore confined to the collector's schemas — any subset of the
 schemas sharing a store may be collected safely, and GC never touches another
-schema's objects or user-managed content elsewhere in the store.
+schema's objects or user-managed content elsewhere in the store. The root-level
+layout, below, is the exception.
+
+Root-level layout (``schema_prefix=""``). Files migrated from DataJoint 0.14
+stay where 0.14 stored them, ``{database}/...``, which is then inside the schema
+section, and ``<filepath@>`` files may lie there too. In this layout only, GC
+keeps these files:
+
+- a file that a hash reference (such as a migrated ``<blob@>`` or ``<attach@>``
+  value) or a ``<filepath@>`` reference points to counts as referenced;
+- a file named as 0.14 named blobs and attachments (32 hex digits, optionally
+  followed by ``.`` and a name) is never an orphan;
+- a file directly under ``{schema}/``, with no subfolder, is never an orphan.
+  2.x schema-addressed paths are ``{schema}/{table}/...``, so such a file is a
+  0.14 file stored without subfolding or a blob that 0.14 had migrated from 0.11;
+- the section of a schema that still has 0.14 ``~external_*`` tracking tables is
+  not listed at all, and the schema is reported under ``skipped_schemas``.
+
+GC reads references only from the schemas it collects, in the store it
+collects. A file in a subfolder of ``{schema}/`` that is not named as 0.14
+named its files, and that only rows of other schemas reference (for example a
+``<filepath@>`` file referenced from another schema), is still listed as an
+orphan. Pass every schema whose rows reference files in the store, such as a
+copy migrated with ``legacy_database``, to the same collector, and preview
+with ``dry_run=True`` before deleting.
 
 See Also
 --------
@@ -44,6 +70,7 @@ datajoint.builtin_codecs : Codec implementations for object storage types.
 from __future__ import annotations
 
 import logging
+import posixpath
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -57,6 +84,34 @@ logger = logging.getLogger(__name__.split(".")[0])
 
 # Base32 content-hash filename: 26 lowercase alphanumeric chars.
 _BASE32_HASH = re.compile(r"^[a-z2-7]{26}$")
+
+# DataJoint 0.14 named an in-store blob by the hex MD5 digest of its contents,
+# and an attachment by that digest, a dot, and the attachment's name, under
+# ``{database}/``. These files can sit inside the root-level schema section.
+_LEGACY_014_NAME = re.compile(r"^[0-9a-f]{32}(\..+)?$")
+
+
+def _kept_in_root_level_layout(path: str) -> bool:
+    """
+    Return True for a root-level schema-section file that GC never treats as an orphan.
+
+    That is a file named as 0.14 named its blobs and attachments, or a file
+    directly under ``{schema}/`` (``{schema}/{name}``). 2.x schema-addressed
+    paths are ``{schema}/{table}/...``, so a file with no subfolder is a 0.14
+    file stored without subfolding, or a blob that 0.14 had migrated from 0.11.
+    """
+    return path.count("/") == 1 or bool(_LEGACY_014_NAME.match(path.rsplit("/", 1)[-1]))
+
+
+def _normalized(paths: set[str]) -> set[str]:
+    """
+    Return reference paths in the form the store listing uses.
+
+    A ``<filepath@>`` value is stored as written, so it may hold ``./``, ``//``
+    or backslashes (``./{schema}/sub/a.txt``) and still read. The store listing
+    returns clean relative paths (``{schema}/sub/a.txt``).
+    """
+    return {posixpath.normpath(p.replace("\\", "/")).lstrip("/") for p in paths}
 
 
 def _is_covered(path: str, referenced: set[str]) -> bool:
@@ -101,7 +156,11 @@ class GarbageCollector:
         The schemas to collect. At least one is required. Every managed path
         embeds its schema, so collection is per-schema and confined to these
         schemas: objects of any other schema sharing the store are never listed
-        and never at risk — pass any subset safely.
+        and never at risk — pass any subset safely. The root-level layout
+        (``schema_prefix=""``) is the exception: there a file in a subfolder of
+        ``{schema}/`` that only other schemas reference is listed as an orphan,
+        so pass every schema that references files in the store (see the
+        module docstring).
     store : str, optional
         Store name (None = the default store), keyword-only.
     config : Config, optional
@@ -127,9 +186,11 @@ class GarbageCollector:
         spec = self.config.get_store_spec(store)
         self._hash_prefix = spec["hash_prefix"].strip("/")  # settings applies the "_hash" default
         self._schema_prefix = spec["schema_prefix"].strip("/")  # ... "_schema" default
-        # Per-collect() scan errors (walk failures in list_*_paths). Non-empty
-        # blocks destructive deletion in collect(dry_run=False). Reset at the
-        # start of each collect() call.
+        # Per-collect() scan errors: schemas, tables or attributes whose
+        # references could not be read (_references) and walk failures in
+        # list_*_paths.
+        # Non-empty blocks destructive deletion in collect(dry_run=False).
+        # Reset at the start of each collect() call.
         self._scan_errors: list[str] = []
 
     # ------------------------------------------------------------------ #
@@ -140,10 +201,17 @@ class GarbageCollector:
         Full relative store paths of hash-addressed objects referenced by live
         rows across this collector's schemas.
 
-        Reads columns classified by ``Heading.hash_objects`` (``<hash@>``, and
-        external ``<blob@>``/``<attach@>``). Paths are taken verbatim from each
+        Reads columns classified by ``Heading.hash_objects``: ``<hash@>``,
+        external ``<blob@>``/``<attach@>``, and any codec that stores through
+        them, recognized by codec chain. Paths are taken verbatim from each
         row's metadata (independent of the store's current prefixes) and
         filtered to this collector's store.
+
+        A schema, table or attribute that fails to scan is logged and recorded
+        in the collector's scan errors rather than silently skipped; its
+        references are missing from the returned set. The errors stay recorded
+        until the next ``collect()``, whose report lists them under
+        ``scan_errors`` (use ``collect(dry_run=True)`` to check a scan).
         """
         return self._references("hash_objects", verbose)
 
@@ -152,23 +220,66 @@ class GarbageCollector:
         Full relative store paths of schema-addressed objects referenced by live
         rows across this collector's schemas.
 
-        Reads columns classified by ``Heading.schema_objects`` — any
-        ``SchemaCodec`` (``<object@>``, ``<npy@>``, custom subclasses,
+        Reads columns classified by ``Heading.schema_objects`` — a codec chain
+        with any ``SchemaCodec`` (``<object@>``, ``<npy@>``, custom subclasses,
         recognized by type per #1469). For a directory-valued object the
         recorded path is the directory prefix, not its individual files.
+
+        Scan failures are handled as in :meth:`hash_references`: recorded in
+        the collector's scan errors rather than silently skipped, with the
+        affected references missing from the returned set.
         """
         return self._references("schema_objects", verbose)
 
+    def filepath_references(self, verbose: bool = False) -> set[str]:
+        """
+        Store paths that ``<filepath@>`` columns of live rows across this
+        collector's schemas point to, filtered to this collector's store.
+
+        GC reads these references only in the root-level layout
+        (``schema_prefix=""``), where a ``<filepath@>`` file may lie inside a
+        schema section. There GC does not delete a ``<filepath@>`` file it reads
+        a reference to; a file that only schemas outside this collector
+        reference is listed as an orphan (see the module docstring). Outside
+        that layout, ``<filepath@>`` files lie outside the scanned sections.
+        """
+        return self._references("filepath_objects", verbose)
+
+    @staticmethod
+    def _attribute_names(heading, heading_attr: str) -> list[str]:
+        if heading_attr == "filepath_objects":
+            return [k for k, v in heading.attributes.items() if getattr(v.codec, "name", "") == "filepath"]
+        # Classification lives on the heading — one source of truth.
+        return getattr(heading, heading_attr)
+
     def _references(self, heading_attr: str, verbose: bool) -> set[str]:
+        """
+        Collect the referenced paths of every column classified by
+        ``heading_attr``. A failure to list a schema's tables or to read a
+        table or attribute leaves the set partial, so it is recorded in
+        ``_scan_errors`` (which blocks deletion in collect) rather than only
+        logged. Called outside collect(), errors accumulate until the next
+        collect() resets them.
+        """
+        label = {
+            "hash_objects": "hash_references",
+            "filepath_objects": "filepath_references",
+        }.get(heading_attr, "schema_references")
         referenced: set[str] = set()
         for schema in self.schemas:
             if verbose:
                 logger.info(f"Scanning schema {schema.database} for {heading_attr}")
-            for table_name in schema.list_tables():
+            try:
+                table_names = schema.list_tables()
+            except Exception as e:
+                # Fail closed but keep scanning, so a dry run still reports.
+                logger.warning(f"Error listing tables of {schema.database}: {e}")
+                self._scan_errors.append(f"{label}({schema.database}): {e}")
+                continue
+            for table_name in table_names:
                 try:
                     table = schema.get_table(table_name)
-                    # Classification lives on the heading — one source of truth.
-                    for attr_name in getattr(table.heading, heading_attr):
+                    for attr_name in self._attribute_names(table.heading, heading_attr):
                         attr = table.heading.attributes[attr_name]
                         if verbose:
                             logger.info(f"  Scanning {table_name}.{attr_name}")
@@ -184,8 +295,10 @@ class GarbageCollector:
                                         referenced.add(path)
                         except Exception as e:
                             logger.warning(f"Error scanning {table_name}.{attr_name}: {e}")
+                            self._scan_errors.append(f"{label}({schema.database}.{table_name}.{attr_name}): {e}")
                 except Exception as e:
                     logger.warning(f"Error accessing table {table_name}: {e}")
+                    self._scan_errors.append(f"{label}({schema.database}.{table_name}): {e}")
         return referenced
 
     # ------------------------------------------------------------------ #
@@ -249,7 +362,9 @@ class GarbageCollector:
         datajoint/datajoint-python#1487). Such a store should set
         ``schema_prefix=""`` so writes and this walk use the root-level layout
         consistently; otherwise those objects remain readable but outside the
-        scanned section.
+        scanned section. In that layout the section ``{schema}/`` can also hold
+        files migrated from DataJoint 0.14 and ``<filepath@>`` files;
+        :meth:`collect` keeps the ones the module docstring lists.
 
         Returns a dict mapping each object file's relative path to size.
         """
@@ -276,6 +391,18 @@ class GarbageCollector:
             logger.warning(f"Error listing stored schemas: {e}")
             self._scan_errors.append(f"list_schema_paths({schema_name}): {e}")
         return stored
+
+    @staticmethod
+    def _has_legacy_tracking_tables(schema: "Schema") -> bool:
+        """Return True if the schema has DataJoint 0.14 ``~external_<store>`` tracking tables."""
+        if schema.connection.adapter.backend != "mysql":
+            return False  # DataJoint 0.14 ran on MySQL only
+        return bool(
+            schema.connection.query(
+                "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s AND TABLE_NAME LIKE %s",
+                args=(schema.database, "~external\\_%"),
+            ).fetchone()[0]
+        )
 
     # ------------------------------------------------------------------ #
     # Deletion
@@ -339,25 +466,65 @@ class GarbageCollector:
           / schema_paths_orphaned_bytes
         - orphaned_schema_paths: orphaned schema files as full relative store paths
         - hash_paths_deleted / schema_paths_deleted / deleted / bytes_freed (0 when
-          dry_run) / errors / dry_run
+          dry_run) / errors (deletion failures) / dry_run
+        - scan_errors: ``"<method>(<scope>): <exception>"`` for each schema,
+          table or attribute whose references could not be read and each store
+          listing that failed; empty on a clean scan
+        - skipped_schemas: schemas whose root-level section was not listed
+          because they still have DataJoint 0.14 tracking tables
+
+        In the root-level layout (``schema_prefix=""``), files migrated from
+        DataJoint 0.14 and ``<filepath@>`` files can lie in a schema section;
+        the module docstring lists the files GC keeps there and the case it
+        does not cover. Preview with ``dry_run=True`` before deleting.
+
+        Raises
+        ------
+        DataJointError
+            With ``dry_run=False``, when any scan error occurred. A partial scan
+            could classify live files as orphaned, so nothing is deleted.
         """
-        self._scan_errors = []  # reset per-call; populated by list_*_paths below
-        # References can be gathered across all schemas at once: because paths
-        # embed the schema, a file under schema X is only ever covered by an X
-        # reference, so combined coverage equals per-schema coverage.
+        self._scan_errors = []  # reset per-call; populated by _references and list_*_paths
+        # References are gathered across all schemas at once, so a file that any
+        # collected schema references is kept. 2.x paths embed their schema, so
+        # for them combined coverage equals per-schema coverage.
         hash_paths_referenced = self.hash_references(verbose=verbose)
         schema_paths_referenced = self.schema_references(verbose=verbose)
+        root_level = not self._schema_prefix
+        filepath_paths_referenced = self.filepath_references(verbose=verbose) if root_level else set()
 
         hash_paths_stored: dict[str, int] = {}
         schema_paths_stored: dict[str, int] = {}
+        skipped_schemas: list[str] = []
         for schema in self.schemas:
             hash_paths_stored.update(self.list_hash_paths(schema.database))
+            if root_level and self._has_legacy_tracking_tables(schema):
+                # Root-level layout: {schema}/ is also where DataJoint 0.14 kept
+                # this schema's files. Their references are in 0.14 tables that
+                # GC does not read, so the section is not listed at all.
+                logger.warning(
+                    f"Not listing {schema.database}/ in store {self.store or 'default'}: the schema has "
+                    f"DataJoint 0.14 tracking tables (~external_*), and its 0.14 files share this folder."
+                )
+                skipped_schemas.append(schema.database)
+                continue
             schema_paths_stored.update(self.list_schema_paths(schema.database))
 
         orphaned_hash_paths = sorted(set(hash_paths_stored.keys()) - hash_paths_referenced)
         # Coverage, not exact set difference: a referenced path may be a
         # directory-valued object (many files + a manifest sidecar).
-        orphaned_schema_paths = sorted(p for p in schema_paths_stored if not _is_covered(p, schema_paths_referenced))
+        if root_level:
+            # The schema section is {schema}/, where DataJoint 0.14 stored its
+            # files and where <filepath@> files may lie. Hash and filepath
+            # references count too, and files named as 0.14 named them, or
+            # directly under {schema}/, are never orphans. A <filepath@> value
+            # is stored as written, so references are normalized before matching.
+            covering = _normalized(schema_paths_referenced | hash_paths_referenced | filepath_paths_referenced)
+            orphaned_schema_paths = sorted(
+                p for p in schema_paths_stored if not _is_covered(p, covering) and not _kept_in_root_level_layout(p)
+            )
+        else:
+            orphaned_schema_paths = sorted(p for p in schema_paths_stored if not _is_covered(p, schema_paths_referenced))
 
         hash_paths_deleted = 0
         schema_paths_deleted = 0
@@ -368,7 +535,7 @@ class GarbageCollector:
             if self._scan_errors:
                 raise DataJointError(
                     f"Refusing to delete: {len(self._scan_errors)} scan error(s) — "
-                    f"partial listing risks classifying live files as orphaned. "
+                    f"partial scan risks classifying live files as orphaned. "
                     f"Errors: {self._scan_errors}"
                 )
             # The size maps from the scan above are reused for the byte tally —
@@ -415,5 +582,6 @@ class GarbageCollector:
             "bytes_freed": bytes_freed,
             "errors": errors,
             "scan_errors": list(self._scan_errors),
+            "skipped_schemas": skipped_schemas,
             "dry_run": dry_run,
         }

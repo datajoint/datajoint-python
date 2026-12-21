@@ -7,8 +7,154 @@ to support multiple database backends (MySQL, PostgreSQL, etc.) in DataJoint.
 
 from __future__ import annotations
 
+import hashlib
+import re
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, NamedTuple
+
+from ..errors import DataJointError
+
+# Parts of a JSON path type annotation (``attr.path:type``). The annotation has
+# already passed ``condition._JSON_TYPE_PATTERN``; this only splits it.
+_JSON_TYPE_PARTS = re.compile(
+    r"\s*(?P<name>(?:un)?signed(?:\s+int(?:eger)?)?|double(?:\s+precision)?|char(?:acter)?(?:\s+varying)?|[a-z]+\d?)"
+    r"(?:\s*\((?P<args>\s*\d+\s*(?:,\s*\d+\s*)?)\))?"
+    r"(?:\s+(?P<zone>with|without)\s+time\s+zone)?"
+    r"(?:\s+(?:character\s+set|charset)\s+(?P<charset>\w+))?"
+    r"(?:\s+collate\s+(?P<collate>\w+))?\s*",
+    re.IGNORECASE,
+)
+
+# Type names accepted in a JSON path annotation, grouped by the kind of value they name.
+# Each adapter maps every name onto its own types, or rejects it with a DataJointError.
+JSON_INTEGER_TYPES = frozenset(
+    "signed, signed int, signed integer, unsigned, unsigned int, unsigned integer, "
+    "int, int2, int4, int8, integer, tinyint, smallint, mediumint, bigint, year".split(", ")
+)
+JSON_FLOAT_TYPES = frozenset("real, float, float4, float8, double, double precision".split(", "))
+JSON_DECIMAL_TYPES = frozenset(("decimal", "numeric", "dec"))
+JSON_BOOLEAN_TYPES = frozenset(("bool", "boolean"))
+JSON_STRING_TYPES = frozenset("char, character, nchar, varchar, char varying, character varying, text".split(", "))
+JSON_BINARY_TYPES = frozenset(("binary", "varbinary", "bytea"))
+JSON_JSON_TYPES = frozenset(("json", "jsonb"))
+JSON_TIME_TYPES = frozenset(("date", "time", "timetz", "datetime", "timestamp", "timestamptz", "interval"))
+JSON_OTHER_TYPES = frozenset(("bit", "uuid"))
+_JSON_TYPE_NAMES = (
+    JSON_INTEGER_TYPES
+    | JSON_FLOAT_TYPES
+    | JSON_DECIMAL_TYPES
+    | JSON_BOOLEAN_TYPES
+    | JSON_STRING_TYPES
+    | JSON_BINARY_TYPES
+    | JSON_JSON_TYPES
+    | JSON_TIME_TYPES
+    | JSON_OTHER_TYPES
+)
+
+# How many arguments a type takes: precision and scale for a decimal; a length, a float
+# precision, or fractional seconds; or an integer display width, which is dropped.
+# Every other type takes none.
+_JSON_TYPE_MAX_ARGS = {
+    **dict.fromkeys(JSON_DECIMAL_TYPES, 2),
+    **dict.fromkeys(
+        JSON_INTEGER_TYPES
+        | JSON_STRING_TYPES
+        | {"float", "binary", "varbinary", "bit", "time", "timetz", "datetime", "timestamp", "timestamptz", "interval"},
+        1,
+    ),
+}
+
+# Annotations that work on every backend, for error messages
+JSON_PORTABLE_TYPES = (
+    "signed, unsigned, int, integer, smallint, bigint, decimal(p,s), numeric(p,s), real, float, float(p), "
+    "double, bool, boolean, char(n), varchar(n), text, date, time, datetime, timestamp, json"
+)
+
+
+class JsonType(NamedTuple):
+    """A JSON path type annotation split into its parts (see ``parse_json_type``)."""
+
+    name: str  # lower case with single spaces, e.g. 'int', 'double precision'
+    args: str  # '' or the argument list as written, e.g. '(10, 2)'
+    zone: str | None  # 'with' or 'without' (time zone), or None
+    charset: str | None
+    collate: str | None
+
+    @property
+    def single_precision(self) -> bool:
+        """
+        Whether a floating-point type is single precision.
+
+        As in PostgreSQL, ``real``, ``float4`` and ``float(p)`` with ``p`` up to 24 are
+        single precision; ``float``, ``float8``, ``double``, ``double precision`` and
+        ``float(p)`` with ``p`` from 25 to 53 are double precision.
+        """
+        return self.name in ("real", "float4") or (self.name == "float" and bool(self.args) and int(self.args[1:-1]) <= 24)
+
+
+def parse_json_type(annotation: str) -> JsonType:
+    """
+    Split a JSON path type annotation into its parts.
+
+    Parameters
+    ----------
+    annotation : str
+        Type annotation from an ``attr.path:type`` key, e.g. ``'decimal(10, 2)'``.
+
+    Returns
+    -------
+    JsonType
+        Name, arguments, time zone qualifier, character set, and collation.
+
+    Raises
+    ------
+    DataJointError
+        If the annotation is not a known type name, gives a type more arguments than
+        it takes (e.g. ``float(10,2)``), gives ``float`` a precision outside 1 to 53,
+        or combines a qualifier with a type that does not take it (e.g. ``int with
+        time zone``).
+    """
+    match = _JSON_TYPE_PARTS.fullmatch(annotation)
+    name = " ".join(match["name"].lower().split()) if match else None
+    if match is None or name not in _JSON_TYPE_NAMES:
+        raise DataJointError(f"Unsupported JSON path type `{annotation}`. Portable types: {JSON_PORTABLE_TYPES}.")
+    max_args = _JSON_TYPE_MAX_ARGS.get(name, 0)
+    if match["args"] and match["args"].count(",") + 1 > max_args:
+        raise DataJointError(
+            f"JSON path type `{annotation}`: {name} takes "
+            + ("no arguments." if max_args == 0 else "one argument. Only decimal and numeric take precision and scale.")
+        )
+    if name == "float" and match["args"] and not 1 <= int(match["args"]) <= 53:
+        # MySQL would take float(0) and PostgreSQL would not; neither takes more than 53
+        raise DataJointError(f"JSON path type `{annotation}`: float takes a precision from 1 to 53.")
+    if match["zone"] and name not in ("time", "datetime", "timestamp"):
+        raise DataJointError(f"JSON path type `{annotation}`: only time and timestamp types take a time zone qualifier.")
+    if (match["charset"] or match["collate"]) and name not in JSON_STRING_TYPES:
+        raise DataJointError(f"JSON path type `{annotation}`: only string types take a character set or collation.")
+    args = f"({match['args']})" if match["args"] else ""
+    return JsonType(name, args, match["zone"] and match["zone"].lower(), match["charset"], match["collate"])
+
+
+# Keys accepted in a ``use_tls`` dict, for every backend (PyMySQL ``ssl`` names)
+TLS_KEYS = ("ca", "capath", "cert", "key", "password", "cipher", "check_hostname", "verify_mode")
+
+
+def check_tls_keys(use_tls: dict) -> None:
+    """
+    Raise if a ``use_tls`` dict has a key that DataJoint does not know.
+
+    A misspelled key (for example ``ssl_ca`` for ``ca``) would otherwise be
+    ignored, and the connection would run without the intended certificate
+    check.
+
+    Raises
+    ------
+    DataJointError
+        If ``use_tls`` has a key not in :data:`TLS_KEYS`.
+    """
+    unknown = sorted(repr(k) for k in use_tls if k not in TLS_KEYS)
+    if unknown:
+        raise DataJointError(f"Unknown use_tls key(s): {', '.join(unknown)}. Accepted keys: {', '.join(TLS_KEYS)}.")
 
 
 class DatabaseAdapter(ABC):
@@ -206,6 +352,27 @@ class DatabaseAdapter(ABC):
             Quoted string literal with proper escaping.
         """
         ...
+
+    def quote_comment(self, comment: str) -> str:
+        """
+        Quote a table or column comment as a string literal for this backend.
+
+        The comment is stored exactly as given: quotes and backslashes in it are
+        part of the comment and cannot end the literal. One exception: on MySQL
+        with NO_BACKSLASH_ESCAPES set, each backslash is stored doubled (see
+        ``MySQLAdapter.quote_comment``).
+
+        Parameters
+        ----------
+        comment : str
+            Comment text as declared, including any ``:type:`` marker.
+
+        Returns
+        -------
+        str
+            Quoted string literal.
+        """
+        return self.quote_string(comment)
 
     @abstractmethod
     def get_master_table_name(self, part_table: str) -> str | None:
@@ -438,6 +605,46 @@ class DatabaseAdapter(ABC):
         ...
 
     @abstractmethod
+    def alter_table_ddl(
+        self,
+        full_table_name: str,
+        drop: list[str],
+        changes: list[dict[str, Any]],
+        table_comment: str | None = None,
+    ) -> list[str]:
+        """
+        Generate the statements that apply ``Table.alter()`` changes.
+
+        Parameters
+        ----------
+        full_table_name : str
+            Quoted name of the table.
+        drop : list[str]
+            Names of the attributes to drop.
+        changes : list[dict]
+            Attributes to add or change, in declaration order. Each has keys
+            ``new`` and ``old`` (the parts of the column after and before the
+            change, ``old`` None for an added column), ``renamed_from`` (the
+            name in a rename marker, or None) and ``after`` (the attribute to
+            place it after, or None). The parts are dicts with keys ``name``,
+            ``type``, ``nullable``, ``default`` (an SQL expression or None),
+            ``comment`` and ``sql`` (the compiled column declaration).
+        table_comment : str, optional
+            The new table comment, or None when it is unchanged.
+
+        Returns
+        -------
+        list[str]
+            Statements to run in order; empty when there is nothing to change.
+
+        Raises
+        ------
+        DataJointError
+            If the backend cannot convert an attribute to its new type.
+        """
+        ...
+
+    @abstractmethod
     def add_comment_sql(
         self,
         object_type: str,
@@ -653,6 +860,22 @@ class DatabaseAdapter(ABC):
         return True  # Default for MySQL, override in PostgreSQL
 
     @property
+    def supports_transactional_ddl(self) -> bool:
+        """
+        Whether DDL statements can run inside a transaction and roll back.
+
+        MySQL commits implicitly before and after each DDL statement.
+        PostgreSQL runs DDL inside transactions, so a change made of several
+        statements can be applied completely or not at all.
+
+        Returns
+        -------
+        bool
+            False for MySQL, True for PostgreSQL.
+        """
+        return False  # Default for MySQL, override in PostgreSQL
+
+    @property
     def auto_indexes_foreign_keys(self) -> bool:
         """
         Whether this backend implicitly indexes a foreign key's referencing
@@ -683,7 +906,8 @@ class DatabaseAdapter(ABC):
         full_table_name : str
             Fully qualified table name (with quotes).
         columns : list[str]
-            Column names to index (unquoted).
+            Column names to index (unquoted), or parenthesized expressions
+            such as a JSON path, which are emitted as they are.
         unique : bool, optional
             If True, create a unique index.
         index_name : str, optional
@@ -694,13 +918,21 @@ class DatabaseAdapter(ABC):
         str
             CREATE INDEX SQL statement.
         """
-        quoted_cols = ", ".join(self.quote_identifier(col) for col in columns)
+        quoted_cols = ", ".join(col if col.startswith("(") else self.quote_identifier(col) for col in columns)
         # Generate index name from table and columns if not provided
         if index_name is None:
             # Extract table name from full_table_name for index naming
             _, table_part = self.split_full_table_name(full_table_name)
             col_part = "_".join(columns)[:30]  # Truncate for long column lists
-            index_name = f"idx_{table_part}_{col_part}"
+            if any(col.startswith("(") for col in columns):
+                # Expressions are not valid in an identifier: keep the word
+                # characters and add a hash so distinct expressions get distinct names.
+                # Cut before adding the hash, so it survives the 63-character limit.
+                digest = hashlib.md5("_".join(columns).encode()).hexdigest()[:8]
+                col_part = re.sub(r"\W+", "_", col_part).strip("_")
+                index_name = f"idx_{table_part}_{col_part}"[:54] + "_" + digest
+            else:
+                index_name = f"idx_{table_part}_{col_part}"[:63]
         unique_clause = "UNIQUE " if unique else ""
         return f"CREATE {unique_clause}INDEX {self.quote_identifier(index_name)} ON {full_table_name} ({quoted_cols})"
 
@@ -1005,7 +1237,10 @@ class DatabaseAdapter(ABC):
         Returns
         -------
         str
-            SQL query to get index definitions.
+            SQL query that returns one row per column of each secondary index
+            (the primary key left out), with the columns ``index_name``,
+            ``column_name`` (NULL for an expression), ``non_unique`` (0 or 1)
+            and ``seq_in_index`` (1-based). ``Heading`` reads these names.
         """
         ...
 
@@ -1160,17 +1395,60 @@ class DatabaseAdapter(ABC):
         path : str
             JSON path (e.g., 'field' or 'nested.field').
         return_type : str, optional
-            Return type specification (MySQL-specific).
+            Type to cast the extracted value to: a MySQL ``JSON_VALUE ... RETURNING``
+            spelling (``signed``, ``unsigned``, ``decimal(p,s)``, ``char(n)``,
+            ``double``, ``datetime``, ...) or a PostgreSQL spelling (``int``,
+            ``integer``, ``bigint``, ``numeric(p,s)``, ``varchar(n)``, ``text``,
+            ``boolean``, ``timestamp``, ...). Each backend maps the name onto its
+            own type (see ``parse_json_type`` for the accepted names).
 
         Returns
         -------
         str
             Database-specific JSON extraction SQL expression.
 
+        Raises
+        ------
+        DataJointError
+            If the backend has no equivalent of the type (e.g. ``uuid`` on MySQL).
+
         Examples
         --------
         MySQL: json_value(`column`, _utf8mb4'$.path' returning type)
         PostgreSQL: jsonb_extract_path_text("column", 'path_part1', 'path_part2')
+        """
+        ...
+
+    @abstractmethod
+    def json_path_equals(self, column: str, path: str, value: str) -> str:
+        """
+        Generate a condition comparing the JSON value at a path with a JSON literal.
+
+        The comparison is between JSON values, not text: numbers compare
+        numerically (``64`` equals ``64.0``), booleans match only JSON booleans,
+        and a value of another JSON type (e.g. a string) is simply unequal.
+        PostgreSQL compares numbers exactly. MySQL holds a JSON integer outside
+        the range -2**63 to 2**64 - 1, and any number with a fraction or an
+        exponent, as a 64-bit float, and compares the rounded values.
+
+        Parameters
+        ----------
+        column : str
+            Column name containing JSON data.
+        path : str
+            JSON path (e.g., 'field' or 'nested.field').
+        value : str
+            JSON literal (e.g., '64', '2.5', 'true').
+
+        Returns
+        -------
+        str
+            Database-specific SQL condition.
+
+        Examples
+        --------
+        MySQL: json_extract(`column`, _utf8mb4'$.path') = cast('64' as json)
+        PostgreSQL: jsonb_extract_path("column", 'path') = '64'::jsonb
         """
         ...
 
@@ -1229,7 +1507,7 @@ class DatabaseAdapter(ABC):
         default : str | None, optional
             Default value expression (e.g., 'NULL', '"value"', 'CURRENT_TIMESTAMP').
         comment : str | None, optional
-            Column comment.
+            Column comment as declared; quoted with ``quote_comment``.
 
         Returns
         -------
@@ -1251,7 +1529,7 @@ class DatabaseAdapter(ABC):
         Parameters
         ----------
         comment : str | None, optional
-            Table-level comment.
+            Table-level comment as declared; quoted with ``quote_comment``.
 
         Returns
         -------
@@ -1275,7 +1553,7 @@ class DatabaseAdapter(ABC):
         full_table_name : str
             Fully qualified table name (quoted).
         comment : str
-            Table comment.
+            Table comment as declared; quoted with ``quote_comment``.
 
         Returns
         -------
@@ -1301,7 +1579,7 @@ class DatabaseAdapter(ABC):
         column_name : str
             Column name (unquoted).
         comment : str
-            Column comment.
+            Column comment as declared; quoted with ``quote_comment``.
 
         Returns
         -------

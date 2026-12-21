@@ -114,10 +114,10 @@ def mysql_container():
     from testcontainers.mysql import MySqlContainer
 
     container = MySqlContainer(
-        # Default: the datajoint image (SSL configured, for TLS tests under
-        # external containers). CI overrides via DJ_TEST_MYSQL_IMAGE to exercise
-        # multiple supported server versions (e.g. the 8.4 LTS line). See #1497.
-        image=os.environ.get("DJ_TEST_MYSQL_IMAGE", "datajoint/mysql:8.0"),
+        # Default: the official MySQL 8.4 LTS image, which generates its own TLS
+        # certificates on first start. CI overrides via DJ_TEST_MYSQL_IMAGE to
+        # exercise every supported server version (8.0 and 8.4). See #1497.
+        image=os.environ.get("DJ_TEST_MYSQL_IMAGE", "mysql:8.4"),
         username="root",
         password="password",
         dbname="test",
@@ -146,7 +146,9 @@ def postgres_container():
     from testcontainers.postgres import PostgresContainer
 
     container = PostgresContainer(
-        image="postgres:15",
+        # PostgreSQL 16 is the oldest supported version (ANY_VALUE, #1809).
+        # CI overrides via DJ_TEST_POSTGRES_IMAGE to test the newest major too.
+        image=os.environ.get("DJ_TEST_POSTGRES_IMAGE", "postgres:16"),
         username="postgres",
         password="password",
         dbname="test",

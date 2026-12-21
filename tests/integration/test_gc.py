@@ -63,6 +63,62 @@ class GcCustomCodecTest(dj.Manual):
     """
 
 
+class GcHashChainCodec(dj.Codec):
+    """A custom codec that stores through ``<hash@>`` (#1700)."""
+
+    name = "gc_hashchain"
+
+    def get_dtype(self, is_store):
+        return "<hash>"
+
+    def encode(self, value, *, key=None, context=None, store_name=None):
+        return value.encode()
+
+    def decode(self, stored, *, key=None, context=None):
+        return stored.decode()
+
+
+class GcBlobChainCodec(dj.Codec):
+    """A custom codec that stores through ``<blob@>`` (#1700)."""
+
+    name = "gc_blobchain"
+
+    def get_dtype(self, is_store):
+        return "<blob>"
+
+    def encode(self, value, *, key=None, context=None, store_name=None):
+        return value
+
+    def decode(self, stored, *, key=None, context=None):
+        return stored
+
+
+class GcNpyChainCodec(dj.Codec):
+    """A custom codec that stores through ``<npy@>``, a schema-addressed codec."""
+
+    name = "gc_npychain"
+
+    def get_dtype(self, is_store):
+        return "<npy>"
+
+    def encode(self, value, *, key=None, context=None, store_name=None):
+        return np.asarray(value)
+
+    def decode(self, stored, *, key=None, context=None):
+        return stored
+
+
+class GcChainNote(dj.Manual):
+    definition = """
+    note_id : int32
+    ---
+    text : <gc_hashchain@>
+    obj : <gc_blobchain@>
+    ref : <blob@>
+    waveform : <gc_npychain@>
+    """
+
+
 def _make_attr(**overrides):
     """Build a real heading.Attribute with defaults, overriding named fields."""
     from datajoint.heading import Attribute, default_attribute_properties
@@ -401,6 +457,68 @@ class TestScanWithLiveData:
         stored_after = set(collector.list_schema_paths(schema_custom.database))
         assert live_path in stored_after, f"collect() deleted the live custom-codec file {live_path} (#1469)"
         assert not (deleted_paths & stored_after), f"deleted row's orphan not reclaimed: {deleted_paths & stored_after}"
+
+
+def _metadata_paths(query, *attrs):
+    """The stored path of each of ``attrs`` in the one row of ``query``, read from
+    the raw metadata (not through the collector under test)."""
+    (row,) = query.proj(*attrs).cursor(as_dict=True)
+    paths = {}
+    for attr in attrs:
+        metadata = row[attr]
+        if isinstance(metadata, str):  # MySQL returns JSON as text, PostgreSQL as a dict
+            metadata = json.loads(metadata)
+        paths[attr] = metadata["path"]
+    return paths
+
+
+class TestCustomCodecChains:
+    """#1700: the objects of custom codecs that store through ``<hash@>``
+    (directly or through ``<blob@>``) or through ``<npy@>`` are referenced, so
+    collect(dry_run=False) keeps them and the rows still fetch. Before the fix,
+    classification went by codec name, the collector never scanned these
+    columns, and it deleted their objects. Runs on both backends."""
+
+    @pytest.fixture
+    def schema_chain(self, connection_by_backend, backend, prefix, mock_stores):
+        dj.config.stores["default"] = "local"
+        schema = dj.Schema(
+            f"{prefix}_test_gc_chain_{backend}",
+            context={"GcChainNote": GcChainNote},
+            connection=connection_by_backend,
+        )
+        schema(GcChainNote)
+        yield schema
+        schema.drop(prompt=False)
+
+    def test_collect_keeps_objects_of_custom_codecs(self, schema_chain):
+        keep = dict(note_id=1, text="hello", obj=np.arange(7), ref=np.arange(5), waveform=np.arange(4, dtype="float32"))
+        gone = dict(note_id=2, text="goodbye", obj=np.arange(9), ref=np.arange(3), waveform=np.arange(6, dtype="float32"))
+        GcChainNote.insert([keep, gone])
+        attrs = ("text", "obj", "ref", "waveform")
+        live = set(_metadata_paths(GcChainNote & "note_id=1", *attrs).values())
+        dead = set(_metadata_paths(GcChainNote & "note_id=2", *attrs).values())
+        assert len(live) == len(dead) == 4 and not (live & dead)
+        (GcChainNote & "note_id=2").delete(prompt=False)
+
+        collector = _gc(schema_chain)
+        db = schema_chain.database
+        stored_before = set(collector.list_hash_paths(db)) | set(collector.list_schema_paths(db))
+        assert live | dead <= stored_before
+
+        stats = collector.collect(dry_run=False)
+
+        orphaned = set(stats["orphaned_hash_paths"]) | set(stats["orphaned_schema_paths"])
+        assert not (live & orphaned), f"live objects reported orphaned: {live & orphaned}"
+        stored_after = set(collector.list_hash_paths(db)) | set(collector.list_schema_paths(db))
+        assert live <= stored_after, f"collect() deleted live objects: {live - stored_after}"
+        assert not (dead & stored_after), f"orphans of the deleted row not reclaimed: {dead & stored_after}"
+
+        row = (GcChainNote & "note_id=1").fetch1()
+        assert row["text"] == "hello"
+        np.testing.assert_array_equal(row["obj"], keep["obj"])
+        np.testing.assert_array_equal(row["ref"], keep["ref"])
+        np.testing.assert_array_equal(np.asarray(row["waveform"]), keep["waveform"])
 
 
 class GcBareNpyTest(dj.Manual):
@@ -946,6 +1064,94 @@ class TestScanErrorGuard:
         assert len(stats["scan_errors"]) == 1
         assert stats["scan_errors"][0].startswith("list_hash_paths(s):")
         assert "s3 access denied" in stats["scan_errors"][0]
+
+
+class TestReferenceScanErrorGuard:
+    """#1478: a table or attribute whose references cannot be read leaves the
+    reference set partial, so files referenced only from it look orphaned.
+    The error is recorded as a scan error: collect(dry_run=False) refuses to
+    delete and the dry-run report lists it. Runs on both backends."""
+
+    @pytest.fixture
+    def schema_blob(self, connection_by_backend, backend, prefix, mock_stores):
+        schema = dj.Schema(
+            f"{prefix}_test_gc_scan_err_blob_{backend}",
+            context={"GcBlobTest": GcBlobTest},
+            connection=connection_by_backend,
+        )
+        schema(GcBlobTest)
+        yield schema
+        schema.drop(prompt=False)
+
+    @pytest.fixture
+    def schema_object(self, connection_by_backend, backend, prefix, mock_stores):
+        schema = dj.Schema(
+            f"{prefix}_test_gc_scan_err_object_{backend}",
+            context={"GcObjectTest": GcObjectTest},
+            connection=connection_by_backend,
+        )
+        schema(GcObjectTest)
+        yield schema
+        schema.drop(prompt=False)
+
+    def test_attribute_scan_error_blocks_deletion(self, schema_blob):
+        """The codec's reference enumeration raises for the <blob@> column:
+        nothing is deleted, the error names the attribute, and once the scan
+        is clean the true orphan is reclaimed and the live file kept."""
+        GcBlobTest.insert1({"rid": 1, "payload": np.arange(64, dtype="uint8")})
+        GcBlobTest.insert1({"rid": 2, "payload": np.arange(128, dtype="uint8")})
+        collector = _gc(schema_blob)
+        refs_all = collector.hash_references()
+        assert len(refs_all) == 2
+        (GcBlobTest & {"rid": 1}).delete(prompt=False)
+        live = collector.hash_references()
+        (dead,) = refs_all - live
+        (live,) = live
+
+        codec_cls = type(GcBlobTest.heading.attributes["payload"].codec)
+        with patch.object(codec_cls, "referenced_paths", side_effect=RuntimeError("codec failure")):
+            stats = collector.collect()  # dry run
+            with pytest.raises(DataJointError, match="Refusing to delete"):
+                collector.collect(dry_run=False)
+
+        assert len(stats["scan_errors"]) == 1
+        error = stats["scan_errors"][0]
+        assert error.startswith(f"hash_references({schema_blob.database}.") and ".payload): codec failure" in error
+        assert live in stats["orphaned_hash_paths"]  # the partial set inflates orphans
+        stored = set(collector.list_hash_paths(schema_blob.database))
+        assert {live, dead} <= stored, "a refused collect() must delete nothing"
+
+        stats = collector.collect(dry_run=False)
+        assert stats["scan_errors"] == []
+        stored = set(collector.list_hash_paths(schema_blob.database))
+        assert live in stored and dead not in stored
+
+    def test_table_scan_error_blocks_deletion(self, schema_object):
+        """Loading the table fails: every reference from it is missing, so
+        nothing is deleted and the errors name the table."""
+        from pathlib import Path
+
+        GcObjectTest.insert1({"rid": 1, "results": b"live"})
+        collector = _gc(schema_object)
+        (live,) = collector.schema_references()
+        store_root = Path(schema_object.connection._config.get_store_spec("local")["location"])
+
+        with patch.object(schema_object, "get_table", side_effect=RuntimeError("table unavailable")):
+            stats = collector.collect()  # dry run
+            with pytest.raises(DataJointError, match="Refusing to delete"):
+                collector.collect(dry_run=False)
+
+        # Both reference scans load the table, so each records the failure.
+        db = schema_object.database
+        assert sorted(e.split("(")[0] for e in stats["scan_errors"]) == ["hash_references", "schema_references"]
+        for error in stats["scan_errors"]:
+            assert error.split("(", 1)[1].startswith(f"{db}.") and error.endswith("): table unavailable")
+        assert live in stats["orphaned_schema_paths"]  # the partial set inflates orphans
+        assert (store_root / live).exists(), "a refused collect() must delete nothing"
+
+        stats = collector.collect(dry_run=False)
+        assert stats["scan_errors"] == [] and live not in stats["orphaned_schema_paths"]
+        assert (store_root / live).exists()
 
 
 class TestDeleteSchemaPathPruning:

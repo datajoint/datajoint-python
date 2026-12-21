@@ -1,9 +1,13 @@
 """Tests for DataJoint settings module."""
 
+import json
 import os
 import signal
 import stat
+import subprocess
+import sys
 import warnings
+from logging import DEBUG, ERROR, WARNING
 from pathlib import Path
 
 import pytest
@@ -312,6 +316,126 @@ class TestLoad:
         """Test loading nonexistent file raises FileNotFoundError."""
         with pytest.raises(FileNotFoundError):
             dj.config.load("/nonexistent/path/config.json")
+
+
+# Every setting that reads an environment variable: the variable, a value for
+# it, and a different config file value. A setting added to the models must be
+# added here too, or test_every_env_var_has_a_case fails.
+ENV_PRECEDENCE_CASES = {
+    "database.host": ("DJ_HOST", "env-host", "file-host"),
+    "database.user": ("DJ_USER", "env-user", "file-user"),
+    "database.password": ("DJ_PASS", "env-pass", "file-pass"),
+    "database.backend": ("DJ_BACKEND", "postgresql", "mysql"),
+    "database.port": ("DJ_PORT", "3307", 3308),
+    "database.name": ("DJ_DATABASE_NAME", "env_db", "file_db"),
+    "database.reconnect": ("DJ_RECONNECT", "false", True),
+    "database.use_tls": ("DJ_USE_TLS", "false", True),
+    "database.database_prefix": ("DJ_DATABASE_PREFIX", "env_", "file_"),
+    "database.create_tables": ("DJ_CREATE_TABLES", "false", True),
+    "display.diagram_direction": ("DJ_DIAGRAM_DIRECTION", "TB", "LR"),
+    "display.diagram_theme": ("DJ_DIAGRAM_THEME", "dark", "light"),
+    "display.diagram_fontname": ("DJ_DIAGRAM_FONTNAME", "Courier", "Times"),
+    "jobs.auto_refresh": ("DJ_JOBS_AUTO_REFRESH", "false", True),
+    "jobs.keep_completed": ("DJ_JOBS_KEEP_COMPLETED", "true", False),
+    "jobs.stale_timeout": ("DJ_JOBS_STALE_TIMEOUT", "60", 120),
+    "jobs.default_priority": ("DJ_JOBS_DEFAULT_PRIORITY", "1", 9),
+    "jobs.version_method": ("DJ_JOBS_VERSION_METHOD", "git", "none"),
+    "jobs.allow_new_pk_fields_in_computed_tables": ("DJ_JOBS_ALLOW_NEW_PK_FIELDS_IN_COMPUTED_TABLES", "true", False),
+    "jobs.add_job_metadata": ("DJ_JOBS_ADD_JOB_METADATA", "true", False),
+    "blob.max_decompressed_size": ("DJ_BLOB_MAX_DECOMPRESSED_SIZE", "1000", 2000),
+    "provenance.capture": ("DJ_PROVENANCE_CAPTURE", "true", False),
+    "provenance.source": ("DJ_PROVENANCE_SOURCE", '{"system": "env"}', {"system": "file"}),
+    "loglevel": ("DJ_LOG_LEVEL", "DEBUG", "ERROR"),
+    "safemode": ("DJ_SAFEMODE", "false", True),
+    "ignore_config_file": ("DJ_IGNORE_CONFIG_FILE", "true", False),
+    "query_cache": ("DJ_QUERY_CACHE", "/env/cache", "/file/cache"),
+    "download_path": ("DJ_DOWNLOAD_PATH", "/env/downloads", "/file/downloads"),
+    "allow_filepath_outside_store": ("DJ_ALLOW_FILEPATH_OUTSIDE_STORE", "true", False),
+}
+
+
+def _precedence_params():
+    """One case per setting and config file layout: flat dot-notation, and nested for group settings."""
+    for key, (env_var, env_value, file_value) in ENV_PRECEDENCE_CASES.items():
+        yield pytest.param(key, env_var, env_value, {key: file_value}, id=f"{key}-flat")
+        if "." in key:
+            group, attr = key.split(".")
+            yield pytest.param(key, env_var, env_value, {group: {attr: file_value}}, id=f"{key}-nested")
+
+
+class TestEnvPrecedence:
+    """Environment variables take precedence over datajoint.json for every setting."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_log_level(self):
+        """Setting ``loglevel`` sets the level of the datajoint logger; put it back."""
+        level = settings.logger.level
+        yield
+        settings.logger.setLevel(level)
+
+    def test_every_env_var_has_a_case(self):
+        """ENV_VAR_MAPPING, derived from the models, lists exactly the settings above.
+
+        A field's variable is its ``validation_alias``, else its model's
+        ``env_prefix`` plus the field name. Fields of a model without an
+        ``env_prefix`` (``display.limit``, ``connection.charset``) have none,
+        and ``stores`` is applied after the file by ``_apply_stores_env``.
+        """
+        expected = {key: env_var for key, (env_var, _, _) in ENV_PRECEDENCE_CASES.items()}
+        assert settings.ENV_VAR_MAPPING == expected
+
+    @pytest.mark.parametrize("key, env_var, env_value, data", list(_precedence_params()))
+    def test_env_var_beats_config_file(self, key, env_var, env_value, data, tmp_path, monkeypatch):
+        """The value read from the environment survives loading a file that sets the key."""
+        config_file = tmp_path / CONFIG_FILENAME
+        config_file.write_text(json.dumps(data))
+
+        monkeypatch.delenv(env_var, raising=False)
+        unset = settings.Config()[key]
+        monkeypatch.setenv(env_var, env_value)
+        cfg = settings.Config()
+        from_env = cfg[key]
+        assert from_env != unset  # pydantic-settings reads the variable
+
+        cfg.load(config_file)
+        assert cfg[key] == from_env  # the file does not replace it
+
+        monkeypatch.delenv(env_var)
+        cfg.load(config_file)
+        assert cfg[key] != from_env  # without the variable, the file applies
+
+    def test_issue_reproduction(self, tmp_path, monkeypatch):
+        """Settings that were missing from the hand-kept mapping now follow the environment."""
+        (tmp_path / ".git").mkdir()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(settings, "SYSTEM_SECRETS_DIR", tmp_path / "nonexistent-system-secrets")
+        (tmp_path / CONFIG_FILENAME).write_text(
+            json.dumps(
+                {
+                    "safemode": True,
+                    "database.use_tls": True,
+                    "jobs.keep_completed": False,
+                    "provenance.capture": False,
+                    "database.host": "file-host",
+                }
+            )
+        )
+        for var, value in {
+            "DJ_SAFEMODE": "false",
+            "DJ_USE_TLS": "false",
+            "DJ_JOBS_KEEP_COMPLETED": "true",
+            "DJ_PROVENANCE_CAPTURE": "true",
+            "DJ_HOST": "env-host",
+        }.items():
+            monkeypatch.setenv(var, value)
+
+        cfg = settings._create_config()
+
+        assert cfg.database.host == "env-host"
+        assert cfg.safemode is False
+        assert cfg.database.use_tls is False
+        assert cfg.jobs.keep_completed is True
+        assert cfg.provenance.capture is True
 
 
 class TestStoreSpec:
@@ -1203,6 +1327,103 @@ class TestBackendConfiguration:
         assert ENV_VAR_MAPPING["database.backend"] == "DJ_BACKEND"
 
 
+class TestLogLevel:
+    """The log level setting accepts any case (DJ_LOG_LEVEL=error)."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_log_level(self):
+        level = settings.logger.level
+        yield
+        settings.logger.setLevel(level)
+
+    @pytest.mark.parametrize("value", ["error", "Error", "ERROR"])
+    def test_env_var_in_any_case(self, monkeypatch, value):
+        monkeypatch.setenv("DJ_LOG_LEVEL", value)
+        cfg = settings.Config()
+        assert cfg.loglevel == "ERROR"
+        assert settings.logger.level == ERROR
+
+    def test_assignment_in_any_case(self):
+        cfg = settings.Config()
+        cfg.loglevel = "debug"
+        assert cfg.loglevel == "DEBUG"
+        cfg["loglevel"] = "warning"
+        assert cfg.loglevel == "WARNING"
+
+    def test_unknown_level_still_rejected(self):
+        cfg = settings.Config()
+        with pytest.raises(ValidationError):
+            cfg.loglevel = "verbose"
+
+
+def _import_datajoint(cwd, code="import datajoint", **env):
+    """Run ``code`` (by default, import datajoint) in a new process in ``cwd``; return the completed process."""
+    src = Path(dj.__file__).resolve().parents[1]
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("DJ_")}
+    environ.update(PYTHONPATH=str(src), DJ_LOG_STREAM="stdout", **env)
+    result = subprocess.run([sys.executable, "-c", code], cwd=cwd, env=environ, capture_output=True, text=True, timeout=120)
+    return result
+
+
+_PRINT_LEVEL = "import datajoint; print(datajoint.logger.getEffectiveLevel())"
+
+
+class TestImportTimeLogging:
+    """Settings loaded at import: their records reach the datajoint handler, and their log level applies."""
+
+    @pytest.fixture
+    def project(self, tmp_path):
+        (tmp_path / ".git").mkdir()
+        (tmp_path / CONFIG_FILENAME).write_text('{"safemode": true}')
+        return tmp_path
+
+    def test_lowercase_log_level_does_not_break_import(self, project):
+        result = _import_datajoint(project, DJ_LOG_LEVEL="error")
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.parametrize("value", ["bogus", " info", "jobs"])
+    def test_invalid_log_level_at_import_names_the_variable(self, project, value):
+        """An invalid DJ_LOG_LEVEL fails at import with the settings error that names it and lists the levels."""
+        result = _import_datajoint(project, DJ_LOG_LEVEL=value)
+        assert result.returncode != 0
+        assert "Unknown level" not in result.stderr
+        assert "DJ_LOG_LEVEL" in result.stderr
+        assert "'DEBUG', 'INFO', 'WARNING', 'ERROR' or 'CRITICAL'" in result.stderr
+
+    def test_import_is_quiet_at_default_level(self, project):
+        """Loading the config file found at import prints nothing at the default INFO level."""
+        result = _import_datajoint(project)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == ""
+
+    def test_config_file_loaded_at_import_is_logged_at_debug(self, project):
+        result = _import_datajoint(project, DJ_LOG_LEVEL="debug")
+        assert result.returncode == 0, result.stderr
+        assert f"Loading configuration from {project / CONFIG_FILENAME}" in result.stdout
+
+    @pytest.mark.parametrize("name, level", [("WARNING", WARNING), ("debug", DEBUG)])
+    def test_log_level_from_config_file_applies_at_import(self, project, name, level):
+        """A loglevel set in datajoint.json is the logger's level after import (it used to be reset to INFO)."""
+        (project / CONFIG_FILENAME).write_text(f'{{"loglevel": "{name}"}}')
+        result = _import_datajoint(project, code=_PRINT_LEVEL)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines()[-1] == str(level)
+
+    def test_env_var_log_level_beats_config_file_at_import(self, project):
+        (project / CONFIG_FILENAME).write_text('{"loglevel": "DEBUG"}')
+        result = _import_datajoint(project, code=_PRINT_LEVEL, DJ_LOG_LEVEL="error")
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines()[-1] == str(ERROR)
+
+    def test_explicit_load_is_logged_at_info(self, tmp_path, caplog):
+        path = tmp_path / CONFIG_FILENAME
+        path.write_text('{"safemode": true}')
+        cfg = settings.Config()
+        with caplog.at_level("INFO", logger="datajoint"):
+            cfg.load(path)
+        assert any(r.levelname == "INFO" and f"Loading configuration from {path}" in r.message for r in caplog.records)
+
+
 @pytest.mark.skipif(not hasattr(os, "getuid"), reason="requires POSIX file ownership")
 class TestDiscoveredFileOwnership:
     """The config search skips files another user could have placed where they are found."""
@@ -1314,14 +1535,14 @@ class TestDiscoveredFileOwnership:
 
     def test_foreign_config_in_world_writable_dir_skipped_as_root(self, mark, shared, monkeypatch):
         """Running as root does not make another user's file in a world-writable directory trusted."""
-        monkeypatch.setattr(os, "getuid", lambda: 0)
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
         mark(shared, world_writable=True, sticky=True)
         mark(shared / CONFIG_FILENAME, uid=self.FOREIGN_UID)
 
         assert find_config_file(shared / "project") is None
 
     def test_foreign_config_in_protected_dir_used_as_root(self, mark, shared, monkeypatch):
-        monkeypatch.setattr(os, "getuid", lambda: 0)
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
         mark(shared / CONFIG_FILENAME, uid=self.FOREIGN_UID)
 
         assert find_config_file(shared / "project") == shared / CONFIG_FILENAME
@@ -1334,6 +1555,90 @@ class TestDiscoveredFileOwnership:
 
         assert found == shared / CONFIG_FILENAME
         assert not caplog.records
+
+    def test_ownership_compared_with_effective_user(self, mark, shared, monkeypatch):
+        """A file owned by the effective user is the user's own, even when the real user ID differs (setuid)."""
+        mark(shared, world_writable=True, sticky=True)
+        monkeypatch.setattr(os, "getuid", lambda: self.FOREIGN_UID + 1)
+
+        assert find_config_file(shared / "project") == shared / CONFIG_FILENAME
+
+    def test_foreign_file_owned_by_real_user_is_foreign(self, mark, shared, monkeypatch):
+        """After a process changes its effective user, a file owned by its real user is another user's file."""
+        mark(shared, world_writable=True, sticky=True)
+        mark(shared / CONFIG_FILENAME, uid=self.FOREIGN_UID)
+        monkeypatch.setattr(os, "getuid", lambda: self.FOREIGN_UID)
+
+        with pytest.warns(UserWarning, match="Ignoring"):
+            assert find_config_file(shared / "project") is None
+
+    def test_skipped_file_also_issues_warning(self, mark, shared, caplog):
+        """A skipped file is reported through warnings too, so a logging setup that hides warnings does not hide it."""
+        mark(shared, world_writable=True, sticky=True)
+        mark(shared / CONFIG_FILENAME, uid=self.FOREIGN_UID)
+        settings.logger.disabled = True
+        try:
+            with pytest.warns(UserWarning) as record:
+                assert find_config_file(shared / "project") is None
+        finally:
+            settings.logger.disabled = False
+        messages = [str(w.message) for w in record]
+        assert any(str(shared / CONFIG_FILENAME) in m and "DJ_CONFIG_FILE" in m for m in messages)
+
+    def test_skipped_secrets_dir_also_issues_warning(self, mark, tmp_path):
+        project = tmp_path / "project"
+        secrets = project / SECRETS_DIRNAME
+        secrets.mkdir(parents=True)
+        mark(project, world_writable=True, sticky=True)
+        mark(secrets, uid=self.FOREIGN_UID)
+
+        with pytest.warns(UserWarning, match=f"Ignoring {secrets}"):
+            assert find_secrets_dir(project / CONFIG_FILENAME) is None
+
+    def test_foreign_file_used_is_logged(self, mark, shared, caplog):
+        """Reading another user's file from a protected directory is logged at info level, with path and owner."""
+        mark(shared / CONFIG_FILENAME, uid=self.FOREIGN_UID)
+
+        with caplog.at_level("INFO", logger="datajoint"):
+            assert find_config_file(shared / "project") == shared / CONFIG_FILENAME
+
+        used = [r for r in caplog.records if r.levelname == "INFO" and "owned by another user" in r.message]
+        assert len(used) == 1
+        assert str(shared / CONFIG_FILENAME) in used[0].message and f"uid {self.FOREIGN_UID}" in used[0].message
+
+    def test_foreign_secrets_dir_used_is_logged(self, mark, tmp_path, caplog):
+        project = tmp_path / "project"
+        secrets = project / SECRETS_DIRNAME
+        secrets.mkdir(parents=True)
+        mark(secrets, uid=self.FOREIGN_UID)
+
+        with caplog.at_level("INFO", logger="datajoint"):
+            assert find_secrets_dir(project / CONFIG_FILENAME) == secrets
+
+        assert any(str(secrets) in r.message and "owned by another user" in r.message for r in caplog.records)
+
+    def test_own_file_used_is_not_logged(self, mark, shared, caplog):
+        with caplog.at_level("INFO", logger="datajoint"):
+            assert find_config_file(shared / "project") == shared / CONFIG_FILENAME
+        assert not [r for r in caplog.records if "owned by another user" in r.message]
+
+    @pytest.mark.parametrize("loop", ["self", "pair"])
+    def test_symlink_loop_at_secret_name_skipped(self, mark, tmp_path, caplog, loop):
+        """A symbolic-link loop (ELOOP) at a secret file name is skipped with a warning; it does not raise."""
+        secrets_dir = tmp_path / SECRETS_DIRNAME
+        secrets_dir.mkdir()
+        secret = secrets_dir / "database.password"
+        if loop == "self":
+            secret.symlink_to(secret)
+        else:
+            other = secrets_dir / "other"
+            secret.symlink_to(other)
+            other.symlink_to(secret)
+
+        with caplog.at_level("WARNING", logger="datajoint"):
+            assert read_secret_file(secrets_dir, "database.password") is None
+
+        assert any(str(secret) in r.message and "Could not read" in r.message for r in caplog.records)
 
     def test_world_writable_own_config_warns(self, mark, shared, caplog):
         mark(shared / CONFIG_FILENAME, world_writable=True)
@@ -1461,10 +1766,10 @@ class TestDiscoveredFileOwnership:
         assert value is None
 
     def test_no_posix_ownership_keeps_search(self, mark, shared, monkeypatch):
-        """Without os.getuid (Windows) the search behaves as before."""
+        """Without os.geteuid (Windows) the search behaves as before."""
         mark(shared, world_writable=True, sticky=True)
         mark(shared / CONFIG_FILENAME, uid=self.FOREIGN_UID)
-        monkeypatch.delattr(os, "getuid", raising=False)
+        monkeypatch.delattr(os, "geteuid", raising=False)
 
         assert find_config_file(shared / "project") == shared / CONFIG_FILENAME
 

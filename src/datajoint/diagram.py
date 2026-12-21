@@ -21,10 +21,11 @@ import inspect
 import io
 import logging
 import re
+import warnings
 
 import networkx as nx
 
-from .condition import AndList
+from .condition import AndList, quoted_identifiers, strip_literals
 from .dependencies import extract_master, topo_sort
 from .errors import DataJointError
 from .table import Table, lookup_class_name
@@ -155,18 +156,19 @@ def _adaptive_style_block() -> str:
     return "<style>\n@media (prefers-color-scheme: dark) {\n" + body + "\n}\n</style>"
 
 
-def _has_subquery(condition):
+def _has_subquery(condition, backend="mysql"):
     """Whether a compiled restriction condition contains a subquery."""
     if not isinstance(condition, str):
         return False
-    text = re.sub(r"(\\\")|(\\\')", "", condition)  # escaped quotes
-    text = re.sub(r"'[^']*'|\"[^\"]*\"|`[^`]*`", "", text)  # quoted text and identifiers
+    text = strip_literals(condition, backend)  # string literals, read with the backend's rules
+    text, _ = quoted_identifiers(text, backend)
     return re.search(r"\bselect\b", text, re.IGNORECASE) is not None
 
 
 def _seed_restriction(table_expr):
     """
-    Return a traversal seed's restriction and the attributes it names.
+    Return a traversal seed's restriction, the attributes it names, and
+    whether those attributes are known exactly.
 
     Two kinds of seed are replaced by the primary keys they select:
 
@@ -183,13 +185,43 @@ def _seed_restriction(table_expr):
     and sends them back as one condition, so a very large seed makes a large
     query; restrict by the keys in batches if that becomes a problem.
     """
-    if table_expr._top is not None or any(_has_subquery(c) for c in table_expr.restriction):
-        return AndList([table_expr.keys()]), set(table_expr.primary_key)
+    if table_expr._top is not None or any(
+        _has_subquery(c, table_expr.connection.adapter.backend) for c in table_expr.restriction
+    ):
+        # A projection may rename primary-key attributes (``T.proj(sid="subject")``).
+        # The keys must name the table's own columns: a key that names no column
+        # of the table is no condition at all, and would select every row.
+        heading = table_expr.heading
+        names = {k: heading[k].original_name for k in table_expr.primary_key}
+        keys = [{names[k]: v for k, v in key.items()} for key in table_expr.keys()]
+        return AndList([keys]), set(names.values()), True
     # The seed's conditions are compiled SQL, with each % already escaped as %%
     # for the driver. The traversal applies them again through restrict(), which
     # escapes again, so the escape is undone here.
     restriction = AndList(c.replace("%%", "%") if isinstance(c, str) else c for c in table_expr.restriction)
-    return restriction, set(table_expr.restriction_attributes)
+    return restriction, set(table_expr.restriction_attributes), table_expr._restriction_attributes_exact
+
+
+# Master keys sent back per query when part_integrity="cascade" checks that
+# they select their rows: a long OR condition is slow to plan and evaluate.
+_KEY_BATCH = 1000
+
+
+def _reference_edge(graph, parent, child):
+    """
+    Return ``(key, props)`` of the foreign key from ``parent`` to ``child`` in
+    ``graph``, or ``None`` if there is none. Among parallel foreign keys, a
+    primary, unrenamed one is preferred, then a primary one. A part belongs to
+    its master through a chain of required (not nullable) foreign keys, each in
+    its primary key or among its secondary attributes; the dependency graph
+    does not record which foreign keys are nullable, so this preference only
+    picks one when a part has several foreign keys to the same parent.
+    """
+    data = graph.get_edge_data(parent, child)
+    if not data:
+        return None
+    key = min(data, key=lambda k: (not data[k].get("primary", False), data[k].get("aliased", False)))
+    return key, data[key]
 
 
 class Diagram(nx.MultiDiGraph):  # noqa: C901
@@ -254,6 +286,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             self._cascade_restrictions = {k: copy.copy(v) for k, v in source._cascade_restrictions.items()}
             self._restrict_conditions = {k: copy.copy(v) for k, v in source._restrict_conditions.items()}
             self._restriction_attrs = {k: set(v) for k, v in source._restriction_attrs.items()}
+            self._inexact_attrs = set(source._inexact_attrs)
             super().__init__(source)
             return
 
@@ -281,6 +314,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         self._cascade_restrictions = {}
         self._restrict_conditions = {}
         self._restriction_attrs = {}
+        self._inexact_attrs = set()  # nodes whose restriction may name attributes not in _restriction_attrs
 
         # Enumerate nodes from all the items in the list
         self.nodes_to_show = set()
@@ -474,13 +508,26 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             A (possibly restricted) table expression
             (e.g., ``Session & 'subject_id=1'``).
         part_integrity : str, optional
-            ``"enforce"`` (default), ``"ignore"``, or ``"cascade"``.
+            ``"enforce"`` (default), ``"ignore"``, or ``"cascade"``. With
+            ``"cascade"``, every master row that owns a reached part row joins
+            the cascade, with all of its parts and its descendants; the plan
+            is rebuilt until no master gains rows. A master that owns no
+            reached part row is not added.
 
         Returns
         -------
         Diagram
             New Diagram with cascade restrictions applied, trimmed to
             the seed table and its affected descendants.
+
+        Raises
+        ------
+        DataJointError
+            With ``part_integrity="enforce"``, if the cascade reaches a part
+            row whose master row it does not also reach. With
+            ``part_integrity="cascade"``, if the master rows cannot be selected
+            by their key values (for example, floating-point key values or, on
+            PostgreSQL, strings containing backslashes).
 
         Examples
         --------
@@ -502,41 +549,235 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         nx.MultiDiGraph.__init__(result, conn.dependencies)
         result._connection = conn
         result.context = {}
-        result._cascade_restrictions = {}
         result._restrict_conditions = {}
-        result._restriction_attrs = {}
+        result._master_paths = {}  # cache for _master_path
 
-        # Include seed + all descendants
-        descendants = set(nx.descendants(result, node)) | {node}
-        result.nodes_to_show = descendants
-        result._expanded_nodes = set(descendants)
+        seed = (node, *_seed_restriction(table_expr))
+        master_seeds = {}
+        result._plan_cascade(seed, master_seeds)
+        if part_integrity == "cascade":
+            # Fixed point: plan again from the seed and the master rows of the
+            # reached part rows until no master gains rows. See #1785.
+            while result._lift_parts_to_masters(master_seeds):
+                result._plan_cascade(seed, master_seeds)
 
-        # Seed restriction
-        restriction, restriction_attrs = _seed_restriction(table_expr)
-        result._cascade_restrictions[node] = [restriction] if restriction else []
-        result._restriction_attrs[node] = restriction_attrs
-
-        # Propagate downstream
-        result._propagate_restrictions(node, mode="cascade", part_integrity=part_integrity)
-
-        # part_integrity="cascade" may pull in nodes that aren't descendants of
-        # the seed (e.g. the master of a seed Part, plus the master's other
-        # Parts). Expand nodes_to_show to include any restricted node and the
-        # descendants of any newly-restricted ancestor. See #1429.
-        restricted_nodes = set(result._cascade_restrictions)
-        expanded = set(result.nodes_to_show) | restricted_nodes
-        for n in restricted_nodes - result.nodes_to_show:
-            expanded.update(nx.descendants(result, n))
-        result.nodes_to_show = expanded & set(result.nodes())
-        result._expanded_nodes = set(result.nodes_to_show)
-
-        # Trim graph to cascade subgraph: only restricted tables
-        # (seed + descendants).
+        # Trim graph to cascade subgraph: only restricted tables (the seed,
+        # the masters pulled in, and their descendants).
         keep = set(result._cascade_restrictions)
         result.remove_nodes_from(set(result.nodes()) - keep)
-        result.nodes_to_show &= keep
-        result._expanded_nodes &= keep
+        result.nodes_to_show = set(keep)
+        result._expanded_nodes = set(keep)
+
+        if part_integrity != "ignore":
+            # In "cascade" mode this is a final assertion: a correct plan
+            # reaches the master row of every part row it reaches.
+            result._enforce_part_integrity(node, part_integrity)
         return result
+
+    def _plan_cascade(self, seed, master_seeds):
+        """
+        Build the downward cascade from the seed and the extra master rows.
+
+        Parameters
+        ----------
+        seed : tuple
+            ``(node, restriction, restriction_attrs, exact)`` of the seed table.
+        master_seeds : dict
+            Maps a master table name to ``{key tuple: key dict}`` of master
+            rows to add to the cascade. An empty map adds the master with no
+            rows.
+        """
+        from .table import FreeTable
+
+        node, restriction, restriction_attrs, exact = seed
+        self._cascade_restrictions = {node: [restriction] if restriction else []}
+        self._restriction_attrs = {node: set(restriction_attrs)}
+        self._inexact_attrs = set() if exact else {node}
+        # Per part: the restrictions it received other than through its own
+        # reference to its master, which are the rows to lift. See
+        # _unreached_masters.
+        self._lift_sources = {}
+        if extract_master(node):
+            self._lift_sources[node] = [restriction] if restriction else [True]
+        # Per master: the condition holding its literal key values.
+        self._master_literals = {}
+        for master, keys in master_seeds.items():
+            if master in self._cascade_restrictions and not self._cascade_restrictions[master]:
+                continue  # the unrestricted seed already holds every row
+            if keys:
+                # Literal key values: the part rows these were lifted from are
+                # deleted before the master (leaves first), so a subquery on
+                # them would select nothing by the time the master is deleted.
+                # The keys stay dicts, compiled once by restrict(), so their
+                # string values are escaped exactly once.
+                condition = list(keys.values())
+                self._restriction_attrs.setdefault(master, set()).update(FreeTable(self._connection, master).primary_key)
+            else:
+                condition = False  # a part was reached but none of its rows
+                self._restriction_attrs.setdefault(master, set())
+            self._master_literals[master] = condition
+            self._cascade_restrictions.setdefault(master, []).append(condition)
+        self._propagate_restrictions({node, *master_seeds}, mode="cascade")
+
+    def _lift_parts_to_masters(self, master_seeds):
+        """
+        Add to ``master_seeds`` the master rows of reached part rows that the
+        current plan does not reach.
+
+        A part that does not reference its master is not lifted. See
+        ``_unreached_masters`` for the rows lifted and how they are compared.
+
+        Returns
+        -------
+        bool
+            True if ``master_seeds`` changed, so the cascade must be planned
+            again.
+
+        Raises
+        ------
+        DataJointError
+            If the key values of new master rows, read from the database,
+            select no row when sent back (for example, floating-point key
+            values or, on PostgreSQL, strings containing backslashes). Nothing
+            has been deleted.
+        """
+        from .table import FreeTable
+
+        changed = False
+        for part in list(self._cascade_restrictions):
+            master = extract_master(part)
+            if not master or master not in self.nodes() or self._master_path(part, master) is None:
+                continue
+            if master not in master_seeds and master not in self._cascade_restrictions:
+                master_seeds[master] = {}
+                changed = True
+            new = self._unreached_masters(part, master)
+            if not new:
+                continue
+            # Check that the key values select their rows when sent back, as
+            # the plan will send them. Each key is sent once, in batches that
+            # keep the condition small.
+            bare = FreeTable(self._connection, master)
+            keys = list(new.values())
+            found = sum(len(bare & keys[i : i + _KEY_BATCH]) for i in range(0, len(keys), _KEY_BATCH))
+            if found != len(keys):
+                raise DataJointError(
+                    f"part_integrity='cascade' cannot select the rows of {master} that own the "
+                    f"reached rows of its part {part}: the key values read from the database "
+                    f"match no row when sent back as a restriction (for example, floating-point "
+                    f"key values or, on PostgreSQL, strings containing backslashes). "
+                    f"Nothing was deleted."
+                )
+            master_seeds.setdefault(master, {}).update(new)
+            changed = True
+        return changed
+
+    def _unreached_masters(self, part, master):
+        """
+        Return ``{key tuple: key dict}`` of the master rows that own reached
+        rows of ``part`` but that the current plan does not reach.
+
+        Only the part rows reached through a foreign key other than the
+        part's own reference to its master are lifted (``_lift_sources``): a
+        row reached through that reference belongs to a master row the plan
+        already reaches. The lifted master rows are compared with the plan's
+        literal master keys in Python, and with the master's other
+        restrictions in the database, so the literal keys are never sent back
+        with a lift.
+        """
+        from .table import FreeTable
+
+        sources = self._lift_sources.get(part)
+        restrictions = self._cascade_restrictions.get(master)
+        if not sources or (restrictions is not None and not restrictions):
+            return {}  # reached only through its own master reference, or every master row is reached
+        lifted = self._lift_to_master(FreeTable(self._connection, part).restrict(sources), self._master_path(part, master))
+        literal = self._master_literals.get(master)
+        others = [r for r in restrictions or [] if r is not literal]
+        if others:
+            # master rows the plan reaches other than by their key values
+            lifted = lifted - FreeTable(self._connection, master).restrict(others).proj()
+        primary_key = FreeTable(self._connection, master).primary_key
+        seeded = {tuple(key[attr] for attr in primary_key) for key in literal} if literal else set()
+        unreached = {}
+        for key in lifted.keys():
+            key_tuple = tuple(key[attr] for attr in primary_key)
+            if key_tuple not in seeded:
+                unreached[key_tuple] = key
+        return unreached
+
+    def _enforce_part_integrity(self, seed, part_integrity="enforce"):
+        """
+        Refuse a cascade that reaches a part row without its master row.
+
+        For each part table in the cascade, the reached part rows whose master
+        row is not also reached are ``part - master.proj()``, with the master's
+        attributes renamed as the part's reference to its master renames them,
+        or all reached part rows when the master is not in the cascade. Any
+        such row means the delete would keep a master row but remove some of
+        its parts.
+
+        A part other than the seed that is reached only through its own
+        ``-> master`` reference holds only rows of reached master rows, so it
+        is not queried.
+
+        With ``part_integrity="cascade"`` it is a final assertion on the plan,
+        made with ``_unreached_masters``: a part that does not reference its
+        master is skipped, and a failure is reported as an error in the
+        planner.
+
+        Parameters
+        ----------
+        seed : str
+            Full table name of the cascade's seed table.
+        part_integrity : str
+            ``"enforce"`` or ``"cascade"``.
+
+        Raises
+        ------
+        DataJointError
+            If any reached part row's master row is not reached.
+        """
+        from .table import FreeTable
+
+        for node in topo_sort(self):
+            master = extract_master(node)
+            if not master or node not in self.nodes_to_show:
+                continue
+            if part_integrity == "cascade":
+                if self._master_path(node, master) is not None and self._unreached_masters(node, master):
+                    raise DataJointError(
+                        f"part_integrity='cascade' planned to delete rows of part table {node} while "
+                        f"keeping their master rows in {master}. This is an internal planning failure; "
+                        f"nothing was deleted. Please report it at "
+                        f"https://github.com/datajoint/datajoint-python/issues."
+                    )
+                continue
+            if node != seed and all(
+                parent == master and not props.get("aliased", False) for parent, _, props in self.in_edges(node, data=True)
+            ):
+                continue
+            orphans = self._restricted_table(node)
+            if master in self.nodes_to_show:
+                reached = self._restricted_table(master).proj()
+                edge = self._edge_props(master, node)
+                if edge is not None:
+                    # Match through the part's reference to its master, which
+                    # may rename the master's attributes, not by shared names.
+                    reached = reached.proj(**{fk: pk for fk, pk in edge["attr_map"].items() if fk != pk})
+                orphans = orphans - reached
+            if orphans:
+                path = self._master_path(node, master)
+                if path is not None:
+                    # Count master rows through the part's reference to its master.
+                    count = len(self._lift_to_master(orphans, path))
+                else:
+                    count = len(FreeTable(self._connection, master).proj() & orphans)
+                raise DataJointError(
+                    f"Attempt to delete part table {node} before its master {master}: "
+                    f"{count} master row(s) would be kept while losing part rows. "
+                    f"Delete from the master first, or use part_integrity='ignore' or 'cascade'."
+                )
 
     @classmethod
     def trace(cls, table_expr):
@@ -590,6 +831,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         result._cascade_restrictions = {}  # trace uses cascade-shape storage (OR semantics)
         result._restrict_conditions = {}
         result._restriction_attrs = {}
+        result._inexact_attrs = set()
         result._mode = "trace"
 
         # Include seed + all ancestors
@@ -598,9 +840,11 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         result._expanded_nodes = set(ancestors)
 
         # Seed restriction
-        restriction, restriction_attrs = _seed_restriction(table_expr)
+        restriction, restriction_attrs, exact = _seed_restriction(table_expr)
         result._cascade_restrictions[node] = [restriction] if restriction else []
         result._restriction_attrs[node] = restriction_attrs
+        if not exact:
+            result._inexact_attrs.add(node)
 
         # Propagate upstream
         result._propagate_restrictions_upstream(node)
@@ -799,116 +1043,67 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         if node not in result.nodes():
             raise DataJointError(f"Table {node} is not in the diagram.")
         # Seed restriction (AND accumulation)
-        restriction, restriction_attrs = _seed_restriction(table_expr)
+        restriction, restriction_attrs, exact = _seed_restriction(table_expr)
         result._restrict_conditions.setdefault(node, AndList()).extend(restriction)
         result._restriction_attrs.setdefault(node, set()).update(restriction_attrs)
+        if not exact:
+            result._inexact_attrs.add(node)
         # Propagate downstream
         result._propagate_restrictions(node, mode="restrict")
         return result
 
-    def _propagate_restrictions(self, start_node, mode, part_integrity="enforce"):
+    def _propagate_restrictions(self, start_nodes, mode):
         """
-        Propagate restrictions from start_node to all its descendants.
+        Propagate restrictions from the start nodes to all their descendants.
 
-        Walks the dependency graph in topological order, applying
-        propagation rules at each edge. Only processes descendants of
-        start_node to avoid duplicate propagation when chaining.
+        Walks the dependency graph once in topological order, applying
+        propagation rules at each edge, so every node has received the
+        restrictions of all its restricted parents before it passes its own
+        on. Only descendants of the start nodes are processed, to avoid
+        duplicate propagation when chaining.
 
-        Invariant (``part_integrity="cascade"``): each restricted Part fires
-        its own upward walk to its Master exactly once — deduplicated per
-        ``(part, master)`` pair (``visited_part_master_pairs``), not per
-        master — so a Master reached through several restricted Parts is
-        restricted from every one of them.
+        Parameters
+        ----------
+        start_nodes : str or set of str
+            The table(s) whose restrictions are already set.
+        mode : str
+            ``"cascade"`` (OR at convergence) or ``"restrict"`` (AND).
         """
-
-        sorted_nodes = topo_sort(self)
-        # Only propagate through descendants of start_node
-        allowed_nodes = {start_node} | set(nx.descendants(self, start_node))
-        propagated_edges = set()
-        # Dedup upward part→master walks by (part, master) PAIR, not by master
-        # alone: distinct Parts of the same master can be restricted via
-        # different FK paths from the seed, and each must contribute its own
-        # master rows. Keying by master alone under-restricted the master when
-        # a second Part was reached later (silent integrity violation in
-        # part_integrity="cascade" mode). The pair set is finite and global
-        # across passes, so the multi-pass loop still terminates.
-        visited_part_master_pairs = set()
+        if isinstance(start_nodes, str):
+            start_nodes = {start_nodes}
+        allowed_nodes = set(start_nodes)
+        for start_node in start_nodes:
+            allowed_nodes.update(nx.descendants(self, start_node))
 
         restrictions = self._cascade_restrictions if mode == "cascade" else self._restrict_conditions
 
-        # Seed-is-Part case: when the seed itself is a Part and part_integrity="cascade",
-        # the main loop's part_integrity block (which fires inside `out_edges`)
-        # cannot trigger from the seed because a leaf Part has no out-edges.
-        # Trigger the upward propagation explicitly for the seed. See #1429.
-        if part_integrity == "cascade" and mode == "cascade":
-            seed_master = extract_master(start_node)
-            if seed_master and seed_master in self.nodes() and (start_node, seed_master) not in visited_part_master_pairs:
-                visited_part_master_pairs.add((start_node, seed_master))
-                if self._propagate_part_to_master(start_node, seed_master, mode, restrictions):
-                    allowed_nodes.add(seed_master)
-                    allowed_nodes.update(nx.descendants(self, seed_master))
+        for node in topo_sort(self):
+            if node not in restrictions or node not in allowed_nodes:
+                continue
 
-        # Multiple passes to handle part_integrity="cascade" upward propagation.
-        # When a part table triggers its master to join the cascade, the master's
-        # other descendants need processing in a subsequent pass. The loop
-        # terminates when no new nodes are added — guaranteed in a DAG.
-        any_new = True
-        while any_new:
-            any_new = False
+            # Build parent FreeTable with current restriction
+            parent_ft = self._restricted_table(node)
+            parent_attrs = self._restriction_attrs.get(node, set())
 
-            for node in sorted_nodes:
-                if node not in restrictions or node not in allowed_nodes:
-                    continue
-
-                # Build parent FreeTable with current restriction
-                parent_ft = self._restricted_table(node)
-
-                parent_attrs = self._restriction_attrs.get(node, set())
-
-                # A renamed/aliased FK is now a direct parallel edge (keyed by
-                # the multigraph edge key), so out_edges yields the real child
-                # with the correct attr_map directly — no alias-node hop.
-                for _, target, ekey, edge_props in self.out_edges(node, keys=True, data=True):
-                    attr_map = edge_props.get("attr_map", {})
-                    aliased = edge_props.get("aliased", False)
-
-                    edge_key = (node, target, ekey)
-                    if edge_key in propagated_edges:
-                        continue
-                    propagated_edges.add(edge_key)
-                    was_new = target not in restrictions
-                    self._apply_propagation_rule(
-                        parent_ft,
-                        parent_attrs,
-                        target,
-                        attr_map,
-                        aliased,
-                        mode,
-                        restrictions,
-                    )
-                    if was_new and target in restrictions:
-                        any_new = True
-
-                    # part_integrity="cascade": propagate up from part to master
-                    # via the actual FK graph path, applying upward propagation
-                    # rules at each edge. Handles Part-of-Part chains and
-                    # renamed FKs (via .proj()), unlike the prior implementation
-                    # which assumed shared PK attribute names. See #1429.
-                    # Deduped per (part, master) pair — every restricted Part
-                    # of a master contributes its own master rows.
-                    if part_integrity == "cascade" and mode == "cascade":
-                        master_name = extract_master(target)
-                        if (
-                            master_name
-                            and master_name in self.nodes()
-                            and (target, master_name) not in visited_part_master_pairs
-                        ):
-                            visited_part_master_pairs.add((target, master_name))
-                            propagated = self._propagate_part_to_master(target, master_name, mode, restrictions)
-                            if propagated:
-                                allowed_nodes.add(master_name)
-                                allowed_nodes.update(nx.descendants(self, master_name))
-                                any_new = True
+            # A renamed/aliased FK is a direct parallel edge (keyed by the
+            # multigraph edge key), so out_edges yields the real child with
+            # the correct attr_map directly.
+            for _, target, edge_key, edge_props in self.out_edges(node, keys=True, data=True):
+                before = len(restrictions.get(target, ()))
+                self._apply_propagation_rule(
+                    parent_ft,
+                    parent_attrs,
+                    target,
+                    edge_props.get("attr_map", {}),
+                    edge_props.get("aliased", False),
+                    mode,
+                    restrictions,
+                )
+                if mode == "cascade" and extract_master(target) and not self._is_master_reference(node, target, edge_key):
+                    # Restrictions a part receives other than through its own
+                    # reference to its master; an unrestricted parent adds
+                    # none and passes on every row.
+                    self._lift_sources.setdefault(target, []).extend(restrictions[target][before:] or [True])
 
     def _apply_propagation_rule(
         self,
@@ -937,10 +1132,13 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         another foreign key would select child rows by that attribute instead
         of by the parent rows they reference. A secondary foreign key may be
         NULL, and then the child row references no parent row at all.
+        Copying also requires the restriction's attributes to be known exactly:
+        those of a string condition are parsed from its SQL text.
         """
         child_pk = self.nodes[child_node].get("primary_key", set())
+        exact = parent_ft.full_table_name not in self._inexact_attrs
 
-        if not aliased and parent_attrs and parent_attrs <= set(attr_map) <= child_pk:
+        if exact and not aliased and parent_attrs and parent_attrs <= set(attr_map) <= child_pk:
             # Rule 1: copy parent restriction directly
             parent_restr = restrictions.get(
                 parent_ft.full_table_name,
@@ -966,21 +1164,18 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                 restrictions.setdefault(child_node, []).append(child_item)
             else:
                 restrictions.setdefault(child_node, AndList()).append(child_item)
-            child_attrs = set(attr_map.values())
+            child_attrs = set(attr_map.keys())
 
         self._restriction_attrs.setdefault(child_node, set()).update(child_attrs)
 
-    def _apply_propagation_rule_upward(
-        self, child_ft, child_attrs, parent_node, attr_map, aliased, mode, restrictions, copy_allowed=True
-    ):
+    def _apply_propagation_rule_upward(self, child_ft, child_attrs, parent_node, attr_map, aliased, mode, restrictions):
         """
         Apply the symmetric (upward) propagation rule to a parent←child edge.
 
         Inverts `_apply_propagation_rule`: derives a restriction on the parent
         from a restriction on the child, following the FK chain in reverse.
-        Used by part_integrity="cascade" to propagate a Part's restriction up
-        to its Master, transparently handling renamed FKs (via .proj()) and
-        Part-of-Part chains. See #1429.
+        Used by ``trace()`` to propagate a restriction upstream, handling
+        renamed FKs (via .proj()).
 
         Edge metadata convention (matches `_apply_propagation_rule`):
         - `attr_map`: dict mapping child column → parent (referenced) column.
@@ -998,14 +1193,13 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
            (which, being non-aliased, share names with parent's PK columns) so
            the subsequent restriction on the parent joins on the right columns.
 
-        ``copy_allowed=False`` disables Rule 1, so the parent is restricted to
-        the rows that the restricted child rows actually reference. Copying
-        the child's condition would also select parent rows that no child row
-        references.
+        Rule 1 requires the child restriction's attributes to be known
+        exactly, as in the forward rule.
         """
         parent_pk = self.nodes[parent_node].get("primary_key", set())
+        exact = child_ft.full_table_name not in self._inexact_attrs
 
-        if copy_allowed and not aliased and child_attrs and child_attrs <= parent_pk:
+        if exact and not aliased and child_attrs and child_attrs <= parent_pk:
             # Backward Rule 1: copy child restriction directly
             child_restr = restrictions.get(
                 child_ft.full_table_name,
@@ -1031,7 +1225,10 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             # ``proj()`` already returns the PK. For non-primary FKs this
             # explicitly carries the FK columns into the projection so the
             # subsequent restriction on the parent joins on the right columns.
-            parent_item = child_ft.proj(*attr_map.keys())
+            # A part of a singleton master references it through a hidden attribute,
+            # which a projection cannot name and which needs no matching: the
+            # master's one row is selected when any selected part row references it.
+            parent_item = child_ft.proj(*(name for name in attr_map if not name.startswith("_")))
             if mode == "cascade":
                 restrictions.setdefault(parent_node, []).append(parent_item)
             else:
@@ -1040,156 +1237,86 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
 
         self._restriction_attrs.setdefault(parent_node, set()).update(parent_attrs)
 
-    def _propagate_part_to_master(self, part_node, master_name, mode, restrictions):
+    def _master_path(self, part_node, master_name):
         """
-        Walk the FK graph from `part_node` up to `master_name`, applying
-        `_apply_propagation_rule_upward` at each real edge along the path.
+        Return the foreign-key path from ``master_name`` down to ``part_node``
+        as a list of table names, or ``None`` if the part does not reference
+        its master.
 
-        Returns True if any propagation occurred. Handles Part-of-Part chains
-        by walking the full path (intermediate Parts get restricted too) and
-        renamed FKs via the upward rules.
-
-        Alias nodes (integer-named graph nodes inserted for aliased edges)
-        are transparent — both half-edges carry the same `attr_map` props,
-        so we read props from one and skip the alias node when walking.
-
-        After the walk, the master's restriction is **materialized** to a
-        literal value tuple via ``to_arrays()``. This is required for
-        correctness on **every backend**, not merely to avoid MySQL error
-        1093. ``Table.delete`` executes per-table deletes in reverse
-        topological order (leaves first), so the Part is deleted *before* the
-        Master. The master's restriction is derived from that Part, so if it
-        were left as a live subquery it would evaluate to empty once the Part
-        rows are gone — and the Master would silently escape deletion,
-        reintroducing the very compositional-integrity violation this walk
-        exists to prevent. Materializing the master's primary keys to a static
-        value set at plan time (before any rows are deleted) captures them
-        while the Part still exists, so the master delete becomes
-        ``WHERE ... IN (literal-list)``.
-
-        (Secondary benefit: the literal set also sidesteps the self-referential
-        ``WHERE ... IN (SELECT ... FROM <part>)`` subquery that MySQL rejects
-        with error 1093 — but note the delete-order reason above applies to
-        PostgreSQL too, so this must not be made a MySQL-only optimization.)
-
-        Limitations
-        -----------
-        - **Single FK path**: ``nx.shortest_path`` returns *one* path from
-          ``master_name`` to ``part_node``. If a Part is reachable from its
-          Master through multiple distinct FK chains (e.g. references two
-          different intermediate Parts), restrictions through the
-          non-shortest paths are not applied. This pattern is unusual; if a
-          schema hits it, the user is responsible for restricting the
-          additional paths explicitly via ``part_integrity="ignore"`` plus
-          manual ``delete()`` calls.
-        - **Memory cost of materialization**: ``master_ft.proj().to_arrays()``
-          pulls the matching master primary keys into Python memory. Cost is
-          bounded by the count of *distinct* master rows referenced by the
-          matching parts — typically small for surgical cascades, but can
-          grow with bulk cascades on tables with many master rows. Cascade
-          *preview* (``Diagram.cascade(...).counts()``) pays the same cost.
+        ``nx.shortest_path`` returns *one* path, and among parallel foreign
+        keys ``_reference_edge`` prefers a primary, unrenamed one. A part
+        belongs to its master through a chain of required foreign keys,
+        primary or secondary, directly or through other parts. A part that
+        belongs to its master through a sibling part and also references a
+        second master row directly lifts through the shortest path, that
+        direct reference.
         """
-        try:
-            path = nx.shortest_path(self, master_name, part_node)
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
+        paths = self._master_paths
+        if part_node not in paths:
+            try:
+                # the full dependency graph: the cascade's graph is trimmed later
+                paths[part_node] = nx.shortest_path(self._connection.dependencies, master_name, part_node)
+            except (nx.NetworkXNoPath, nx.NodeNotFound):
+                paths[part_node] = None
+        return paths[part_node]
+
+    def _is_master_reference(self, parent, child, edge_key):
+        """
+        Whether the foreign key ``edge_key`` from ``parent`` to the part
+        ``child`` is the last step of the part's reference to its master:
+        the edge that ``_lift_to_master`` lifts the part's rows through. Rows
+        reached through it belong to master rows the plan already reaches,
+        or to rows of an intermediate part that is lifted itself.
+        """
+        master = extract_master(child)
+        path = self._master_path(child, master) if master else None
+        if path is None or path[-2] != parent:
             return False
+        return edge_key == _reference_edge(self, parent, child)[0]
 
-        # The path is a sequence of real tables (no alias nodes exist anymore).
-        real_path = list(path)
-        if len(real_path) < 2 or real_path[-1] != part_node or real_path[0] != master_name:
-            return False
+    def _lift_to_master(self, rows, path):
+        """
+        Return the rows of the master that own ``rows`` of a part.
 
-        # The walk restricts the intermediate parts only to carry the
-        # restriction up to the master. Those restrictions reference the
-        # descendant part, which is deleted first, so they are restored once
-        # the master is materialized. The master then cascades back down to
-        # all of its parts.
-        intermediates = real_path[1:-1]
-        # Copy each node's attribute set too: the walk below extends it in place.
-        saved = {
-            node: (
-                copy.copy(restrictions[node]) if node in restrictions else None,
-                set(self._restriction_attrs[node]) if node in self._restriction_attrs else None,
-            )
-            for node in intermediates
-        }
+        Walks ``path`` (from ``_master_path``) from the part up to its
+        master. At each edge, the child rows are reduced to the foreign key's
+        attributes and renamed to the parent's through the foreign key's
+        ``attr_map``, so the parent is matched on exactly the attributes the
+        reference carries, never on attribute names the two tables share by
+        chance. The part's condition is never copied upward: a master joins
+        the cascade only if one of its part rows did (#1591).
 
-        # Walk real_path in reverse (child → parent direction). For each
-        # adjacent (parent, child) pair, look up the FK edge props.
-        any_propagated = False
-        for i in range(len(real_path) - 1, 0, -1):
-            child = real_path[i]
-            parent = real_path[i - 1]
-            edge_props = self._edge_props(parent, child)
-            if edge_props is None:
-                return any_propagated  # Path broken (shouldn't happen if shortest_path succeeded)
+        The master rows the lift adds to the cascade are read into Python as
+        key values. Cascade *preview* (``Diagram.cascade(...).counts()``)
+        pays the same cost.
+        """
+        from .expression import U
+        from .table import FreeTable
 
-            attr_map = edge_props.get("attr_map", {})
-            aliased = edge_props.get("aliased", False)
-            child_ft = self._restricted_table(child)
-            child_attrs = self._restriction_attrs.get(child, set())
-
-            # The lift is existential: a master joins the cascade only if one
-            # of its part rows did, so the part's condition is never copied.
-            self._apply_propagation_rule_upward(
-                child_ft,
-                child_attrs,
-                parent,
-                attr_map,
-                aliased,
-                mode,
-                restrictions,
-                copy_allowed=False,
-            )
-            any_propagated = True
-
-        # Materialize the master's restriction so subsequent forward cascade
-        # doesn't produce self-referential subqueries. Replace the master's
-        # accumulated query restrictions with a literal value tuple.
-        if any_propagated and master_name in restrictions:
-            from .condition import make_condition
-            from .table import FreeTable
-
-            master_ft = self._restricted_table(master_name)
-            master_pk_values = master_ft.proj().to_arrays()
-            if mode == "cascade":
-                bare_master = FreeTable(self._connection, master_name)
-                if len(master_pk_values) > 0:
-                    materialized = make_condition(
-                        bare_master,
-                        master_pk_values,
-                        bare_master.restriction_attributes,
-                    )
-                    restrictions[master_name] = [materialized]
-                else:
-                    # No matching master rows — false restriction so master is
-                    # included with zero matches in counts/iter.
-                    restrictions[master_name] = [False]
-                self._restriction_attrs.setdefault(master_name, set())
-
-        for node, (restriction, attrs) in saved.items():
-            if restriction is None:
-                restrictions.pop(node, None)
+        # Edges are read from the full dependency graph: the cascade's graph is
+        # trimmed to the restricted tables before the final checks.
+        graph = self._connection.dependencies
+        for parent, child in reversed(list(zip(path, path[1:]))):
+            attr_map = _reference_edge(graph, parent, child)[1]["attr_map"]  # child attribute -> parent attribute
+            # A reference to a singleton master is a hidden attribute, which dj.U cannot
+            # name and which needs no matching: the master's one row owns every part row.
+            visible = [fk for fk in attr_map if not fk.startswith("_")]
+            if visible:
+                keys = (U(*visible) & rows).proj(**{attr_map[fk]: fk for fk in visible if fk != attr_map[fk]})
             else:
-                restrictions[node] = restriction
-            if attrs is None:
-                self._restriction_attrs.pop(node, None)
-            else:
-                self._restriction_attrs[node] = attrs
-
-        return any_propagated
+                keys = rows.proj()  # no common attributes: all of the parent if any rows, else none
+            rows = FreeTable(self._connection, parent) & keys
+        return rows
 
     def _edge_props(self, parent, child):
         """
         Return the FK edge properties for a direct ``parent → child`` foreign
-        key, or ``None`` if there is no such edge. When multiple parallel FKs
-        exist between the pair, the first one is returned (consistent with the
-        single-FK-path limitation documented on ``_propagate_part_to_master``).
+        key, or ``None`` if there is no such edge. Among parallel foreign keys
+        between the pair, a primary, unrenamed one is preferred, then a
+        primary one (see ``_reference_edge``).
         """
-        data = self.get_edge_data(parent, child)
-        if not data:
-            return None
-        return next(iter(data.values()))
+        edge = _reference_edge(self, parent, child)
+        return edge and edge[1]
 
     def counts(self):
         """
@@ -1266,6 +1393,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                 if len(result._restricted_table(node)) == 0:
                     result._restrict_conditions.pop(node)
                     result._restriction_attrs.pop(node, None)
+                    result._inexact_attrs.discard(node)
                     result.nodes_to_show.discard(node)
         else:
             # Unrestricted: check physical row counts
@@ -1289,8 +1417,12 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         # primary-key attribute of their own beyond what they inherit through
         # foreign keys. These are drawn with an underlined label. ("Schema
         # dimension" / "axis" is the documented term for such a table.)
-        # Filter nodes_to_show to only include nodes that exist in the graph
-        valid_nodes = self.nodes_to_show.intersection(set(self.nodes()))
+        # Filter nodes_to_show to only include nodes that exist in the graph.
+        # Sorted, because the rendered output follows this order: table names
+        # are strings, whose hashes are salted per process, so iterating the set
+        # would emit nodes, edges and clusters in a different order on every
+        # run (#1551).
+        valid_nodes = sorted(self.nodes_to_show.intersection(set(self.nodes())))
         for name in valid_nodes:
             foreign_attributes = set(
                 attr for p in self.in_edges(name, data=True) for attr in p[2]["attr_map"] if p[2]["primary"]
@@ -1298,12 +1430,25 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             self.nodes[name]["introduces_dimension"] = (
                 "primary_key" in self.nodes[name] and foreign_attributes < self.nodes[name]["primary_key"]
             )
-        # construct subgraph and rename nodes to class names. A MultiDiGraph is
-        # used so parallel FKs between the same pair of tables (e.g. a renamed
-        # FK alongside a direct one) survive to the renderer as distinct edges.
-        # Subgraph a plain MultiDiGraph copy — subgraphing/copying Diagram itself
-        # would try to instantiate Diagram() (which requires a `source`).
-        graph = nx.MultiDiGraph(nx.MultiDiGraph(self).subgraph(valid_nodes))
+        # Construct the drawing graph and rename nodes to class names. A
+        # MultiDiGraph is used so parallel FKs between the same pair of tables
+        # (e.g. a renamed FK alongside a direct one) survive to the renderer as
+        # distinct edges. It is built here in sorted order rather than with
+        # subgraph(): a subgraph view holding fewer than half of the nodes
+        # iterates them in set order. to_pydot() writes every node attribute
+        # into the dot source with str(), so the primary-key set is stored sorted.
+        graph = nx.MultiDiGraph()
+        for name in valid_nodes:
+            attrs = dict(self.nodes[name])
+            if "primary_key" in attrs:
+                attrs["primary_key"] = sorted(attrs["primary_key"])
+            graph.add_node(name, **attrs)
+        graph.add_edges_from(
+            sorted(
+                ((u, v, k, d) for u, v, k, d in self.edges(valid_nodes, keys=True, data=True) if v in graph),
+                key=lambda edge: (edge[0], edge[1], str(edge[2])),
+            )
+        )
         nx.set_node_attributes(graph, name="node_type", values={n: _get_tier(n) for n in graph})
         # relabel nodes to class names
         mapping = {node: lookup_class_name(node, self.context) or node for node in graph.nodes()}
@@ -1353,7 +1498,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
 
         # Group collapsed nodes by schema
         collapsed_by_schema = {}  # schema_name -> list of class_names
-        for class_name in nodes_to_collapse:
+        for class_name in sorted(nodes_to_collapse):
             full_name = class_to_full.get(class_name)
             if full_name:
                 schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
@@ -1524,6 +1669,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         """
         Encapsulate edge attr_map in double quotes for pydot compatibility.
 
+        A double quote inside, from a column name such as ``a"b`` or ``a'b`` (whose
+        repr is double-quoted), is escaped, so the DOT source stays valid.
+
         Modifies graph in place.
 
         See Also
@@ -1532,7 +1680,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         """
         for u, v, k, edgedata in graph.edges(keys=True, data=True):
             if "attr_map" in edgedata:
-                graph.edges[u, v, k]["attr_map"] = '"{0}"'.format(edgedata["attr_map"])
+                graph.edges[u, v, k]["attr_map"] = '"{0}"'.format(str(edgedata["attr_map"]).replace('"', '\\"'))
 
     @staticmethod
     def _encapsulate_node_names(graph: nx.MultiDiGraph) -> None:
@@ -1589,7 +1737,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         schema_map = {}  # class_name -> schema_name
         schema_modules = {}  # schema_name -> set of module names
 
-        for full_name in self.nodes_to_show:
+        for full_name in sorted(self.nodes_to_show):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
                 class_name = lookup_class_name(full_name, self.context) or full_name
@@ -1656,7 +1804,9 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                     if child != parent
                 )
                 if renames:
-                    edata["tooltip"] = renames
+                    # pydot quotes the value but leaves backslashes as they are: double
+                    # them, so a column name ending in one does not escape the closing quote
+                    edata["tooltip"] = renames.replace("\\", "\\\\")
 
         self._encapsulate_node_names(graph)
         self._encapsulate_edge_attributes(graph)
@@ -1734,13 +1884,24 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             else:
                 cls = self._resolve_class(name)
                 if cls is not None:
-                    description = cls().describe(context=self.context).split("\n")
+                    try:
+                        with warnings.catch_warnings():
+                            # describe() warns when alter() cannot read its text back;
+                            # that does not concern the tooltip
+                            warnings.simplefilter("ignore")
+                            description = cls().describe(context=self.context).split("\n")
+                    except DataJointError as error:
+                        # one table that cannot be described must not stop the whole diagram:
+                        # its tooltip shows only its name
+                        logger.debug("No definition in the tooltip of %s: %s", name, error)
+                        description = [name]
                     description = (
                         ("-" * 30 if q.startswith("---") else (q.replace("->", "&#8594;") if "->" in q else q.split(":")[0]))
                         for q in description
                         if not q.startswith("#")
                     )
-                    node.set_tooltip("&#13;".join(description))
+                    # backslashes doubled, as in the edge tooltip
+                    node.set_tooltip("&#13;".join(description).replace("\\", "\\\\"))
                 # Strip module prefix from label if it matches the cluster label
                 display_name = name
                 if name in part_names:
@@ -1833,9 +1994,11 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                     fontname=fontname,  # the node font, not Graphviz's Times default
                 )
                 node_by_name = {n.get_name().strip('"'): n for n in nodes}
-                # masters in this schema that have at least one part present
+                # masters in this schema that have at least one part present,
+                # in sorted order so the entity clusters are emitted in a fixed
+                # order (#1551)
                 masters_here = {}
-                for pn in part_names:
+                for pn in sorted(part_names):
                     mn = part_master[pn]
                     if pn in node_by_name and mn in node_by_name:
                         masters_here.setdefault(mn, []).append(pn)
@@ -1884,11 +2047,11 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         """
         theme_name = self._connection._config.display.diagram_theme
         if theme_name == "auto":
-            svg = self.make_dot(theme="light").create_svg().decode()
+            svg = self.make_dot(theme="light").create_svg(encoding="utf-8").decode("utf-8")
             # Insert the adaptive style block right after the opening <svg ...>.
             insert_at = svg.find(">", svg.find("<svg")) + 1
             return svg[:insert_at] + "\n" + _adaptive_style_block() + svg[insert_at:]
-        return self.make_dot().create_svg().decode()
+        return self.make_dot().create_svg(encoding="utf-8").decode("utf-8")
 
     def make_svg(self):
         from IPython.display import SVG
@@ -1896,7 +2059,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         return SVG(self.svg_string())
 
     def make_png(self):
-        return io.BytesIO(self.make_dot().create_png())
+        return io.BytesIO(self.make_dot().create_png(encoding="utf-8"))
 
     def make_image(self):
         if plot_active:
@@ -1959,7 +2122,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         schema_map = {}  # class_name -> schema_name
         schema_modules = {}  # schema_name -> set of module names
 
-        for full_name in self.nodes_to_show:
+        for full_name in sorted(self.nodes_to_show):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
                 class_name = lookup_class_name(full_name, self.context) or full_name
@@ -2144,10 +2307,10 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             with open(filename, "wb") as f:
                 f.write(self.make_png().getbuffer().tobytes())
         elif format.lower() == "svg":
-            with open(filename, "w") as f:
+            with open(filename, "w", encoding="utf-8") as f:
                 f.write(self.make_svg().data)
         elif format.lower() == "mermaid":
-            with open(filename, "w") as f:
+            with open(filename, "w", encoding="utf-8") as f:
                 f.write(self.make_mermaid())
         else:
             raise DataJointError("Unsupported file format")

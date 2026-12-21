@@ -5,7 +5,7 @@ This module provides the Codec base class for creating custom data types
 that extend DataJoint's native type system. Codecs provide encode/decode
 semantics for complex Python objects.
 
-Codecs auto-register when subclassed - no decorator needed (Python 3.10+).
+Codecs auto-register when subclassed - no decorator needed.
 
 Example:
 
@@ -65,8 +65,6 @@ _entry_points_loaded: bool = False
 class Codec(ABC):
     """
     Base class for codec types. Subclasses auto-register by name.
-
-    Requires Python 3.10+.
 
     Attributes
     ----------

@@ -78,11 +78,16 @@ def conn(
     reset : bool, optional
         If True, reset existing connection. Default False.
     use_tls : bool or dict, optional
-        TLS encryption option: True (required), False (no TLS),
-        None (preferred, default), or dict for manual configuration
-        (TLS required; ``ca``, ``cert``, ``key``; with ``ca``, the server
-        certificate is verified). The existing connection is reconnected with
-        these unless it already satisfies them.
+        TLS encryption option. None (default): ``database.use_tls`` from
+        config; when that is unset too, TLS when the server offers it, without
+        verifying the server certificate, and no TLS otherwise. True: TLS
+        required, without verifying the server certificate. False: no TLS.
+        A dict: TLS required, configured with the keys ``ca``, ``capath``,
+        ``cert``, ``key``, ``password``, ``cipher``, ``check_hostname`` and
+        ``verify_mode``; with ``ca``, the server certificate is verified
+        (on MySQL, unless ``verify_mode`` turns verification off).
+        Another key raises DataJointError. The existing connection is
+        reconnected with these unless it already satisfies them.
 
     Returns
     -------
@@ -120,6 +125,34 @@ def _warn_if_mariadb(version_str: str) -> None:
             f"MariaDB is not officially supported by DataJoint 2.x "
             f"(server reports {version_str}). Compatibility is best-effort "
             f"and may break in future releases.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+MIN_MYSQL_VERSION = (8, 0, 18)
+
+
+def _warn_if_old_mysql(version_str: str) -> None:
+    """
+    Emit a UserWarning if `version_str` is a MySQL release older than MIN_MYSQL_VERSION.
+
+    DataJoint warns rather than refuses: older servers return correct results, but
+    cannot decorrelate the NOT EXISTS subquery that DataJoint emits for the complement
+    of a restriction (A - B) in some positions.  MariaDB and unparsable version strings
+    are ignored.
+    """
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version_str)
+    if "MariaDB" in version_str or match is None:
+        return
+    if tuple(int(v) for v in match.groups()) < MIN_MYSQL_VERSION:
+        minimum = ".".join(str(v) for v in MIN_MYSQL_VERSION)
+        warnings.warn(
+            f"DataJoint requires MySQL {minimum} or later (server reports {version_str}). "
+            f"Older servers return correct results, but the complement of a restriction "
+            f"(A - B) inside a DELETE, a HAVING clause or an OR condition can be orders of "
+            f"magnitude slower. This affects deletes restricted by A - B, jobs refresh and "
+            f"populate(reserve_jobs=True). Upgrade the server to MySQL {minimum} or later.",
             UserWarning,
             stacklevel=3,
         )
@@ -167,11 +200,15 @@ class Connection:
     port : int, optional
         Port number. Overridden if specified in host.
     use_tls : bool or dict, optional
-        TLS encryption option: True (required), False (no TLS),
-        None (default; ``database.use_tls`` from config, and TLS if the
-        server supports it when that is unset), or dict for manual
-        configuration (TLS required; ``ca``, ``cert``, ``key``; with ``ca``,
-        the server certificate is verified).
+        TLS encryption option. None (default): ``database.use_tls`` from
+        config; when that is unset too, TLS when the server offers it, without
+        verifying the server certificate, and no TLS otherwise. True: TLS
+        required, without verifying the server certificate. False: no TLS.
+        A dict: TLS required, configured with the keys ``ca``, ``capath``,
+        ``cert``, ``key``, ``password``, ``cipher``, ``check_hostname`` and
+        ``verify_mode``; with ``ca``, the server certificate is verified
+        (on MySQL, unless ``verify_mode`` turns verification off).
+        Another key raises DataJointError.
 
     Attributes
     ----------
@@ -235,7 +272,9 @@ class Connection:
             )
             self.connection_id = self.adapter.get_connection_id(self._conn)
             if self.adapter.backend == "mysql":
-                _warn_if_mariadb(self.query("SELECT @@version").fetchone()[0])
+                version = self.query("SELECT @@version").fetchone()[0]
+                _warn_if_mariadb(version)
+                _warn_if_old_mysql(version)
         else:
             raise errors.LostConnectionError(
                 f"Connection failed {self.conn_info['user']}@{self.conn_info['host']}:{self.conn_info['port']}"
@@ -278,7 +317,9 @@ class Connection:
             return
         if use_tls is True and isinstance(current, dict):
             return
-        if self.in_transaction:
+        # The recorded flag, not in_transaction: a transaction lost with a connection
+        # found dead must still block the reconnect, which would continue it in autocommit.
+        if self._in_transaction:
             raise errors.DataJointError("Cannot change use_tls of a connection during a transaction.")
         logger.info("Reconnecting with use_tls=%r (connection was made with use_tls=%r).", use_tls, current)
         self.close()
@@ -395,10 +436,11 @@ class Connection:
 
         Raises
         ------
-        Exception
-            If the connection is closed.
+        LostConnectionError
+            If the server does not respond: the connection was closed or lost.
         """
-        self.adapter.ping(self._conn)
+        if not self.adapter.ping(self._conn):
+            raise errors.LostConnectionError("The database server did not respond to a ping.")
 
     @property
     def is_connected(self) -> bool:
@@ -484,8 +526,12 @@ class Connection:
         if reconnect is None:
             reconnect = self._config["database.reconnect"]
         logger.debug("Executing SQL:" + query[:query_log_max_length])
-        cursor = self.adapter.get_cursor(self._conn, as_dict=as_dict)
         try:
+            if self._is_closed:
+                # Closed by close(), or found dead by is_connected. The PostgreSQL
+                # client refuses even to open a cursor on a closed connection.
+                raise errors.LostConnectionError("The connection is closed.")
+            cursor = self.adapter.get_cursor(self._conn, as_dict=as_dict)
             self._execute_query(cursor, query, args, suppress_warnings)
         except errors.LostConnectionError:
             if not reconnect:
@@ -528,8 +574,9 @@ class Connection:
         bool
             True if a transaction is in progress.
         """
-        self._in_transaction = self._in_transaction and self.is_connected
-        return self._in_transaction
+        # No ping here: a transaction lost with its connection must stay recorded
+        # until the next query, which then raises instead of reconnecting silently.
+        return self._in_transaction and not self._is_closed
 
     def start_transaction(self) -> None:
         """
