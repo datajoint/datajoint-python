@@ -13,6 +13,7 @@ from collections import defaultdict
 
 import networkx as nx
 
+from .declare import SINGLETON_ATTRIBUTE
 from .errors import DataJointError
 
 
@@ -212,7 +213,10 @@ class Dependencies(nx.MultiDiGraph):
             props = dict(
                 primary=set(fk["attr_map"]) <= set(pks[fk["referencing_table"]]),
                 attr_map=fk["attr_map"],
-                aliased=any(k != v for k, v in fk["attr_map"].items()),
+                # A reference to a singleton table is stored in a hidden attribute named
+                # after it (``_settings`` -> ``_singleton``). Its key and value differ,
+                # but it renames nothing a query can see, so it does not count as renamed.
+                aliased=any(k != v for k, v in fk["attr_map"].items() if v != SINGLETON_ATTRIBUTE),
                 multi=set(fk["attr_map"]) != set(pks[fk["referencing_table"]]),
             )
             self.add_edge(

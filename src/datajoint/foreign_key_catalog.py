@@ -14,7 +14,9 @@ write they guard, so a refused write leaves an open transaction usable:
 
 - ``insert``, ``insert1`` and ``update1`` raise ``IntegrityError`` when a row
   refers to a parent row that does not exist. A row whose foreign-key
-  attributes include a NULL is not checked, as on the servers.
+  attributes include a NULL is not checked, as on the servers. A reference to
+  a singleton table, whose hidden attribute inserts never name, is checked
+  against the singleton table's one row.
 - ``insert(replace=True)`` raises ``IntegrityError`` when rows elsewhere refer
   to a row it would replace, as the servers' foreign keys refuse its delete.
 - ``delete_quick`` raises ``IntegrityError`` when rows elsewhere refer to the
@@ -30,6 +32,7 @@ import itertools
 from collections import defaultdict
 from typing import Any
 
+from .declare import SINGLETON_ATTRIBUTE
 from .errors import IntegrityError
 
 # Distinct foreign-key values checked per query
@@ -184,6 +187,24 @@ def _check_values(connection, fk: dict[str, Any], keys: list[tuple]) -> None:
             raise _violation(adapter, fk, "Cannot add or update a child row")
 
 
+def _is_singleton_reference(fk: dict[str, Any]) -> bool:
+    """
+    Whether ``fk`` refers to a singleton table.
+
+    Its one column is hidden: inserts never name it, and its default, ``true``,
+    matches the singleton table's one row. Such a row has a parent exactly when
+    the singleton table has its row.
+    """
+    return fk["ref_columns"] == [SINGLETON_ATTRIBUTE]
+
+
+def _check_singleton_row(connection, fk: dict[str, Any]) -> None:
+    """Raise if the singleton table that ``fk`` refers to has no row."""
+    adapter = connection.adapter
+    if not connection.query(f"SELECT 1 FROM {_full_name(adapter, fk['parent'])} LIMIT 1").fetchone():
+        raise _violation(adapter, fk, "Cannot add or update a child row")
+
+
 def _child_foreign_keys(table) -> list[dict[str, Any]]:
     return _foreign_keys(table.connection, "f.child_schema = %s AND f.child_table = %s", (table.database, table.table_name))
 
@@ -201,6 +222,10 @@ def check_insert_rows(table, rows: list[dict[str, Any]]) -> None:
         ``values`` (encoded values, None where the placeholder is not ``%s``).
     """
     for fk in _child_foreign_keys(table):
+        if _is_singleton_reference(fk):
+            if rows:
+                _check_singleton_row(table.connection, fk)
+            continue
         keys = set()
         for row in rows:
             entry = dict(zip(row["names"], zip(row["placeholders"], row["values"])))
@@ -219,7 +244,10 @@ def check_insert_rows(table, rows: list[dict[str, Any]]) -> None:
 def check_insert_query(table, fields: list[str], select_sql: str) -> None:
     """Check that the rows of an INSERT ... SELECT refer to existing parent rows."""
     for fk in _child_foreign_keys(table):
-        if set(fk["columns"]) <= set(fields):  # columns left out are NULL or default
+        if _is_singleton_reference(fk):
+            if table.connection.query(f"SELECT 1 FROM ({select_sql}) AS v LIMIT 1").fetchone():
+                _check_singleton_row(table.connection, fk)
+        elif set(fk["columns"]) <= set(fields):  # columns left out are NULL or default
             if table.connection.query(_missing_parent_sql(table.adapter, fk, f"({select_sql})")).fetchone():
                 raise _violation(table.adapter, fk, "Cannot add or update a child row")
 
