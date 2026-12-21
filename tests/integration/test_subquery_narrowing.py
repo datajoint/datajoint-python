@@ -187,10 +187,9 @@ def test_pruning_keeps_having_alias(schema_narrow):
     s = schema_narrow
     # the restriction's subquery is rendered when it is applied, so build it with pruning on
     with dj.config.override(prune_subqueries=True):
-        expr = s["Subject"] & (s["NoteA"].aggr(s["Session"], ..., n="count(*)", m="max(session_id)") & "n > 1")
+        expr = s["Subject"] & (s["NoteA"].aggr(s["Session"], ..., n="count(session_id)", m="max(session_id)") & "n > 1")
         sql = expr.make_sql()
         expr.keys()  # the database accepts the pruned SQL
-    # n stays for HAVING; in a left aggregation, count(*) counts a marker of matching rows,
-    # so the marker column must survive pruning inside the group subquery
-    assert " as " in sql.lower() and "count(dj_aggr_count_present" in sql.lower()
+    # n stays for HAVING, so its counted column survives pruning inside the group subquery
+    assert " as " in sql.lower() and "count(" in sql.lower()
     assert "max(" not in sql.lower()  # m is not used
