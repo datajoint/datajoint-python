@@ -151,8 +151,10 @@ jobs:
         run: |
           python -m pip install packaging==26.3
           # The test extra installs pyarrow and polars; pin them at their
-          # minimums too, since the newest pyarrow needs NumPy 2.
-          python .github/scripts/minimum_requirements.py --python 3.11 --extra arrow --extra polars > "$RUNNER_TEMP/minimum.txt"
+          # minimums too, since the newest pyarrow needs NumPy 2. It also
+          # installs s3fs, which the S3 store tests run on; pin it at its
+          # minimum, which pins fsspec at the same release.
+          python .github/scripts/minimum_requirements.py --python 3.11 --extra arrow --extra polars --extra s3 > "$RUNNER_TEMP/minimum.txt"
           cat "$RUNNER_TEMP/minimum.txt"
 
       - name: Install package with test extras
