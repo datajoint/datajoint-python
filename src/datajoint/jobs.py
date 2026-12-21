@@ -374,6 +374,8 @@ class Job(Table):
               (at any age when stale_timeout is 0)
 
         4. Remove orphaned jobs: reserved jobs older than orphan_timeout (if specified)
+        5. Remove pending jobs whose keys are already in the target, at any age.
+           ``populate(reserve_jobs=True)`` does not reserve them.
         """
         # Ensure jobs table exists
         if not self.is_declared:
@@ -459,6 +461,11 @@ class Job(Table):
                 (self & key).delete_quick()
                 self.insert1({**key, "status": "pending", "priority": priority})
                 result["orphaned"] += 1
+
+        # 5. Pending jobs whose keys are already in the target have nothing left to do:
+        # populate() takes only keys not yet in the target, so these would stay pending.
+        # Reserved jobs are left to their workers.
+        result["removed"] += self.pending.restrict(self._target.proj(), semantic_check=False).delete_quick(get_count=True)
 
         return result
 

@@ -201,7 +201,7 @@ def test_configured_stale_timeout_zero_means_no_grace_period(pipeline):
 def test_refresh_cleanup_is_set_based(pipeline, monkeypatch):
     """Cleanup issues a fixed number of statements, not one per vanished key."""
     Raw, Proc = pipeline
-    n = 20
+    n = 40
     with dj.config.override(jobs={"keep_completed": True}):
         Raw.insert([dict(raw_id=i, v=float(i)) for i in range(n)])
         Proc.populate(reserve_jobs=True)
@@ -223,5 +223,5 @@ def test_refresh_cleanup_is_set_based(pipeline, monkeypatch):
         assert result["removed"] == n
         assert len(Proc.jobs) == 0
         deletes = [sql for sql in queries if sql.lstrip().upper().startswith("DELETE")]
-        assert 1 <= len(deletes) <= 2
+        assert 1 <= len(deletes) <= 3  # vanished records, stale jobs, pending jobs already in the target
         assert len(queries) < n
