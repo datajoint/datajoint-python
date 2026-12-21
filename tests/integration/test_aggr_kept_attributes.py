@@ -258,6 +258,75 @@ def test_top_ordered_by_aggregate_expression(tables):
     assert rows(top, "subject_id", "n_sessions") == [(1, 2)]
 
 
+# --- A complement on a kept attribute ----------------------------------------------------------
+
+
+@pytest.fixture
+def labs(schema_by_backend):
+    """Animals that reference a lab in a secondary attribute, their visits, and recorded weights."""
+    schema = schema_by_backend
+
+    @schema
+    class Lab(dj.Lookup):
+        definition = """
+        lab : varchar(16)
+        ---
+        closed : int32
+        """
+        contents = [("a", 0), ("b", 1)]
+
+    @schema
+    class Animal(dj.Entry):
+        definition = """
+        animal_id : int32
+        ---
+        -> Lab
+        weight : int32
+        """
+
+    @schema
+    class Visit(dj.Entry):
+        definition = """
+        -> Animal
+        visit_id : int32
+        """
+
+    @schema
+    class Weighing(dj.Entry):
+        definition = """
+        weighing_id : int32
+        ---
+        weight : int32
+        """
+
+    Animal.insert([(1, "a", 20), (2, "b", 25), (3, "b", 30), (4, "a", 25)])
+    Visit.insert([(1, 1), (1, 2), (2, 1), (3, 1)])
+    Weighing.insert([(1, 25)])
+    return Lab, Animal, Visit, Weighing
+
+
+def test_complement_on_kept_attribute(labs):
+    """``per_animal - (Lab & ...)`` correlates on the kept ``lab``; MySQL rejected it in HAVING."""
+    Lab, Animal, Visit, Weighing = labs
+    per_animal = Animal.aggr(Visit, "lab", n="count(visit_id)")
+    assert rows(per_animal - (Lab & "closed = 1"), "animal_id", "lab", "n") == [(1, "a", 2), (4, "a", 0)]
+    assert rows(per_animal - (Lab & {"lab": "b"}).proj(), "animal_id") == [(1,), (4,)]
+    assert rows(per_animal.restrict(dj.Not(Lab & "closed = 1")), "animal_id") == [(1,), (4,)]
+    # The positive restriction is unchanged.
+    assert rows(per_animal & (Lab & "closed = 1"), "animal_id") == [(2,), (3,)]
+    assert rows(per_animal & (Lab & {"lab": "b"}).proj(), "animal_id") == [(2,), (3,)]
+
+
+def test_complement_on_kept_attribute_without_lineage(labs):
+    """A complement by an unrelated table that shares the name of a kept attribute."""
+    Lab, Animal, Visit, Weighing = labs
+    per_animal = Animal.aggr(Visit.proj(), "weight", n="count(*)", exclude_nonmatching=True)
+    q = per_animal.restrict(dj.Not(Weighing.proj("weight")), semantic_check=False)
+    assert rows(q, "animal_id", "weight", "n") == [(1, 20, 2), (3, 30, 1)]
+    q = per_animal.restrict(Weighing.proj("weight"), semantic_check=False)
+    assert rows(q, "animal_id", "weight", "n") == [(2, 25, 1)]
+
+
 # --- Only a grouping operand built from keyed tables has one value per group ----------------------
 
 

@@ -327,9 +327,15 @@ class QueryExpression:
         except StopIteration:
             pass  # all ok
         # If the new condition uses any new attributes, a subquery is required.
-        # However, Aggregation's HAVING statement works fine with aliased attributes.
+        # However, Aggregation's HAVING statement works fine with aliased attributes,
+        # except inside a correlated NOT EXISTS on a kept attribute: MySQL then resolves
+        # the name to the input column, not to the selected ANY_VALUE, and rejects it. The
+        # aggregation is then wrapped and the condition goes in the WHERE clause around it.
         need_subquery = (
-            isinstance(self, Union) or (not isinstance(self, Aggregation) and self.heading.new_attributes) or self._top
+            isinstance(self, Union)
+            or (not isinstance(self, Aggregation) and self.heading.new_attributes)
+            or (isinstance(self, Aggregation) and any(self._is_kept(name) for name in attributes.correlated))
+            or self._top
         )
         if need_subquery:
             result = self.make_subquery()
@@ -1556,6 +1562,12 @@ class Aggregation(QueryExpression):
     def where_clause(self):
         return "" if not self._left_restrict else " WHERE (%s)" % ")AND(".join(str(s) for s in self._left_restrict)
 
+    def _is_kept(self, name):
+        """Whether ``name`` is a kept attribute, selected as ``ANY_VALUE(...)``."""
+        return name in self.heading.names and (
+            _source_attribute(self.heading[name].attribute_expression, name) in self._any_value
+        )
+
     def _orders_by_kept_attribute(self, selected):
         """
         Whether the ORDER BY of dj.Top names a kept attribute, and only selected attributes.
@@ -1566,9 +1578,7 @@ class Aggregation(QueryExpression):
         grouped query: an aggregate, such as ``count(*)`` or ``count(session_id)``, is
         valid only there.
         """
-        kept = {
-            name for name in selected if _source_attribute(self.heading[name].attribute_expression, name) in self._any_value
-        }
+        kept = {name for name in selected if self._is_kept(name)}
         if not kept:
             return False
         order_by = self._top.order_by if self._top.order_by is not None else ["KEY"]

@@ -154,3 +154,28 @@ def test_aggregation_over_a_keyless_group_is_keyed(tables, keyless):
     assert per_parent._built_from_keyed_tables()
     sql = per_parent.aggr(child, "n_tags", n="count(child_id)").make_sql()
     assert f"ANY_VALUE({q('n_tags')}) as {q('n_tags')}" in sql
+
+
+def test_complement_on_kept_attribute_wraps_the_aggregation(tables):
+    """
+    A correlated NOT EXISTS on a kept attribute goes in a WHERE around the aggregation.
+
+    In HAVING, MySQL resolves the name inside the subquery to the input column, not to the
+    selected ANY_VALUE, and rejects it. A positive restriction stays in the grouped query.
+    """
+    dj = importlib.import_module("datajoint")
+    expression = importlib.import_module("datajoint.expression")
+    parent, child, q = tables
+    labels = make_table(parent.connection, "lab", ["label"], [], {})
+    per_parent = parent.aggr(child, "label", n="count(child_id)")
+    for result in (
+        per_parent.restrict(dj.Not(labels), semantic_check=False),
+        per_parent.restrict(dj.Not(labels.proj()), semantic_check=False),
+    ):
+        assert not isinstance(result, expression.Aggregation)
+        assert isinstance(result.support[0], expression.Aggregation)
+        assert "NOT EXISTS" in result.make_sql()
+    assert isinstance(per_parent.restrict(labels, semantic_check=False), expression.Aggregation)
+    # A complement on the primary key needs no wrapper.
+    parents = make_table(parent.connection, "other", ["parent_id"], [], {})
+    assert isinstance(per_parent.restrict(dj.Not(parents), semantic_check=False), expression.Aggregation)
