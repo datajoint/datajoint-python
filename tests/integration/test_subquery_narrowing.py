@@ -106,6 +106,16 @@ def test_insert_from_union(schema_narrow):
 
 
 @pytest.mark.backend_agnostic
+def test_insert_from_key_only_union(schema_narrow):
+    """Insert the rows of a union of primary keys only, one operand restricted (#1658)."""
+    s = schema_narrow
+    keys = (s["NoteA"] & "a_val > 10").proj() + s["NoteB"].proj()  # subjects 2, 3, 4
+    s["Target"].insert(keys)
+    rows = {r["subject_id"]: (r["a_val"], r["b_val"]) for r in s["Target"].to_dicts()}
+    assert rows == {2: (None, None), 3: (None, None), 4: (None, None)}
+
+
+@pytest.mark.backend_agnostic
 def test_union_with_having_operand(schema_narrow):
     """A key-only union whose operand is an Aggregation restricted by HAVING."""
     s = schema_narrow
