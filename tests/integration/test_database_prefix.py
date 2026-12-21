@@ -1,5 +1,5 @@
 """
-The database_prefix deprecation warning names no release that has already shipped (#1675).
+The database_prefix deprecation warning names the release that removes it (2.5), not a shipped one (#1675).
 
 ``database.database_prefix`` is deprecated. ``Schema.activate()`` warns when it is set, and the
 prefix is not applied to schema names.
@@ -30,7 +30,7 @@ def test_prefix_warning_names_no_shipped_release(connection_by_backend, schema_n
     messages = [str(w.message) for w in record if "database_prefix" in str(w.message)]
     assert messages
     for message in messages:
-        assert "removed in a future release" in message
+        assert "removed in DataJoint 2.5" in message
         assert "2.3" not in message
     assert schema.database == schema_name  # the prefix is not applied
 
