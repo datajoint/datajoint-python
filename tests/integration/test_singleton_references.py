@@ -337,6 +337,31 @@ def test_part_of_a_singleton_master_through_another_part(schema_singleton_refs):
     assert len(Rig()) == 0 and len(Rig.Channel()) == 0 and len(Rig.Gain()) == 0
 
 
+def test_replace_of_a_referenced_singleton_row_is_refused(tables):
+    """Replacing deletes the old row first, which the rows that reference it refuse."""
+    Settings, Mode, Run, Both = (tables[n] for n in ("Settings", "Mode", "Run", "Both"))
+    Settings.insert1({"level": 3})
+    Run.insert1({"run": 1})
+    with pytest.raises(dj.errors.IntegrityError):
+        Settings.insert1({"level": 4}, replace=True)
+    assert Settings.fetch1("level") == 3
+    with pytest.raises(dj.errors.IntegrityError):
+        Settings.insert(Settings.proj(level="level + 1"), replace=True)
+    assert Settings.fetch1("level") == 3
+    assert Run.to_dicts() == [{"run": 1, "note": ""}]
+
+    # A singleton row that no row references is replaced.
+    Mode.insert1({"mode": "fast"})
+    Mode.insert1({"mode": "slow"}, replace=True)
+    assert Mode.fetch1("mode") == "slow"
+    Mode.insert(Mode.proj(mode="'quick'"), replace=True)
+    assert Mode.fetch1("mode") == "quick"
+    assert len(Both) == 0
+    Run.delete_quick()
+    Settings.insert1({"level": 4}, replace=True)
+    assert Settings.fetch1("level") == 4
+
+
 def test_singleton_lookup_with_contents(schema_singleton_refs, tables):
     """A singleton Lookup is filled from its contents, which inserts with skip_duplicates."""
     defaults = type("Defaults", (dj.Lookup,), {"definition": "---\nlevel : int32", "contents": [{"level": 1}]})

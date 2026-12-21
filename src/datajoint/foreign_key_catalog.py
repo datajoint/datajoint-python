@@ -19,6 +19,7 @@ write they guard, so a refused write leaves an open transaction usable:
   against the singleton table's one row.
 - ``insert(replace=True)`` raises ``IntegrityError`` when rows elsewhere refer
   to a row it would replace, as the servers' foreign keys refuse its delete.
+  Replacing the row of a singleton table is refused when rows refer to it.
 - ``delete_quick`` raises ``IntegrityError`` when rows elsewhere refer to the
   rows it would remove. ``delete`` removes the referring rows first, so its
   cascade passes the check.
@@ -304,6 +305,19 @@ def _referring_row_sql(adapter, fk: dict[str, Any], source: str) -> str:
     )
 
 
+def _check_singleton_referenced(connection, fk: dict[str, Any]) -> None:
+    """
+    Raise if a row of the child table refers to the row of the singleton table that ``fk`` refers to.
+
+    A replacing insert into a singleton table always overwrites its one row,
+    whose hidden key inserts never name, so the referring rows are found
+    through the row stored in the singleton table.
+    """
+    adapter = connection.adapter
+    if connection.query(_referring_row_sql(adapter, fk, _full_name(adapter, fk["parent"]))).fetchone():
+        raise _violation(adapter, fk, "Cannot delete or update a parent row")
+
+
 def check_replace_rows(table, rows: list[dict[str, Any]]) -> None:
     """
     Raise if rows elsewhere refer to a row that ``insert(replace=True)`` would replace.
@@ -322,6 +336,10 @@ def check_replace_rows(table, rows: list[dict[str, Any]]) -> None:
     adapter = table.adapter
     q = adapter.quote_identifier
     for fk in _parent_foreign_keys(table):
+        if _is_singleton_reference(fk):
+            if rows:
+                _check_singleton_referenced(table.connection, fk)
+            continue
         found: set[tuple] = set()
         for row in rows:
             entry = dict(zip(row["names"], zip(row["placeholders"], row["values"])))
@@ -347,7 +365,10 @@ def check_replace_rows(table, rows: list[dict[str, Any]]) -> None:
 def check_replace_query(table, fields: list[str], select_sql: str) -> None:
     """Raise if rows elsewhere refer to a row that an ``INSERT ... SELECT`` with replace would replace."""
     for fk in _parent_foreign_keys(table):
-        if set(fk["ref_columns"]) <= set(fields):
+        if _is_singleton_reference(fk):
+            if table.connection.query(f"SELECT 1 FROM ({select_sql}) AS v LIMIT 1").fetchone():
+                _check_singleton_referenced(table.connection, fk)
+        elif set(fk["ref_columns"]) <= set(fields):
             if table.connection.query(_referring_row_sql(table.adapter, fk, f"({select_sql})")).fetchone():
                 raise _violation(table.adapter, fk, "Cannot delete or update a parent row")
 
