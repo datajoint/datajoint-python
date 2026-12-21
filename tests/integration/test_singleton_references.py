@@ -291,7 +291,7 @@ def test_part_of_a_singleton_master(schema_singleton_refs, tables):
     ]
 
     # Parts are deleted with their master, and not alone unless asked.
-    with pytest.raises(dj.DataJointError):
+    with pytest.raises(dj.DataJointError, match="before its master"):
         (Single.Item & "item = 1").delete(prompt=False, part_integrity="enforce")
     assert Single.cascade().counts()[Single.Item.full_table_name] == 2
     # A part row lifts to the master's one row, which brings its other part rows.
@@ -338,7 +338,7 @@ def test_part_of_a_singleton_master_through_another_part(schema_singleton_refs):
     Rig.insert1({"name": "a"})
     Rig.Channel.insert([{"channel": 1}, {"channel": 2}])
     Rig.Gain.insert([{"channel": 1, "setting": 0, "gain": 1.0}, {"channel": 2, "setting": 0, "gain": 2.0}])
-    with pytest.raises(dj.DataJointError):
+    with pytest.raises(dj.DataJointError, match="before its master"):
         (Rig.Gain & "channel = 1").delete(prompt=False, part_integrity="enforce")
     lifted = (Rig.Gain & "channel = 1").cascade().counts()
     assert lifted[Rig.full_table_name] == 1
@@ -407,6 +407,135 @@ def test_parts_of_a_singleton_master_reach_its_one_row_by_every_chain(schema_sin
         assert counts[part.full_table_name] == 1, part.full_table_name
     (Rig.Pair & "label = 1").delete(prompt=False)
     for table in (Rig, Rig.Segment, Rig.Label, Rig.Mark, Rig.Pair, Rig.Note):
+        assert len(table()) == 0
+
+
+def test_bounded_expansion_over_a_singleton_master_group(schema_singleton_refs):
+    """
+    max_steps counts the foreign keys from the seed to a row; the foreign keys
+    between a master and its parts cost no step, even when a part reaches its
+    singleton master by two chains.
+    """
+
+    @schema_singleton_refs
+    class Operator(dj.Lookup):
+        definition = """
+        operator : int32
+        """
+
+    @schema_singleton_refs
+    class Rig(dj.Lookup):
+        definition = """
+        ---
+        name : varchar(16)
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment : int32
+            ---
+            -> master
+            -> Operator
+            """
+
+        class Mark(dj.Part):
+            definition = """
+            x : int32
+            ---
+            -> master
+            -> Rig.Segment
+            """
+
+    @schema_singleton_refs
+    class Use(dj.Entry):
+        definition = """
+        -> Rig.Mark
+        use : int32
+        """
+
+    @schema_singleton_refs
+    class Review(dj.Entry):
+        definition = """
+        -> Use
+        """
+
+    Operator.insert1({"operator": 1})
+    Rig.insert1({"name": "a"})
+    Rig.Segment.insert1({"segment": 1, "operator": 1})
+    Rig.Mark.insert1({"x": 1, "segment": 1})
+    Use.insert1({"x": 1, "use": 1})
+    Review.insert1({"x": 1, "use": 1})
+    group = [Rig, Rig.Segment, Rig.Mark]
+
+    def reached(seed, direction, steps):
+        counts = dj.Diagram.expand(seed, direction, max_steps=steps).counts()
+        return {name for name, n in counts.items() if n}
+
+    def names(*tables):
+        return {table.full_table_name for table in tables}
+
+    # Down from the operator: one step reaches the segment, which brings the whole group.
+    assert reached(Operator(), "down", 0) == names(Operator)
+    assert reached(Operator(), "down", 1) == names(Operator, *group)
+    assert reached(Operator(), "down", 2) == names(Operator, *group, Use)
+    assert reached(Operator(), "down", 3) == names(Operator, *group, Use, Review)
+    # A part as the seed brings its group at no cost.
+    assert reached(Rig.Mark(), "down", 0) == names(*group)
+    assert reached(Rig.Mark(), "down", 1) == names(*group, Use)
+    # Up from the review: the second step reaches the mark and its group, the third the operator.
+    assert reached(Review(), "up", 1) == names(Review, Use)
+    assert reached(Review(), "up", 2) == names(Review, Use, *group)
+    assert reached(Review(), "up", 3) == names(Review, Use, *group, Operator)
+
+
+def test_enforce_cascade_through_a_singleton_master_and_its_part(schema_singleton_refs):
+    """
+    part_integrity="enforce" checks a singleton master and its part reached by one cascade.
+
+    The master's key is its hidden ``_singleton``, which the part holds under the
+    name of its reference (``_single2``).
+    """
+
+    @schema_singleton_refs
+    class Single(dj.Lookup):
+        definition = """
+        ---
+        value : int32
+        """
+
+    @schema_singleton_refs
+    class Other(dj.Lookup):
+        definition = """
+        other : int32
+        ---
+        -> Single
+        """
+
+    @schema_singleton_refs
+    class Single2(dj.Lookup):
+        definition = """
+        ---
+        v : int32
+        -> Other
+        """
+
+        class Item(dj.Part):
+            definition = """
+            item : int32
+            ---
+            -> master
+            -> Other
+            """
+
+    Single.insert1({"value": 1})
+    Other.insert1({"other": 1})
+    Single2.insert1({"v": 1, "other": 1})
+    Single2.Item.insert1({"item": 1, "other": 1})
+    counts = Single().cascade(part_integrity="enforce").counts()
+    for table in (Single, Other, Single2, Single2.Item):
+        assert counts[table.full_table_name] == 1, table.full_table_name
+    Single.delete(prompt=False, part_integrity="enforce")
+    for table in (Single, Other, Single2, Single2.Item):
         assert len(table()) == 0
 
 

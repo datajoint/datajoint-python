@@ -1400,6 +1400,85 @@ def test_part_beside_older_part_with_two_routes_is_accepted(schema_by_backend, m
     assert "session__new" in _tables(schema)
 
 
+def _declare_part_with_renamed_reference_to_sibling(schema):
+    @schema
+    class M(dj.Entry):
+        definition = """
+        m_id : int32
+        """
+
+        class A2(dj.Part):
+            definition = """
+            -> master
+            a2 : int32
+            """
+
+        class A1(dj.Part):
+            definition = """
+            -> master
+            a1 : int32
+            """
+
+        class B(dj.Part):
+            definition = """
+            -> M.A1
+            b : int32
+            ---
+            -> M.A2.proj(m2="m_id", x="a2")
+            """
+
+    return M
+
+
+def test_part_with_renamed_reference_to_sibling_is_refused(schema_by_backend):
+    """
+    A part whose renamed reference to a sibling names another entry of the master is refused (issue 1820).
+
+    B reaches its master through A1 under m_id and through A2 under m2.
+    """
+    schema = schema_by_backend
+    with pytest.raises(DataJointError, match="another part of its master") as excinfo:
+        _declare_part_with_renamed_reference_to_sibling(schema)
+    assert "m2 -> m_id" in str(excinfo.value)
+    assert {"m", "m__a1", "m__a2"} <= _tables(schema)
+    assert "m__b" not in _tables(schema)
+
+
+@pytest.mark.parametrize("seed", ["master", "part"])
+def test_older_part_with_renamed_reference_to_sibling(schema_by_backend, monkeypatch, seed):
+    """
+    part_integrity="cascade" refuses a group whose older part links two entries of the master (issue 1820).
+
+    Before the refusal, the lift from a part row to its master followed whichever
+    route the backend listed first, and on PostgreSQL that deleted entry 2 when
+    entry 1 was selected. The preview and the delete now raise and delete nothing;
+    "enforce" still follows foreign keys alone.
+    """
+    schema = schema_by_backend
+    monkeypatch.setattr(dj.Part, "_declare_check", lambda self, primary_key, fk_attribute_map, foreign_keys=None: None)
+    M = _declare_part_with_renamed_reference_to_sibling(schema)
+    monkeypatch.undo()
+    M.insert([(1,), (2,)])
+    M.A1.insert([(1, 1), (2, 1)])
+    M.A2.insert([(1, 1), (2, 1)])
+    M.B.insert([dict(m_id=1, a1=1, b=1, m2=2, x=1)])
+    tables = [M, M.A1, M.A2, M.B]
+    selected = M & {"m_id": 1} if seed == "master" else M.B & {"b": 1}
+
+    before = {t.__name__: len(t()) for t in tables}
+    with pytest.raises(DataJointError, match="by another route to the master") as excinfo:
+        selected.cascade(part_integrity="cascade")
+    assert "m__b" in str(excinfo.value) and "m__a2" in str(excinfo.value)
+    with pytest.raises(DataJointError, match="by another route to the master"):
+        selected.delete(prompt=False, part_integrity="cascade")
+    assert {t.__name__: len(t()) for t in tables} == before
+
+    if seed == "master":
+        assert _deleted(selected, tables, "enforce") == {"M": 1, "A1": 1, "A2": 1, "B": 1}
+        assert M.keys() == [{"m_id": 2}]
+        assert M.A2.keys() == [{"m_id": 2, "a2": 1}]
+
+
 def test_master_key_carried_by_the_chain_is_accepted(schema_by_backend):
     """
     An attribute of the master's key that the part holds through its chain is accepted.
