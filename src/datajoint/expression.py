@@ -318,9 +318,20 @@ class QueryExpression:
         except StopIteration:
             pass  # all ok
         # If the new condition uses any new attributes, a subquery is required.
-        # However, Aggregation's HAVING statement works fine with aliased attributes.
+        # However, Aggregation's HAVING statement works fine with aliased attributes,
+        # except inside a correlated NOT EXISTS: MySQL rejects a reference to an aggregate
+        # alias from a subquery in HAVING (error 1247), so the aggregation is wrapped and
+        # the condition goes in the WHERE clause around it.
         need_subquery = (
-            isinstance(self, Union) or (not isinstance(self, Aggregation) and self.heading.new_attributes) or self._top
+            isinstance(self, Union)
+            or (
+                self.heading.new_attributes
+                and (
+                    not isinstance(self, Aggregation)
+                    or any(name in self.heading.new_attributes for name in attributes.correlated)
+                )
+            )
+            or self._top
         )
         if need_subquery:
             result = self.make_subquery()
