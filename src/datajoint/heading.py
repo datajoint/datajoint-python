@@ -298,6 +298,20 @@ class Attribute(namedtuple("_Attribute", default_attribute_properties)):
         return chain is None or any(isinstance(codec, SchemaCodec) for codec in chain)
 
 
+_QUOTED_IDENTIFIER = re.compile(r"""^\s*([`"])(?P<name>\w+)\1\s*$""")
+
+
+def _source_attribute(attribute_expression: str | None, name: str) -> str | None:
+    """
+    The attribute that a field selects unchanged: its own name, or the original name
+    of a renamed attribute. None for a computed field.
+    """
+    if attribute_expression is None:
+        return name
+    match = _QUOTED_IDENTIFIER.match(attribute_expression)
+    return match.group("name") if match else None
+
+
 class Heading:
     """
     Table heading containing column metadata.
@@ -465,7 +479,7 @@ class Heading:
         """
         return np.dtype(dict(names=self.names, formats=[v.dtype for v in self.attributes.values()]))
 
-    def as_sql(self, fields: list[str], include_aliases: bool = True, adapter=None) -> str:
+    def as_sql(self, fields: list[str], include_aliases: bool = True, adapter=None, any_value=frozenset()) -> str:
         """
         Generate SQL SELECT clause for specified fields.
 
@@ -478,6 +492,11 @@ class Heading:
         adapter : DatabaseAdapter, optional
             Database adapter for identifier quoting. If not provided, attempts
             to get from table_info connection.
+        any_value : set[str], optional
+            Names of source attributes to select as ``ANY_VALUE(attr)``. An aggregation
+            uses this for attributes that have one value per group but are not in its
+            GROUP BY. A field is wrapped when it is one of these attributes or a
+            rename of one; computed fields are left as written.
 
         Returns
         -------
@@ -498,16 +517,19 @@ class Heading:
             # falls back to the full set. Default field lists are unaffected:
             # they are built from `attributes` and never contain hidden names.
             attr = self.attributes.get(name) or self._attributes[name]
-            if attr.attribute_expression is None:
+            source = _source_attribute(attr.attribute_expression, name)
+            if any_value and source in any_value:
+                expr = f"ANY_VALUE({quote(source)})"
+            elif attr.attribute_expression is None:
                 return quote(name)
             else:
                 # Translate expression for backend compatibility (e.g., GROUP_CONCAT ↔ STRING_AGG)
                 expr = attr.attribute_expression
                 if adapter:
                     expr = adapter.translate_expression(expr)
-                if include_aliases:
-                    return f"{expr} as {quote(name)}"
-                return expr
+            if include_aliases:
+                return f"{expr} as {quote(name)}"
+            return expr
 
         return ",".join(render_field(name) for name in fields)
 

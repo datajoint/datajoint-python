@@ -166,12 +166,6 @@ def test_restricted_aggregation_unchanged(subject):
     Subject = subject
     restricted = dj.U("species") & Subject.aggr(Subject.proj(), ..., n="count(*)")
     assert isinstance(restricted, Aggregation)
-    if Subject.connection.adapter.backend == "postgresql":
-        # PostgreSQL rejects the ungrouped "species" of the grouping subquery (#1809).
-        # When #1809 is fixed, this raises no error: drop the branch.
-        with pytest.raises(Exception, match="GROUP BY"):
-            len(restricted)
-        return
     assert len(restricted) == 2
 
 
