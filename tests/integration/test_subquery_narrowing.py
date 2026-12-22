@@ -161,6 +161,21 @@ PRUNING_CASES = {
     "computed": lambda s: (s["NoteA"].proj(..., w="a_val * 2") & "w > 30").proj("w"),
     "renamed key": lambda s: (s["NoteA"].proj("a_val", sid="subject_id") & "sid > 1") * s["Subject"].proj(sid="subject_id"),
     "left join": lambda s: (s["Session"] & dj.Top(5, "session_id")).extend(s["NoteA"]).proj("a_val"),
+    # kept attributes of an aggregation, selected as ANY_VALUE(...)
+    "kept having": lambda s: s["Session"] & (s["NoteA"].aggr(s["Session"], ..., n="count(*)") & "a_val > 15"),
+    "kept having join": lambda s: (s["NoteA"].aggr(s["Session"], ..., n="count(*)") & "a_val > 15") * s["Session"],
+    "kept top": lambda s: (s["NoteA"].aggr(s["Session"], ..., n="count(*)") & dj.Top(2, "a_val DESC")) * s["Session"],
+    "kept top expression": lambda s: (
+        (s["Subject"].aggr(s["Session"], "subject_name", n="count(*)") & dj.Top(2, ["length(subject_name) DESC", "KEY"]))
+        * s["Session"]
+    ).proj(),
+    "kept complement": lambda s: s["Subject"]
+    .aggr(s["Session"], ..., n="count(*)")
+    .restrict(dj.Not(s["Subject"].proj("subject_name", sid="subject_id") & "sid < 3"), semantic_check=False)
+    .proj("n"),
+    "kept computed": lambda s: s["NoteA"].proj(..., w="a_val * 2").aggr(s["Session"], "w", "a_blob", n="count(*)").proj("w"),
+    "kept projected": lambda s: (s["NoteA"].aggr(s["Session"], ..., n="count(*)").proj(v="a_val + n") & "v > 12").proj(),
+    "kept nested": lambda s: s["NoteA"].aggr(s["Session"], ..., n="count(*)").aggr(s["Session"], "n", m="count(*)").proj("m"),
 }
 
 
