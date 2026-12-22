@@ -421,6 +421,8 @@ class Job(Table):
               (at any age when stale_timeout is 0)
 
         4. Remove orphaned jobs: reserved jobs older than orphan_timeout (if specified)
+        5. Remove pending jobs whose keys are already in the target, at any age.
+           ``populate(reserve_jobs=True)`` does not reserve them.
         """
         if not self.is_declared:
             raise missing_jobs_table_error(self)
@@ -437,6 +439,10 @@ class Job(Table):
         key_source = self._target.key_source
         if restrictions:
             key_source = key_source & AndList(restrictions)
+        # Restrict the jobs table by primary key only: a secondary attribute of a custom
+        # key_source that shares a name with a jobs column (user, host, duration, version)
+        # would otherwise be matched too.
+        key_source = key_source.proj()
 
         # Keys that need jobs: in key_source, not in target, not in jobs
         # Disable semantic_check for Job table (self) because its attributes may not have matching lineage
@@ -465,8 +471,11 @@ class Job(Table):
         if self.connection._config.jobs.keep_completed:
             # Success jobs whose keys are in key_source but not in target
             # Disable semantic_check for Job table operations (job table PK has different lineage than target)
+            # Match on the target's primary key only: its secondary attributes may share names
+            # with jobs columns (duration, version, user, host), and a completed job would then
+            # count as missing from the target and be re-pended.
             success_to_repend = self.completed.restrict(key_source, semantic_check=False).restrict(
-                Not(self._target), semantic_check=False
+                Not(self._target.proj()), semantic_check=False
             )
             repend_keys = success_to_repend.keys()
             for key in repend_keys:
@@ -505,6 +514,11 @@ class Job(Table):
                 (self & key).delete_quick()
                 self.insert1({**key, "status": "pending", "priority": priority})
                 result["orphaned"] += 1
+
+        # 5. Pending jobs whose keys are already in the target have nothing left to do:
+        # populate() takes only keys not yet in the target, so these would stay pending.
+        # Reserved jobs are left to their workers.
+        result["removed"] += self.pending.restrict(self._target.proj(), semantic_check=False).delete_quick(get_count=True)
 
         return result
 

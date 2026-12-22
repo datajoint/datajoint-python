@@ -504,7 +504,7 @@ class StorageBackend:
             full = (Path(location) / path).as_posix() if location else path
             # A location of "" or "." adds no prefix, and fsspec reads a leading "file:" or
             # "local:" as a protocol and expands "~", so compare where fsspec resolves both.
-            # fsspec before 2024 leaves "." segments in place, so normalize both sides
+            # fsspec leaves "." and ".." segments inside a path in place, so normalize both sides
             if self.confine_paths:
                 root = posixpath.normpath(LocalFileSystem._strip_protocol(Path(location or ".").as_posix())).rstrip("/")
                 resolved = posixpath.normpath(LocalFileSystem._strip_protocol(full))
