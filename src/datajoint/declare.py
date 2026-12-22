@@ -477,7 +477,23 @@ def _column(
     )
 
 
-def _check_namesake_lineage(attr, ref, earlier, line):
+def _referenced_table_text(ref_table: str) -> str:
+    """
+    Return the part of a foreign-key reference that names the table, as the user wrote it.
+
+    The leading names and attributes are kept, and a ``()`` or ``.proj(...)`` step and
+    everything after it are dropped: ``"ns.Y.proj(k='ix')"`` gives ``"ns.Y"``. The text
+    names the table in the declaration context, since the reference resolved there.
+    """
+    names = []
+    for step in parse_foreign_key_reference(ref_table.strip()):
+        if step[0] not in ("name", "attr"):
+            break
+        names.append(step[1])
+    return ".".join(names)
+
+
+def _check_namesake_lineage(attr, ref, earlier, line, context, ref_table):
     """
     Refuse a foreign key that brings an attribute already brought by another foreign key
     of the table, when the two have different lineages (#1748).
@@ -486,18 +502,28 @@ def _check_namesake_lineage(attr, ref, earlier, line):
     that both inherit it from ``Subject``, share one column as before. Namesakes with
     different lineages would be merged into one column that pairs unrelated values.
     Nothing is checked when either lineage is unknown (a schema without lineage).
+
+    The error names the table of the earlier foreign key and suggests renaming the
+    attribute in the new one. The rename maps a new name to the referenced table's own
+    attribute name, which differs from ``attr`` when the new foreign key is a projection.
+    The table in the suggestion is named as the context names it, or as ``ref_table``,
+    the reference the user wrote, names it when the context search does not find it.
     """
     from .lineage import get_lineage
+    from .table import lookup_class_name
 
     new = ref.heading[attr].lineage
     earlier_table, earlier_attr = earlier
     database, table_name = ref.connection.adapter.split_full_table_name(earlier_table)
     old = get_lineage(ref.connection, database, table_name, earlier_attr)
     if new and old and new != old:
+        earlier_name = lookup_class_name(earlier_table, context) or earlier_table
+        ref_name = lookup_class_name(ref.support[0], context) or _referenced_table_text(ref_table)
+        original = ref.heading[attr].original_name
         raise DataJointError(
-            f'Foreign key "{line}" brings attribute `{attr}`, which another foreign key of this table '
+            f'Foreign key "{line}" brings attribute `{attr}`, which the foreign key to {earlier_name} '
             f"already brings with a different lineage ({old} vs {new}). The two would share one "
-            f'column and pair unrelated values. Rename one of them, as in "-> Parent.proj(other_{attr}="{attr}")".'
+            f'column and pair unrelated values. Rename one of them, as in "-> {ref_name}.proj(other_{attr}="{original}")".'
         )
 
 
@@ -620,7 +646,7 @@ def compile_foreign_key(
     # declare new foreign key attributes
     for attr in ref.primary_key:
         if attr in attributes and fk_attribute_map is not None and attr in fk_attribute_map:
-            _check_namesake_lineage(attr, ref, fk_attribute_map[attr], line)
+            _check_namesake_lineage(attr, ref, fk_attribute_map[attr], line, context, result.ref_table)
         if attr not in attributes:
             attributes.append(attr)
             if primary_key is not None:
