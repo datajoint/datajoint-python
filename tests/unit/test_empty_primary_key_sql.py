@@ -22,7 +22,7 @@ class _Heading:
         self.names = names
         self.primary_key = primary_key
 
-    def as_sql(self, fields, include_aliases=True, adapter=None):
+    def as_sql(self, fields, include_aliases=True, adapter=None, any_value=frozenset()):
         return ", ".join(adapter.quote_identifier(name) for name in fields)
 
 
