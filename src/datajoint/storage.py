@@ -508,7 +508,12 @@ class StorageBackend:
             if self.confine_paths:
                 root = posixpath.normpath(LocalFileSystem._strip_protocol(Path(location or ".").as_posix())).rstrip("/")
                 resolved = posixpath.normpath(LocalFileSystem._strip_protocol(full))
-                if resolved != root and not resolved.startswith(root + "/"):
+                # Windows file paths are case-insensitive; preserve the existing
+                # boundary check while comparing with the OS's case rules.
+                normalized_root = os.path.normcase(root)
+                normalized_path = os.path.normcase(resolved)
+                separator = os.path.normcase("/")
+                if normalized_path != normalized_root and not normalized_path.startswith(normalized_root + separator):
                     raise self._confinement_error(path)
             return full
         else:
