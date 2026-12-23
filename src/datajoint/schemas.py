@@ -483,9 +483,10 @@ class _Schema:
         """
         Rebuild the ~lineage table for all tables in this schema.
 
-        Recomputes lineage for all attributes by querying FK relationships
-        from the information_schema. Use to restore lineage for schemas that
-        predate the lineage system or after corruption.
+        Recomputes the lineage of all key attributes from the schema's primary
+        and foreign keys. Use to restore lineage for schemas that predate the
+        lineage system, after corruption, or after the schema is renamed or
+        moved: lineage strings contain schema names.
 
         Notes
         -----
@@ -493,7 +494,8 @@ class _Schema:
         the new lineage information.
 
         Upstream schemas (referenced via cross-schema foreign keys) must
-        have their lineage rebuilt first.
+        have their lineage rebuilt first. If the rebuild fails, the existing
+        lineage entries are left unchanged.
         """
         from .lineage import rebuild_schema_lineage
 
