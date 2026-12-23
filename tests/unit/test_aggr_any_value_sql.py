@@ -36,10 +36,14 @@ def make_table(connection, name, primary_key, secondary, lineage, hidden_key=())
     return expr
 
 
-@pytest.fixture(params=["mysql", "postgresql"])
+@pytest.fixture(
+    params=[(backend, prune) for backend in ("mysql", "postgresql") for prune in (True, False)],
+    ids=lambda p: f"{p[0]}-{'pruned' if p[1] else 'unpruned'}",
+)
 def tables(request):
     adapters = importlib.import_module("datajoint.adapters")
-    connection = SimpleNamespace(adapter=adapters.get_adapter(request.param))
+    backend, prune = request.param
+    connection = SimpleNamespace(adapter=adapters.get_adapter(backend), _config={"prune_subqueries": prune})
     lineage = {"parent_id": "s.parent.parent_id", "child_id": "s.child.child_id"}
     parent = make_table(connection, "parent", ["parent_id"], ["label", "weight"], lineage)
     child = make_table(connection, "child", ["parent_id", "child_id"], ["color"], lineage)

@@ -69,6 +69,29 @@ jobs:
           DJ_TEST_POSTGRES_IMAGE: ${{ matrix.db.postgres }}
         run: pixi run -e ${{ matrix.environment }} test-cov
 
+  # Subquery pruning (#1665) is on by default; keep the fallback path working
+  # while the prune_subqueries switch exists.
+  test-no-pruning:
+    runs-on: ubuntu-latest
+    name: test (test-py314, mysql=mysql:8.4, prune_subqueries=False)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          cache: true
+          locked: false
+          environments: test-py314
+
+      - name: Run tests
+        env:
+          DJ_TEST_MYSQL_IMAGE: mysql:8.4
+          DJ_PRUNE_SUBQUERIES: "0"
+        run: pixi run -e test-py314 test
+
   # Unit tests run without containers (faster feedback)
   unit-tests:
     runs-on: ubuntu-latest
