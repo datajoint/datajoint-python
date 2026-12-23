@@ -69,7 +69,7 @@ class AttachCodec(Codec):
     Example::
 
         @schema
-        class Documents(dj.Manual):
+        class Documents(dj.Entry):
             definition = '''
             doc_id : int
             ---

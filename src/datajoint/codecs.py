@@ -27,7 +27,7 @@ class GraphCodec(dj.Codec):
         return G
 
 # Then use in table definitions:
-class MyTable(dj.Manual):
+class MyTable(dj.Entry):
     definition = '''
     id : uint16
     ---
@@ -92,7 +92,7 @@ class Codec(ABC):
     Use in table definitions:
 
     ```python
-    class Connectivity(dj.Manual):
+    class Connectivity(dj.Entry):
         definition = '''
         id : uint16
         ---

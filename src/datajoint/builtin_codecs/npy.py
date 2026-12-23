@@ -313,7 +313,7 @@ class NpyCodec(SchemaCodec):
     Example::
 
         @schema
-        class Recording(dj.Manual):
+        class Recording(dj.Entry):
             definition = '''
             recording_id : int
             ---

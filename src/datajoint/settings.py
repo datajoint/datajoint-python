@@ -74,12 +74,27 @@ SYSTEM_SECRETS_DIR = Path("/run/secrets/datajoint")
 CONFIG_FILE_ENV_VAR = "DJ_CONFIG_FILE"
 DEFAULT_SUBFOLDING = (2, 2)
 
-Role = Enum("Role", "manual lookup imported computed job")
+#: Table roles by SQL name prefix. ``manual``, ``imported`` and ``computed`` are
+#: aliases of ``entry``, ``ingest`` and ``compute`` (``Role.manual is Role.entry``),
+#: matching the tier aliases ``dj.Manual``, ``dj.Imported`` and ``dj.Computed``.
+Role = Enum(
+    "Role",
+    [
+        ("entry", 1),
+        ("lookup", 2),
+        ("ingest", 3),
+        ("compute", 4),
+        ("job", 5),
+        ("manual", 1),
+        ("imported", 3),
+        ("computed", 4),
+    ],
+)
 role_to_prefix = {
-    Role.manual: "",
+    Role.entry: "",
     Role.lookup: "#",
-    Role.imported: "_",
-    Role.computed: "__",
+    Role.ingest: "_",
+    Role.compute: "__",
     Role.job: "~",
 }
 prefix_to_role = dict(zip(role_to_prefix.values(), role_to_prefix))
@@ -489,13 +504,14 @@ class JobsSettings(BaseSettings):
     )
     allow_new_pk_fields_in_computed_tables: bool = Field(
         default=False,
-        description="Allow native (non-FK) primary key fields in Computed/Imported tables. "
+        description="Allow native (non-FK) primary key fields in Ingest and Compute tables "
+        "(dj.Imported and dj.Computed). "
         "When True, bypasses the FK-only PK validation. Job granularity will be degraded for such tables.",
     )
     add_job_metadata: bool = Field(
         default=False,
         description="Add hidden job metadata attributes (_job_start_time, _job_duration, _job_version) "
-        "to Computed and Imported tables during declaration. Tables created without this setting "
+        "to Ingest and Compute tables during declaration. Tables created without this setting "
         "will not receive metadata updates during populate.",
     )
 

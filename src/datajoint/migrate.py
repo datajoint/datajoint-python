@@ -635,10 +635,10 @@ def _get_existing_columns(connection, database: str, table_name: str) -> set[str
 
 
 def _is_autopopulated_table(table_name: str) -> bool:
-    """Whether a table name denotes a Computed or Imported table."""
-    from .user_tables import Computed, Imported, is_tier
+    """Whether a table name denotes an Ingest or Compute table."""
+    from .user_tables import Compute, Ingest, is_tier
 
-    return is_tier(table_name, Computed) or is_tier(table_name, Imported)
+    return is_tier(table_name, Ingest) or is_tier(table_name, Compute)
 
 
 def add_job_metadata_columns(target, dry_run: bool = True) -> dict:
