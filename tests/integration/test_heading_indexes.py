@@ -223,3 +223,30 @@ def test_alter_ignores_index_order(schema_indexes, monkeypatch, table, expected)
     table.alter(prompt=False)
     monkeypatch.undo()
     assert not [s for s in statements if s.lstrip().upper().startswith(("ALTER", "COMMENT", "CREATE", "DROP"))]
+
+
+class ProbeInsertionCurationSessionWithLongTableName(dj.Manual):
+    # A long table name: idx_<table>_ and the shared "status_" fill PostgreSQL's
+    # 63 characters, so both indexes used to get the same name (#1825).
+    definition = """
+    curation_id : int32
+    ---
+    status : varchar(16)
+    priority : int32
+    scheduled_time : datetime
+    completed_time : datetime
+    duration : float64
+    index(status, priority, scheduled_time)
+    index(status, completed_time, duration)
+    """
+
+
+def test_long_table_name_keeps_both_indexes(schema_indexes):
+    """Two indexes whose column lists share a start both exist on a long-named table."""
+    table = ProbeInsertionCurationSessionWithLongTableName
+    assert 51 <= len(table.table_name) <= 63
+    schema_indexes(table)
+    assert _indexes(table()) == {
+        ("status", "priority", "scheduled_time"): {"unique": False, "nullable": False},
+        ("status", "completed_time", "duration"): {"unique": False, "nullable": False},
+    }
