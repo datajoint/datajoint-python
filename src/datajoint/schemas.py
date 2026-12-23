@@ -174,9 +174,10 @@ class _Schema:
             self.connection = _get_singleton_connection()
         if self.connection._config.get("database.database_prefix"):
             warnings.warn(
-                "database.database_prefix is deprecated and will be removed in a future release. "
+                "database.database_prefix is deprecated and will be removed in DataJoint 2.5. "
                 "It is not applied to schema names. "
-                "Use database.name to select a PostgreSQL database instead.",
+                "To keep a project's schemas separate, give the project its own PostgreSQL database "
+                "(database.name) or its own MySQL server.",
                 DeprecationWarning,
                 stacklevel=2,
             )
