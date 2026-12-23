@@ -425,7 +425,7 @@ class QueryExpression:
             "Use .join(other, semantic_check=False) for joins without semantic checking."
         )
 
-    def join(self, other, semantic_check=True, left=False, allow_nullable_pk=False):
+    def join(self, other, semantic_check=True, left=False):
         """
         Create the joined QueryExpression.
 
@@ -441,16 +441,20 @@ class QueryExpression:
             If False, use natural join on all namesakes (no lineage checking).
         left : bool, optional
             If True, perform a left join (retain all rows from self). Default False.
-        allow_nullable_pk : bool, optional
-            If True, bypass the left join constraint that requires self to determine other.
-            When bypassed, the result PK is the union of both operands' PKs, and PK
-            attributes from the right operand could be NULL.
-            Used internally by aggregation when exclude_nonmatching=False. Default False.
+            Requires self to determine other (A → B).
 
         Returns
         -------
         QueryExpression
             The joined QueryExpression.
+        """
+        return self._join(other, semantic_check=semantic_check, left=left)
+
+    def _join(self, other, semantic_check, left, allow_nullable_pk=False):
+        """
+        Implement join(). ``allow_nullable_pk`` skips the A → B check of a left join, which
+        can leave NULL in the primary key: the caller must replace the primary key.
+        Only aggregation does so.
         """
         # Joining with U is no longer supported
         if isinstance(other, U):
@@ -1544,7 +1548,7 @@ class Aggregation(QueryExpression):
         # When keep_all_rows=True, we use a left join which normally requires A → B.
         # Aggregation has the opposite requirement (B → A). We bypass the left join
         # constraint because GROUP BY resets the PK to groupby's PK (never NULL).
-        join = groupby.join(group, left=keep_all_rows, allow_nullable_pk=keep_all_rows)
+        join = groupby._join(group, semantic_check=True, left=keep_all_rows, allow_nullable_pk=keep_all_rows)
         result = cls()
         result._connection = join.connection
         result._heading = join.heading.set_primary_key(groupby.primary_key)
