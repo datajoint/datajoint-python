@@ -451,7 +451,8 @@ class DatabaseSettings(BaseSettings):
     database_prefix: str = Field(
         default="",
         validation_alias="DJ_DATABASE_PREFIX",
-        description="Deprecated; will be removed in a future release. Not applied to schema names. Use database.name instead.",
+        description="Deprecated; will be removed in DataJoint 2.5. Not applied to schema names. "
+        "Give each project its own PostgreSQL database (database.name) or MySQL server instead.",
     )
     create_tables: bool = Field(
         default=True,

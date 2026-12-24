@@ -124,6 +124,74 @@ def test_refusal_names_a_table_the_context_search_misses_as_written(schema_by_ba
     assert "z" not in [t.strip('`"') for t in schema.list_tables()]
 
 
+def test_refusal_of_a_projection_keeps_its_other_renames(schema_by_backend):
+    """
+    For a projection with more than one rename, the suggestion keeps the renames it
+    does not change, so it can replace the line as is.
+    """
+    schema = schema_by_backend
+    A, X, Y = _parents(schema)
+
+    @schema
+    class J(dj.Entry):
+        definition = """
+        -> A
+        ix : int32
+        jx : int32
+        """
+
+    @schema
+    class K(dj.Lookup):
+        definition = """
+        k : int32
+        """
+
+    @schema
+    class W(dj.Entry):
+        definition = """
+        -> K
+        """
+
+    with pytest.raises(dj.DataJointError, match="different lineage") as excinfo:
+
+        @schema
+        class V(dj.Entry):
+            definition = """
+            -> W
+            -> J.proj(k="ix", m="jx")
+            """
+
+    message = str(excinfo.value)
+    assert "the foreign key to W already brings" in message
+    assert '"-> J.proj(other_k="ix", m="jx")"' in message
+    assert "v" not in [t.strip('`"') for t in schema.list_tables()]
+
+
+def test_refusal_names_an_earlier_table_the_context_search_misses_as_written(schema_by_backend):
+    """
+    When the earlier foreign key reaches its table through an object that is not a
+    module, such as a namespace, the message names that table as its reference does,
+    not by its quoted full table name.
+    """
+    schema = schema_by_backend
+    A, X, Y = _parents(schema)
+    context = dict(A=A, Y=Y, ns=types.SimpleNamespace(X=X))
+
+    class Z(dj.Entry):
+        definition = """
+        -> ns.X
+        -> Y
+        """
+
+    with pytest.raises(dj.DataJointError, match="different lineage") as excinfo:
+        schema(Z, context=context)
+
+    message = str(excinfo.value)
+    assert "the foreign key to ns.X already brings" in message
+    assert '"-> Y.proj(other_ix="ix")"' in message
+    assert "z" not in [t.strip('`"') for t in schema.list_tables()]
+
+
 def test_namesakes_with_the_same_lineage_share_a_column(schema_by_backend):
     schema = schema_by_backend
     A, X, Y = _parents(schema)

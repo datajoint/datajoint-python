@@ -1661,18 +1661,20 @@ class Aggregation(QueryExpression):
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
         from_ = self.from_clause(fields)
-        names = fields or self.heading.names
-        fields = _select_list(self.heading, names, adapter, any_value=self._any_value)
+        selected = fields or self.heading.names
+        fields = _select_list(self.heading, selected, adapter, any_value=self._any_value)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
-        grouping = list(self._grouping_attributes)
         # DuckDB, like PostgreSQL, refuses a selected attribute that is neither grouped nor
         # aggregated. The kept attributes of a keyed grouping operand are selected as
         # ANY_VALUE, so the GROUP BY lists the grouping attributes alone on every backend.
-        group_by_terms = [adapter.quote_identifier(col) for col in grouping]
         # Without grouping attributes (``dj.U().aggr(...)``), the whole input is one group.
-        group_by = " GROUP BY {}".format(", ".join(group_by_terms)) if grouping else ""
+        group_by = (
+            " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes))
+            if self._grouping_attributes
+            else ""
+        )
         conditions = ")AND(".join(str(s) for s in self.restriction)
         # Without GROUP BY, SQL returns one row even for an empty input. Grouping by a
         # table with at most one row, that row must exist for the result to have one.
@@ -1684,7 +1686,7 @@ class Aggregation(QueryExpression):
         # dj.Top uses the same wrapper when its ORDER BY names a kept attribute, so that it,
         # like the WHERE, refers to the selected ANY_VALUE: in the grouped query it would
         # name the ungrouped input column.
-        top_outside = self._top is not None and self._orders_by_kept_attribute(names)
+        top_outside = self._top is not None and self._orders_by_kept_attribute(selected)
         if adapter.backend in ("postgresql", "duckdb") and (self.restriction or top_outside):
             # Generate the inner query without the restriction, which goes in the outer WHERE
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(

@@ -323,8 +323,8 @@ class Connection:
 
         if database_name and self.adapter.backend == "mysql":
             warnings.warn(
-                "database.name is set but the MySQL backend does not support database selection. "
-                "This setting only applies to PostgreSQL connections.",
+                "database.name is set but has no effect on MySQL; it selects a database only on PostgreSQL. "
+                "On MySQL, keep a project's schemas separate by giving the project its own server.",
                 UserWarning,
                 stacklevel=2,
             )
