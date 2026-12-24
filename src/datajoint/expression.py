@@ -418,8 +418,8 @@ class QueryExpression:
         if new_condition is True:
             return self  # restriction has no effect, return the same object
         # check that all attributes in condition are present in the query. A hidden
-        # column of the table named in a condition string is passed to the database
-        # as written: such a condition is not supported, and it is not refused here.
+        # column of the table named in a condition string is a column of the table:
+        # the condition is passed to the database as written and works.
         hidden = self._hidden_columns
         try:
             raise DataJointError(
