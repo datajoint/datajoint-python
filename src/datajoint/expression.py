@@ -321,8 +321,8 @@ class QueryExpression:
             pattern = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
             if any(isinstance(entry, str) and pattern.search(entry) for entry in order_by):
                 advice = (
-                    f'Order {self.class_name}.unhide("{name}") instead.'
-                    if hasattr(self, "class_name")
+                    f"Order {self._unhide_call(name)} instead."
+                    if hasattr(self, "_unhide_call")
                     else f'Unhide it on its table first, as in Table.unhide("{name}").'
                 )
                 raise DataJointError(f"order_by names hidden attribute `{name}`. {advice}")

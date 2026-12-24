@@ -284,6 +284,21 @@ def test_mapping_on_hidden_attribute_raises(populated):
     assert len(populated["Summary"] & (Analysis.unhide() & {"rec_id": 1}).fetch1("KEY")) == 1
 
 
+def test_hint_on_a_free_table_can_be_typed(populated):
+    """A FreeTable has no class to name: the hint names the table, and runs as written."""
+    Analysis = populated["Analysis"]
+    conn = Analysis.connection
+    free = dj.FreeTable(conn, Analysis.full_table_name)
+    call = f'dj.FreeTable(conn, {Analysis.full_table_name!r}).unhide("_job_version")'
+    with pytest.raises(DataJointError) as restricted:
+        free & {"_job_version": "v1"}
+    assert f"Restrict {call} instead." in str(restricted.value)
+    with pytest.raises(DataJointError) as ordered:
+        free.to_dicts(order_by="_job_version")
+    assert f"Order {call} instead." in str(ordered.value)
+    assert len(eval(call, {"dj": dj, "conn": conn}) & {"_job_version": "v1"}) == 2
+
+
 def test_mapping_keys_absent_from_the_table_are_ignored(populated):
     Analysis = populated["Analysis"]
     assert len(Analysis & {"nonexistent": 1}) == 4

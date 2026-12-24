@@ -538,6 +538,10 @@ class Table(QueryExpression):
         attr = heading._attributes.get(name)
         return attr is not None and attr.is_hidden
 
+    def _unhide_call(self, name):
+        """The call that unhides ``name`` on this table, as a user writes it in an error message."""
+        return f'{self.class_name}.unhide("{name}")'
+
     def _hidden_attribute_error(self, name, operation):
         """The error for a hidden attribute of this table passed to ``operation``."""
         return DataJointError(
@@ -2159,6 +2163,10 @@ class FreeTable(Table):
                 context=None,
             )
         )
+
+    def _unhide_call(self, name):
+        """A FreeTable has no class of its own to name: name the table it is built on."""
+        return f'dj.FreeTable(conn, {self.full_table_name!r}).unhide("{name}")'
 
     def __repr__(self):
         return f"FreeTable({self.full_table_name})\n" + super().__repr__()

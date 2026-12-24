@@ -402,8 +402,7 @@ def _refuse_hidden_keys(query_expression: QueryExpression, names) -> None:
     name = next((n for n in names if n in hidden), None)
     if name is not None:
         raise DataJointError(
-            f"Restriction names hidden attribute `{name}`. "
-            f'Restrict {query_expression.class_name}.unhide("{name}") instead.'
+            f"Restriction names hidden attribute `{name}`. Restrict {query_expression._unhide_call(name)} instead."
         )
 
 
