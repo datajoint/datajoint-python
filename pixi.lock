@@ -4483,8 +4483,8 @@ packages:
   requires_python: '>=3.8'
 - pypi: ./
   name: datajoint
-  version: 2.3.8.dev121+g4e2c26162.d20261222
-  sha256: ccf35ea535c0e71ad168d5aa2f12ef8663e59c05ded1996958e4de63ff9a6f75
+  version: 2.3.8.dev174+g227434b7e
+  sha256: 8d504ba09959bbe517aa8508c9cee764ed5648e669cc471737484825a201faa0
   requires_dist:
   - deepdiff<9 ; python_full_version >= '3.15'
   - deepdiff>=6.6.0
@@ -4507,12 +4507,12 @@ packages:
   - pytest ; extra == 'dev'
   - pytest-cov ; extra == 'dev'
   - ruff ; extra == 'dev'
-  - duckdb>=2.0.0 ; extra == 'duckdb'
+  - duckdb>=2.0.1 ; extra == 'duckdb'
   - gcsfs>=2024.5.0 ; extra == 'gcs'
   - polars>=0.20.0 ; extra == 'polars'
   - psycopg2-binary>=2.9.5 ; extra == 'postgres'
   - s3fs>=2024.5.0 ; extra == 's3'
-  - duckdb>=2.0.0 ; extra == 'test'
+  - duckdb>=2.0.1 ; extra == 'test'
   - faker ; extra == 'test'
   - ipython ; extra == 'test'
   - matplotlib ; extra == 'test'

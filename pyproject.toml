@@ -112,7 +112,7 @@ test = [
   "ipython",
   "graphviz",
   "testcontainers[mysql,postgres]>=4.0",
-  "duckdb>=2.0.0",
+  "duckdb>=2.0.1",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
 ]
@@ -123,8 +123,9 @@ gcs = ["gcsfs>=2024.5.0"]
 azure = ["adlfs>=2023.1.0"]
 # psycopg2-binary 2.9.5 is the first release with Python 3.11 wheels.
 postgres = ["psycopg2-binary>=2.9.5"]
-# In-memory backend. duckdb 2.0 requires Python 3.11, as datajoint does.
-duckdb = ["duckdb>=2.0.0"]
+# In-memory backend. duckdb 2.0 requires Python 3.11, as datajoint does; 2.0.1 is the
+# first release that reads a timestamptz without pytz.
+duckdb = ["duckdb>=2.0.1"]
 polars = ["polars>=0.20.0"]
 arrow = ["pyarrow>=14.0.0"]
 viz = ["matplotlib", "ipython"]
@@ -138,7 +139,7 @@ test = [
   "s3fs>=2024.5.0",
   "testcontainers[mysql,postgres]>=4.0",
   "psycopg2-binary>=2.9.5",
-  "duckdb>=2.0.0",
+  "duckdb>=2.0.1",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
 ]
