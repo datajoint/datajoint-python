@@ -606,6 +606,17 @@ def test_insert_refuses_hidden_attributes(populated):
     assert not result.is_valid and "hidden attribute" in result.errors[0][2]
 
 
+def test_insert_into_an_unhidden_table_skips_hidden_attributes(populated):
+    """An unhidden table shows `_prov`, yet inserts as the table: the row's `_prov` is skipped, DataJoint records its own."""
+    Subject = populated["Subject"]
+    forged = {"forged": True}
+    Subject.unhide().insert1({"subject_id": 1, "species": "mouse", "_prov": forged}, ignore_extra_fields=True)
+    Subject.unhide("_prov").insert([{"subject_id": 2, "species": "rat", "_prov": forged}], ignore_extra_fields=True)
+    provs = Subject.unhide("_prov").to_arrays("_prov")
+    assert len(provs) == 2
+    assert all(prov is not None and "forged" not in prov for prov in provs)
+
+
 def test_insert_refuses_unknown_attributes(populated):
     Subject = populated["Subject"]
     with pytest.raises(DataJointError, match="`age` is not an attribute of Subject"):
