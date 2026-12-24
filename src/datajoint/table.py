@@ -907,13 +907,26 @@ class Table(QueryExpression):
               (IntegrityError);
             - the same primary key appears more than once in ``rows``
               (DuplicateError);
-            - a primary-key attribute is left out (DataJointError);
+            - a primary-key attribute is left out (DataJointError), including
+              an ``auto_increment`` attribute;
             - a new row matches a different existing row on a unique index
               (DuplicateError).
 
             The behavior is the same on MySQL, PostgreSQL and the in-memory
-            backend. Inside a transaction on the in-memory backend, a refused
-            insert leaves the transaction to be rolled back.
+            backend, except for a primary-key value given more precisely than
+            its attribute stores, such as a ``datetime`` with fractional
+            seconds or ``1.234`` for a ``decimal(5,2)``. The existing row is
+            looked up by the value as given, which matches no stored row, and
+            the new row then collides with the existing one once its value is
+            rounded: MySQL and PostgreSQL raise DuplicateError, while the
+            in-memory backend overwrites the row. Give such keys as stored.
+            Inside a transaction on the in-memory backend, a refused insert
+            leaves the transaction to be rolled back.
+
+            Before DataJoint 2.4, MySQL overwrote rows with its ``REPLACE``
+            statement, which differs in two ways: a missing ``auto_increment``
+            key was generated, inserting a new row, and a key given more
+            precisely than stored overwrote the row it rounds to.
         skip_duplicates : bool, optional
             If True, silently skip rows with duplicate primary key values.
             On **PostgreSQL**, secondary unique constraint violations still
