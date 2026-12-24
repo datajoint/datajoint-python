@@ -306,3 +306,50 @@ def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema
         # matched on user too, the success record of raw_id 0 would not be re-pended
         assert result["re_pended"] == 1
         assert _statuses(Owned.jobs) == {0: "pending", 1: "success", 2: "success"}
+
+
+def test_refresh_keeps_completed_jobs_with_varchar_status_in_target(schema_by_backend):
+    """
+    The target's NOT NULL secondary attributes status, user, host and priority share
+    names with jobs columns, and its status is a varchar where the jobs status is an enum.
+
+    Matched on them, PostgreSQL could not compare varchar with the enum, and MySQL
+    found no match and re-pended every completed job.
+    """
+
+    @schema_by_backend
+    class Raw(dj.Manual):
+        definition = """
+        raw_id : int32
+        ---
+        v : float32
+        """
+
+    @schema_by_backend
+    class Reviewed(dj.Computed):
+        definition = """
+        -> Raw
+        ---
+        status : varchar(16)
+        user : varchar(255)
+        host : varchar(255)
+        priority : int8
+        """
+
+        def make(self, key):
+            self.insert1(dict(key, status="approved", user="alice", host="lab-1", priority=1))
+
+    with dj.config.override(jobs={"keep_completed": True}):
+        Raw.insert([dict(raw_id=i, v=float(i)) for i in range(5)])
+        Reviewed.populate(reserve_jobs=True)
+        assert len(Reviewed()) == 5
+        assert _statuses(Reviewed.jobs) == {i: "success" for i in range(5)}
+
+        result = Reviewed.jobs.refresh()
+
+        assert result["re_pended"] == 0
+        assert _statuses(Reviewed.jobs) == {i: "success" for i in range(5)}
+        # a deleted row is still re-pended
+        (Reviewed & "raw_id = 0").delete_quick()
+        assert Reviewed.jobs.refresh()["re_pended"] == 1
+        assert _statuses(Reviewed.jobs) == {0: "pending", **{i: "success" for i in range(1, 5)}}

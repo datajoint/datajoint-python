@@ -174,9 +174,10 @@ class _Schema:
             self.connection = _get_singleton_connection()
         if self.connection._config.get("database.database_prefix"):
             warnings.warn(
-                "database.database_prefix is deprecated and will be removed in a future release. "
+                "database.database_prefix is deprecated and will be removed in DataJoint 2.5. "
                 "It is not applied to schema names. "
-                "Use database.name to select a PostgreSQL database instead.",
+                "To keep a project's schemas separate, give the project its own PostgreSQL database "
+                "(database.name) or its own MySQL server.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -483,9 +484,10 @@ class _Schema:
         """
         Rebuild the ~lineage table for all tables in this schema.
 
-        Recomputes lineage for all attributes by querying FK relationships
-        from the information_schema. Use to restore lineage for schemas that
-        predate the lineage system or after corruption.
+        Recomputes the lineage of all key attributes from the schema's primary
+        and foreign keys. Use to restore lineage for schemas that predate the
+        lineage system, after corruption, or after the schema is renamed or
+        moved: lineage strings contain schema names.
 
         Notes
         -----
@@ -493,7 +495,8 @@ class _Schema:
         the new lineage information.
 
         Upstream schemas (referenced via cross-schema foreign keys) must
-        have their lineage rebuilt first.
+        have their lineage rebuilt first. If the rebuild fails, the existing
+        lineage entries are left unchanged.
         """
         from .lineage import rebuild_schema_lineage
 
