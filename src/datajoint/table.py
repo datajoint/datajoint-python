@@ -914,12 +914,15 @@ class Table(QueryExpression):
 
             The behavior is the same on MySQL, PostgreSQL and the in-memory
             backend, except for a primary-key value given more precisely than
-            its attribute stores, such as a ``datetime`` with fractional
-            seconds or ``1.234`` for a ``decimal(5,2)``. The existing row is
-            looked up by the value as given, which matches no stored row, and
-            the new row then collides with the existing one once its value is
-            rounded: MySQL and PostgreSQL raise DuplicateError, while the
-            in-memory backend overwrites the row. Give such keys as stored.
+            its attribute stores, such as a ``datetime(n)`` with more than n
+            fractional digits or ``1.234`` for a ``decimal(5,2)``. (A bare
+            ``datetime`` is ``datetime(0)`` on MySQL but keeps microseconds on
+            PostgreSQL and the in-memory backend.) On MySQL and PostgreSQL,
+            the existing row is looked up by the value as given, which matches
+            no stored row, and the new row then collides with the existing one
+            once its value is rounded, so the insert raises DuplicateError.
+            The in-memory backend overwrites the row. Give such keys as
+            stored.
             Inside a transaction on the in-memory backend, a refused insert
             leaves the transaction to be rolled back.
 
