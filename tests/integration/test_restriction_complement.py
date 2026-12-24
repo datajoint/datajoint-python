@@ -219,6 +219,59 @@ def test_complement_aggregation(tables):
     assert rows(q, keys) == rows(counts & "n > 1", keys) - rows(exclude, keys)
 
 
+def test_complement_on_computed_attribute(tables, schema_by_backend):
+    """
+    A complement matched on an aggregation's computed attribute.
+
+    The correlated NOT EXISTS refers to the aggregate alias, which MySQL rejects inside
+    HAVING (error 1247), so the aggregation is wrapped and the condition goes in WHERE.
+    """
+    _, Subject, Session, _, _ = tables
+
+    @schema_by_backend
+    class Excluded(dj.Lookup):
+        definition = """
+        excluded_id : int32
+        ---
+        n : int32
+        """
+        contents = [(0, 1), (1, 3)]
+
+    counts = Subject.aggr(Session.proj(), n="count(*)", exclude_nonmatching=True)
+    # Python reference: session counts per subject, and the subjects whose count is not excluded
+    by_subject = {}
+    for key in Session.keys():
+        by_subject[key["subject_id"]] = by_subject.get(key["subject_id"], 0) + 1
+    excluded = {row["n"] for row in Excluded.to_dicts()}
+    expected = {(i,) for i, n in by_subject.items() if n not in excluded}
+    assert expected and len(expected) < len(by_subject), "the operand must split the aggregation"
+
+    keys = ["subject_id"]
+    for result in (
+        counts.restrict(dj.Not(Excluded.proj("n")), semantic_check=False),
+        (counts & "n > 0").restrict(dj.Not(Excluded.proj("n")), semantic_check=False),
+    ):
+        assert rows(result, keys) == expected
+        assert len(result) == len(expected)
+    # the positive form is the exact complement
+    kept = counts.restrict(Excluded.proj("n"), semantic_check=False)
+    assert rows(kept, keys) == {(i,) for i, n in by_subject.items() if n in excluded}
+    # a further restriction of the result still applies
+    narrowed = counts.restrict(dj.Not(Excluded.proj("n")), semantic_check=False) & "n > 1"
+    assert rows(narrowed, keys) == {(i,) for i, n in by_subject.items() if n not in excluded and n > 1}
+    # the negated lists rewrite to the same correlated NOT EXISTS on `n`:
+    # NOT (A OR B) = NOT A AND NOT B, and NOT (A AND B) = NOT A OR NOT B
+    nor = {(i,) for i, n in by_subject.items() if n not in excluded and not i < 6}
+    nand = {(i,) for i, n in by_subject.items() if n not in excluded or not i < 6}
+    assert nor and nor != expected and nand != expected and nand != {(i,) for i in by_subject}
+    negated_or = counts.restrict(dj.Not([Excluded.proj("n"), "subject_id < 6"]), semantic_check=False)
+    assert rows(negated_or, keys) == nor
+    assert len(negated_or) == len(nor)
+    negated_and = counts.restrict(dj.Not(dj.AndList([Excluded.proj("n"), "subject_id < 6"])), semantic_check=False)
+    assert rows(negated_and, keys) == nand
+    assert len(negated_and) == len(nand)
+
+
 def test_complement_left_join(tables):
     """extend() is a left join; its NULL-filled columns never match."""
     Tag, _, Session, _, _ = tables

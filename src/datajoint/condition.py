@@ -173,7 +173,9 @@ class Top:
     order_by : str or list[str] or None, optional
         Attributes to order by. ``"KEY"`` for primary key order.
         ``None`` means inherit ordering from an existing Top (or default to KEY).
-        Default ``"KEY"``.
+        Default ``"KEY"``. On an aggregation, order by the name of a computed
+        attribute, such as ``"n DESC"``, which works on every backend, rather than
+        by its aggregate expression, such as ``"count(session_idx) DESC"``.
     offset : int, optional
         Number of rows to skip. Default 0.
 
@@ -261,9 +263,16 @@ class _RestrictionAttributes(set):
 
     ``exact`` is False once a string condition is read: its names come from
     ``extract_column_names``, which parses the SQL text and can miss some.
+
+    ``correlated`` holds the names that a correlated ``NOT EXISTS`` subquery refers to
+    in the restricted query.
     """
 
     exact = True
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.correlated = set()
 
 
 def assert_join_compatibility(
@@ -623,6 +632,8 @@ def make_condition(
             # without common attributes, any non-empty set matches everything
             return not negate if condition else negate
         if negate:
+            if isinstance(columns, _RestrictionAttributes):
+                columns.correlated.update(common_attributes)
             return _not_exists(adapter, condition, common_attributes)
         return "({fields}) in ({subquery})".format(
             fields=", ".join(adapter.quote_identifier(a) for a in common_attributes),

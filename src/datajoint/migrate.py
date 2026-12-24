@@ -1776,133 +1776,70 @@ def rebuild_lineage(schema: Schema, dry_run: bool = True) -> dict:
     """
     Rebuild ~lineage table from current table definitions.
 
-    Use after schema changes or to repair corrupted lineage data.
-    The lineage table tracks foreign key relationships for semantic matching.
+    Use after schema changes, after renaming or moving a schema, or to repair
+    corrupted lineage data. Rebuild upstream schemas (referenced through
+    cross-schema foreign keys) first.
 
     Parameters
     ----------
     schema : Schema
         The DataJoint schema to rebuild lineage for.
     dry_run : bool, optional
-        If True, only preview changes without applying. Default True.
+        If True, derive the lineage entries without writing them. Default True.
 
     Returns
     -------
     dict
         Dict with keys:
 
-        - tables_analyzed: number of tables in schema
-        - lineage_entries: number of lineage entries created
-        - status: 'dry_run', 'rebuilt', or 'error'
+        - tables_analyzed: number of tables in the schema
+        - lineage_entries: number of lineage entries derived (dry run) or written
+        - status: 'dry_run' or 'rebuilt'
+
+    Raises
+    ------
+    DataJointError
+        If the lineage cannot be derived, for example because an upstream
+        schema has no lineage yet. The existing entries are left unchanged.
 
     Examples
     --------
     >>> from datajoint.migrate import rebuild_lineage
     >>> result = rebuild_lineage(schema, dry_run=True)
-    >>> print(f"Would create {result['lineage_entries']} lineage entries")
+    >>> print(f"Would write {result['lineage_entries']} lineage entries")
     >>> result = rebuild_lineage(schema, dry_run=False)
     >>> print(f"Rebuilt lineage: {result['status']}")
 
     Notes
     -----
-    This function wraps schema.rebuild_lineage() with dry_run support
-    and additional reporting.
+    Runs the same rebuild as ``schema.rebuild_lineage()``, with a dry run
+    and a report.
     """
-    result = {
-        "tables_analyzed": 0,
-        "lineage_entries": 0,
-        "status": "pending",
-    }
+    from .lineage import compute_schema_lineage, rebuild_schema_lineage
 
     connection = schema.connection
-
-    # Count tables in schema
-    tables_query = """
-        SELECT COUNT(*)
-        FROM information_schema.TABLES
-        WHERE TABLE_SCHEMA = %s
-        AND TABLE_TYPE = 'BASE TABLE'
-        AND TABLE_NAME NOT LIKE '~%%'
-    """
-    result["tables_analyzed"] = connection.query(tables_query, args=(schema.database,)).fetchone()[0]
-
-    if dry_run:
-        # Estimate lineage entries (count foreign key relationships)
-        fk_query = """
-            SELECT COUNT(*)
-            FROM information_schema.KEY_COLUMN_USAGE
-            WHERE TABLE_SCHEMA = %s
-            AND REFERENCED_TABLE_NAME IS NOT NULL
-        """
-        result["lineage_entries"] = connection.query(fk_query, args=(schema.database,)).fetchone()[0]
-        result["status"] = "dry_run"
-        logger.info(
-            f"Dry run: would rebuild lineage for {result['tables_analyzed']} tables "
-            f"with ~{result['lineage_entries']} foreign key relationships"
-        )
-        return result
-
     try:
-        # Call schema's rebuild_lineage method if available
-        if hasattr(schema, "rebuild_lineage"):
-            schema.rebuild_lineage()
+        if dry_run:
+            entries = compute_schema_lineage(connection, schema.database)
         else:
-            # Manual rebuild for older schemas
-            logger.warning("schema.rebuild_lineage() not available, attempting manual rebuild")
-            _rebuild_lineage_manual(schema)
-
-        # Count actual lineage entries created
-        lineage_query = f"""
-            SELECT COUNT(*)
-            FROM `{schema.database}`.`~lineage`
-        """
-        try:
-            result["lineage_entries"] = connection.query(lineage_query).fetchone()[0]
-        except Exception:
-            result["lineage_entries"] = 0
-
-        result["status"] = "rebuilt"
-        logger.info(f"Rebuilt lineage: {result['lineage_entries']} entries")
-    except Exception as e:
-        result["status"] = "error"
-        result["error"] = str(e)
+            schema._assert_exists()
+            entries = rebuild_schema_lineage(connection, schema.database)
+    except DataJointError as e:
         logger.error(f"Failed to rebuild lineage: {e}")
         raise DataJointError(f"Lineage rebuild failed: {e}") from e
 
-    return result
-
-
-def _rebuild_lineage_manual(schema: Schema):
-    """Manual lineage rebuild for schemas without rebuild_lineage method."""
-    connection = schema.connection
-    database = schema.database
-
-    # Create lineage table if it doesn't exist
-    create_sql = f"""
-        CREATE TABLE IF NOT EXISTS `{database}`.`~lineage` (
-            `child` varchar(64) NOT NULL,
-            `parent` varchar(64) NOT NULL,
-            `attribute` varchar(64) NOT NULL,
-            PRIMARY KEY (`child`, `parent`, `attribute`)
+    result = {
+        "tables_analyzed": len(schema.list_tables()),
+        "lineage_entries": len(entries),
+        "status": "dry_run" if dry_run else "rebuilt",
+    }
+    if dry_run:
+        logger.info(
+            f"Dry run: would write {result['lineage_entries']} lineage entries " f"for {result['tables_analyzed']} tables"
         )
-    """
-    connection.query(create_sql)
-
-    # Clear existing entries
-    connection.query(f"DELETE FROM `{database}`.`~lineage`")
-
-    # Populate from foreign key relationships
-    insert_sql = f"""
-        INSERT INTO `{database}`.`~lineage` (child, parent, attribute)
-        SELECT DISTINCT
-            TABLE_NAME as child,
-            REFERENCED_TABLE_NAME as parent,
-            COLUMN_NAME as attribute
-        FROM information_schema.KEY_COLUMN_USAGE
-        WHERE TABLE_SCHEMA = %s
-        AND REFERENCED_TABLE_NAME IS NOT NULL
-    """
-    connection.query(insert_sql, args=(database,))
+    else:
+        logger.info(f"Rebuilt lineage: {result['lineage_entries']} entries")
+    return result
 
 
 def migrate_filepath(
