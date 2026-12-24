@@ -1105,7 +1105,8 @@ class Table(QueryExpression):
             # record is the true one; re-stamping it with this moment would claim
             # an origin that is not where the data came from. The source must be a
             # table, a restriction of one or an unhidden table: those select the
-            # source's own rows. A projection, join or other query does not carry it.
+            # source's own rows. A projection, join or other query does not carry it,
+            # also when it shows `_prov` because it is built from an unhidden table.
             if (
                 isinstance(rows, Table)
                 and self._has_prov_attribute()

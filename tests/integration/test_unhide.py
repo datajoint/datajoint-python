@@ -678,6 +678,17 @@ def test_insert_from_query(populated):
     SubjectCopy.delete_quick()
     SubjectCopy.insert(Subject.unhide().proj("species"))
     assert all(r["_prov"] is None for r in SubjectCopy.unhide("_prov").to_dicts())
+    # nor does a query that shows `_prov`, built from an unhidden table: a projection
+    # that keeps it, or a union; with ignore_extra_fields the column is skipped
+    for source in (
+        Subject.unhide().proj(...),
+        Subject.unhide() + (Subject & {"subject_id": 2}).proj(),
+    ):
+        assert "_prov" in source.heading.names
+        SubjectCopy.delete_quick()
+        SubjectCopy.insert(source, ignore_extra_fields=True)
+        assert len(SubjectCopy()) == 2
+        assert all(r["_prov"] is None for r in SubjectCopy.unhide("_prov").to_dicts())
 
 
 def test_update1_refuses_hidden_attributes(populated):
