@@ -250,3 +250,28 @@ def test_migration_from_prefixed_schema_names(db_creds_by_backend, connection_by
             if extra is not None:
                 extra.close()
         _drop_schemas(conn, old_down, old_up, new_down, new_up)
+
+
+def test_rebuild_restores_jobs_table_lineage(connection_by_backend, two_schemas):
+    """
+    Declaring a Compute table declares its jobs table, which writes lineage entries for the jobs
+    table's key. A rebuild, and dj.migrate.rebuild_lineage, write the same entries back.
+    """
+    _, down, tables = two_schemas
+    TrialCount = tables[-1]
+    jobs = TrialCount.jobs
+    assert jobs.is_declared
+    jobs_entries = {
+        f"{down.database}.{jobs.table_name}.{attr}": f"{down.database}.{jobs.table_name}.{attr}"
+        for attr in ("subject_id", "session_id")
+    }
+    declared = down.lineage
+    assert {k: v for k, v in declared.items() if f".{jobs.table_name}." in k} == jobs_entries
+
+    connection_by_backend.query(f"DELETE FROM {_lineage_table(connection_by_backend, down.database)}")
+    down.rebuild_lineage()
+    assert down.lineage == declared
+
+    connection_by_backend.query(f"DELETE FROM {_lineage_table(connection_by_backend, down.database)}")
+    assert dj.migrate.rebuild_lineage(down, dry_run=False)["lineage_entries"] == len(declared)
+    assert down.lineage == declared
