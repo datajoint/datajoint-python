@@ -239,10 +239,6 @@ def _seed_restriction(table_expr):
     if table_expr._top is not None or any(
         _has_subquery(c, table_expr.connection.adapter.backend) for c in table_expr.restriction
     ):
-        if not table_expr.primary_key:
-            # A table without a declared primary key holds at most one row: the
-            # seed selects either all of it or none of it.
-            return AndList([bool(table_expr)]), set(), True
         return AndList([table_expr.keys()]), set(table_expr.primary_key), True
     # The seed's conditions are compiled SQL, with each % already escaped as %%
     # for the driver. The traversal applies them again through restrict(), which
