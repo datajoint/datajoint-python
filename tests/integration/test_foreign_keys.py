@@ -25,7 +25,7 @@ def test_aliased_fk(schema_adv):
     parents &= dict(full_name="May K. Hall")
     assert set(parents.to_arrays("parent_name")) == {"Hanna R. Walters", "Russel S. James"}
     delete_count = person.delete()
-    assert delete_count == 16
+    assert delete_count[person.full_table_name] == 16
 
 
 def test_describe(schema_adv):
@@ -86,6 +86,7 @@ def test_parallel_edges_to_same_parent(schema_adv):
     local_as_child = [name for name, _ in Cell().children(foreign_key_info=True) if name == local_name]
     assert len(local_as_child) == 2
 
-    # (c) The rendered Diagram (a MultiDiGraph over full table names) draws both.
-    diagram = dj.Diagram(schema_adv)
-    assert diagram.number_of_edges(cell_name, local_name) == 2
+    # (c) The diagram draws both, from the shared dependency graph.
+    diagram = dj.Diagram(schema_adv, context={})
+    graph = diagram._make_graph()
+    assert graph.number_of_edges(cell_name, local_name) == 2

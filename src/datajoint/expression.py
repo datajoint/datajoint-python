@@ -1380,7 +1380,6 @@ class QueryExpression:
         has_left_join = any(is_left for is_left, _ in result._joins)
 
         # Build COUNT query - PostgreSQL requires different syntax for multi-column DISTINCT
-        adapter = result.connection.adapter
         fields = result.heading.as_sql(result.primary_key, include_aliases=False, adapter=adapter)
         from_ = result.from_clause(result.primary_key)
         if has_left_join or len(result.primary_key) > 1:
@@ -1661,8 +1660,8 @@ class Aggregation(QueryExpression):
 
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
-        from_ = self.from_clause(fields)
         selected = fields or self.heading.names
+        from_ = self.from_clause(fields)
         fields = _select_list(self.heading, selected, adapter, any_value=self._any_value)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.

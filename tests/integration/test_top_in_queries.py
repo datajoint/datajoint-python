@@ -346,7 +346,7 @@ def test_bool_of_limited_expression(tables):
 
 def test_diagram_restrict_by_limited_expression(tables, schema_by_backend):
     Parent, Child, ParentInfo = tables
-    restricted = dj.Diagram(schema_by_backend).restrict(Parent & top_parent())
+    restricted = dj.Diagram.expand(Parent & top_parent(), "down")
     expected = {Parent.full_table_name: 1, Child.full_table_name: 2, ParentInfo.full_table_name: 1}
     assert restricted.counts() == expected
 

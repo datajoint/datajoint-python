@@ -95,7 +95,7 @@ def test_topo_sort_keeps_part_with_master(parts_schema):
 def test_delete_enforce_refuses_part_without_master(parts_schema):
     _, Stimulus, Session = parts_schema
     with pytest.raises(DataJointError, match="before its master"):
-        (Stimulus & {"stim_id": 1}).delete(prompt=False)
+        (Stimulus & {"stim_id": 1}).delete(prompt=False, part_integrity="enforce")
     assert len(Stimulus()) == 2
     assert len(Session()) == 2
     assert len(Session.Trial()) == 2
@@ -108,9 +108,11 @@ def test_delete_cascade_reaches_master(parts_schema):
     assert Session.Trial.to_arrays("session_id").tolist() == [1]
 
 
-def test_drop_refuses_part_without_master(parts_schema):
+def test_drop_reaches_part_without_its_master(parts_schema):
+    """Dropping a table drops a part that references it; the part's master stays."""
     _, Stimulus, Session = parts_schema
-    with pytest.raises(DataJointError, match="before its master"):
-        Stimulus.drop(prompt=False)
-    assert Stimulus.is_declared
-    assert Session.Trial.is_declared
+    Stimulus.drop(prompt=False)
+    assert not Stimulus().is_declared
+    assert not Session.Trial().is_declared
+    assert Session().is_declared
+    assert len(Session()) == 2

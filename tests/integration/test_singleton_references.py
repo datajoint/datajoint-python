@@ -291,10 +291,17 @@ def test_part_of_a_singleton_master(schema_singleton_refs, tables):
     ]
 
     # Parts are deleted with their master, and not alone unless asked.
-    with pytest.raises(dj.DataJointError):
-        (Single.Item & "item = 1").delete(prompt=False)
-    assert dj.Diagram.cascade(Single).counts()[Single.Item.full_table_name] == 2
-    (Single.Item & "item = 1").delete(prompt=False, part_integrity="cascade")
+    with pytest.raises(dj.DataJointError, match="before its master"):
+        (Single.Item & "item = 1").delete(prompt=False, part_integrity="enforce")
+    assert Single.cascade().counts()[Single.Item.full_table_name] == 2
+    # A part row lifts to the master's one row, which brings its other part rows.
+    lifted = (Single.Item & "item = 1").cascade().counts()
+    assert lifted[Single.full_table_name] == 1 and lifted[Single.Item.full_table_name] == 2
+    alone = (Single.Item & "item = 1").cascade(part_integrity="ignore").counts()
+    assert alone.get(Single.full_table_name, 0) == 0 and alone[Single.Item.full_table_name] == 1
+    traced = (Single.Item & "item = 1").trace().counts()
+    assert traced[Single.full_table_name] == 1 and traced[Single.Item.full_table_name] == 2
+    (Single.Item & "item = 1").delete(prompt=False)
     assert len(Single) == 0 and len(Single.Item()) == 0
     Single.insert1({"value": 1})
     Single.Item.insert1({"item": 1})
@@ -331,10 +338,204 @@ def test_part_of_a_singleton_master_through_another_part(schema_singleton_refs):
     Rig.insert1({"name": "a"})
     Rig.Channel.insert([{"channel": 1}, {"channel": 2}])
     Rig.Gain.insert([{"channel": 1, "setting": 0, "gain": 1.0}, {"channel": 2, "setting": 0, "gain": 2.0}])
-    with pytest.raises(dj.DataJointError):
-        (Rig.Gain & "channel = 1").delete(prompt=False)
-    (Rig.Gain & "channel = 1").delete(prompt=False, part_integrity="cascade")
+    with pytest.raises(dj.DataJointError, match="before its master"):
+        (Rig.Gain & "channel = 1").delete(prompt=False, part_integrity="enforce")
+    lifted = (Rig.Gain & "channel = 1").cascade().counts()
+    assert lifted[Rig.full_table_name] == 1
+    assert lifted[Rig.Channel.full_table_name] == 2 and lifted[Rig.Gain.full_table_name] == 2
+    (Rig.Gain & "channel = 1").delete(prompt=False)
     assert len(Rig()) == 0 and len(Rig.Channel()) == 0 and len(Rig.Gain()) == 0
+
+
+def test_parts_of_a_singleton_master_reach_its_one_row_by_every_chain(schema_singleton_refs):
+    """
+    A singleton master has one entry, which every chain of a part reaches, so a part
+    may reference the master and its other parts in any combination.
+    """
+
+    @schema_singleton_refs
+    class Rig(dj.Lookup):
+        definition = """
+        ---
+        name : varchar(16)
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment : int32
+            ---
+            -> master
+            """
+
+        class Label(dj.Part):
+            definition = """
+            label : int32
+            ---
+            -> master
+            """
+
+        class Mark(dj.Part):
+            definition = """
+            x : int32
+            ---
+            -> master
+            -> Rig.Segment
+            """
+
+        class Pair(dj.Part):
+            definition = """
+            -> Rig.Label
+            -> Rig.Segment
+            """
+
+        class Note(dj.Part):
+            definition = """
+            -> Rig.Label
+            ---
+            -> master
+            """
+
+    Rig.insert1({"name": "a"})
+    Rig.Segment.insert1({"segment": 1})
+    Rig.Label.insert1({"label": 1})
+    Rig.Mark.insert1({"x": 1, "segment": 1})
+    Rig.Pair.insert1({"label": 1, "segment": 1})
+    Rig.Note.insert1({"label": 1})
+    counts = (Rig.Pair & "label = 1").cascade().counts()
+    assert counts[Rig.full_table_name] == 1
+    for part in (Rig.Segment, Rig.Label, Rig.Mark, Rig.Pair, Rig.Note):
+        assert counts[part.full_table_name] == 1, part.full_table_name
+    (Rig.Pair & "label = 1").delete(prompt=False)
+    for table in (Rig, Rig.Segment, Rig.Label, Rig.Mark, Rig.Pair, Rig.Note):
+        assert len(table()) == 0
+
+
+def test_bounded_expansion_over_a_singleton_master_group(schema_singleton_refs):
+    """
+    max_steps counts the foreign keys from the seed to a row; the foreign keys
+    between a master and its parts cost no step, here for a singleton master.
+    """
+
+    @schema_singleton_refs
+    class Operator(dj.Lookup):
+        definition = """
+        operator : int32
+        """
+
+    @schema_singleton_refs
+    class Rig(dj.Lookup):
+        definition = """
+        ---
+        name : varchar(16)
+        """
+
+        class Segment(dj.Part):
+            definition = """
+            segment : int32
+            ---
+            -> master
+            -> Operator
+            """
+
+        class Mark(dj.Part):
+            definition = """
+            x : int32
+            ---
+            -> master
+            -> Rig.Segment
+            """
+
+    @schema_singleton_refs
+    class Use(dj.Entry):
+        definition = """
+        -> Rig.Mark
+        use : int32
+        """
+
+    @schema_singleton_refs
+    class Review(dj.Entry):
+        definition = """
+        -> Use
+        """
+
+    Operator.insert1({"operator": 1})
+    Rig.insert1({"name": "a"})
+    Rig.Segment.insert1({"segment": 1, "operator": 1})
+    Rig.Mark.insert1({"x": 1, "segment": 1})
+    Use.insert1({"x": 1, "use": 1})
+    Review.insert1({"x": 1, "use": 1})
+    group = [Rig, Rig.Segment, Rig.Mark]
+
+    def reached(seed, direction, steps):
+        counts = dj.Diagram.expand(seed, direction, max_steps=steps).counts()
+        return {name for name, n in counts.items() if n}
+
+    def names(*tables):
+        return {table.full_table_name for table in tables}
+
+    # Down from the operator: one step reaches the segment, which brings the whole group.
+    assert reached(Operator(), "down", 0) == names(Operator)
+    assert reached(Operator(), "down", 1) == names(Operator, *group)
+    assert reached(Operator(), "down", 2) == names(Operator, *group, Use)
+    assert reached(Operator(), "down", 3) == names(Operator, *group, Use, Review)
+    # A part as the seed brings its group at no cost.
+    assert reached(Rig.Mark(), "down", 0) == names(*group)
+    assert reached(Rig.Mark(), "down", 1) == names(*group, Use)
+    # Up from the review: the second step reaches the mark and its group, the third the operator.
+    assert reached(Review(), "up", 1) == names(Review, Use)
+    assert reached(Review(), "up", 2) == names(Review, Use, *group)
+    assert reached(Review(), "up", 3) == names(Review, Use, *group, Operator)
+
+
+def test_enforce_cascade_through_a_singleton_master_and_its_part(schema_singleton_refs):
+    """
+    part_integrity="enforce" checks a singleton master and its part reached by one cascade.
+
+    The master's key is its hidden ``_singleton``, which the part holds under the
+    name of its reference (``_single2``).
+    """
+
+    @schema_singleton_refs
+    class Single(dj.Lookup):
+        definition = """
+        ---
+        value : int32
+        """
+
+    @schema_singleton_refs
+    class Other(dj.Lookup):
+        definition = """
+        other : int32
+        ---
+        -> Single
+        """
+
+    @schema_singleton_refs
+    class Single2(dj.Lookup):
+        definition = """
+        ---
+        v : int32
+        -> Other
+        """
+
+        class Item(dj.Part):
+            definition = """
+            item : int32
+            ---
+            -> master
+            -> Other
+            """
+
+    Single.insert1({"value": 1})
+    Other.insert1({"other": 1})
+    Single2.insert1({"v": 1, "other": 1})
+    Single2.Item.insert1({"item": 1, "other": 1})
+    counts = Single().cascade(part_integrity="enforce").counts()
+    for table in (Single, Other, Single2, Single2.Item):
+        assert counts[table.full_table_name] == 1, table.full_table_name
+    Single.delete(prompt=False, part_integrity="enforce")
+    for table in (Single, Other, Single2, Single2.Item):
+        assert len(table()) == 0
 
 
 def test_singleton_lookup_with_contents(schema_singleton_refs, tables):
@@ -468,8 +669,8 @@ def test_dependencies_and_diagram(tables, schema_singleton_refs):
     assert not props["primary"] and not props["aliased"]
 
     diagram = dj.Diagram(schema_singleton_refs)
-    assert diagram.has_edge(Settings.full_table_name, Run.full_table_name)
-    assert all(isinstance(node, str) for node in diagram.nodes)  # no alias nodes
+    assert Run.full_table_name in Settings.children()
+    assert all(isinstance(table, str) for table in diagram.tables)  # no alias nodes
     edge = diagram.make_dot().get_edge(f'"{Settings.full_table_name}"', f'"{Run.full_table_name}"')
     assert edge and edge[0].get("style") == "dashed"
 
@@ -487,13 +688,13 @@ def test_cascade_delete_and_preview(tables):
     PinnedNote.insert([{"note_id": 1}, {"note_id": 2}])
 
     # A restriction that selects no row deletes nothing downstream.
-    counts = dj.Diagram.cascade(Settings & "level = 4").counts()
+    counts = (Settings & "level = 4").cascade().counts()
     assert counts[Settings.full_table_name] == 0
     assert counts[Run.full_table_name] == 0
     (Settings & "level = 4").delete(prompt=False)
     assert len(Run) == 2
 
-    counts = dj.Diagram.cascade(Settings).counts()
+    counts = Settings.cascade().counts()
     assert counts[Settings.full_table_name] == 1
     assert counts[Run.full_table_name] == 2
     assert counts[Trial.full_table_name] == 3

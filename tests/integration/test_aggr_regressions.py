@@ -176,7 +176,7 @@ def test_extend_invalid_raises_error(schema_uuid):
 
     Topic().add("bob")
     Item.populate()
-    # Topic ↛ Item (item_id not in Topic), so extend should fail
+    # Topic ↛ Item (word not in Topic), so extend should fail
     with pytest.raises(DataJointError) as exc_info:
         Topic.extend(Item)
     assert "left operand to determine" in str(exc_info.value).lower()

@@ -71,11 +71,12 @@ TABLE_SEEDS = {
 def test_projection_seed_raises(parent_child, seed_name):
     Parent, Child = parent_child
     seed = PROJECTION_SEEDS[seed_name](Parent)
-    for build in (dj.Diagram.cascade, dj.Diagram.trace):
-        with pytest.raises(DataJointError, match="restrict the table"):
+    for direction in ("down", "up"):
+        with pytest.raises(DataJointError, match="Restrict the table itself"):
+            dj.Diagram.expand(seed, direction)
+    for build in (dj.Diagram, lambda s: dj.Diagram(Parent) + s, lambda s: dj.Diagram(Parent) - s):
+        with pytest.raises(DataJointError, match="Restrict the table itself"):
             build(seed)
-    with pytest.raises(DataJointError, match="restrict the table"):
-        dj.Diagram(Parent).restrict(seed)
     assert not hasattr(seed, "delete")
     assert len(Parent()) == 3 and len(Child()) == 3
 
@@ -88,7 +89,7 @@ def test_seed_restricted_by_subquery(parent_child):
     assert seed._top is None
     assert len(seed) == 1
 
-    counts = dj.Diagram.cascade(seed).counts()
+    counts = seed.cascade(part_integrity="enforce").counts()
     assert sorted(counts.values()) == [1, 1], counts
 
     seed.delete(prompt=False)
@@ -104,7 +105,7 @@ def test_top_seed_selects_only_its_rows(parent_child, seed_name):
     assert len(seed) == 1
     selected = seed.keys()[0]["subject"]
 
-    counts = dj.Diagram.cascade(seed).counts()
+    counts = seed.cascade(part_integrity="enforce").counts()
     assert sorted(counts.values()) == [1, 1], counts
 
     seed.delete(prompt=False)
@@ -116,5 +117,5 @@ def test_top_seed_with_no_rows(parent_child):
     Parent, Child = parent_child
     seed = Parent & "subject = 'none'" & dj.Top(1)
     assert len(seed) == 0
-    assert all(n == 0 for n in dj.Diagram.cascade(seed).counts().values())
+    assert all(n == 0 for n in seed.cascade(part_integrity="enforce").counts().values())
     assert len(Parent()) == 3 and len(Child()) == 3
