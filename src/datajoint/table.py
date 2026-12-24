@@ -2165,8 +2165,8 @@ class FreeTable(Table):
         )
 
     def _unhide_call(self, name):
-        """A FreeTable has no class of its own to name: name the table it is built on."""
-        return f'dj.FreeTable(conn, {self.full_table_name!r}).unhide("{name}")'
+        """A FreeTable has no class of its own to name: name the table it is built on, on the default connection."""
+        return f'dj.FreeTable(dj.conn(), {self.full_table_name!r}).unhide("{name}")'
 
     def __repr__(self):
         return f"FreeTable({self.full_table_name})\n" + super().__repr__()

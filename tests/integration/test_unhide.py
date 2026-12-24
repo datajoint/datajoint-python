@@ -9,6 +9,7 @@ is the reference where a result could be wrong without raising.
 """
 
 import time
+import types
 
 import numpy as np
 import pytest
@@ -289,14 +290,16 @@ def test_hint_on_a_free_table_can_be_typed(populated):
     Analysis = populated["Analysis"]
     conn = Analysis.connection
     free = dj.FreeTable(conn, Analysis.full_table_name)
-    call = f'dj.FreeTable(conn, {Analysis.full_table_name!r}).unhide("_job_version")'
+    call = f'dj.FreeTable(dj.conn(), {Analysis.full_table_name!r}).unhide("_job_version")'
     with pytest.raises(DataJointError) as restricted:
         free & {"_job_version": "v1"}
     assert f"Restrict {call} instead." in str(restricted.value)
     with pytest.raises(DataJointError) as ordered:
         free.to_dicts(order_by="_job_version")
     assert f"Order {call} instead." in str(ordered.value)
-    assert len(eval(call, {"dj": dj, "conn": conn}) & {"_job_version": "v1"}) == 2
+    # in a session, dj.conn() is the default connection; here it stands for the test connection
+    session_dj = types.SimpleNamespace(FreeTable=dj.FreeTable, conn=lambda: conn)
+    assert len(eval(call, {"dj": session_dj}) & {"_job_version": "v1"}) == 2
 
 
 def test_mapping_keys_absent_from_the_table_are_ignored(populated):
