@@ -222,7 +222,7 @@ def _check_counts(deleted: dict, expected: dict, transaction: bool) -> None:
         details = "; ".join(f"{table}: expected {e}, deleted {d}" for table, e, d in differ)
         raise DataJointError(
             f"The number of rows deleted differs from the expected counts ({details}). "
-            + _delete_outcome(transaction, "The rows deleted").rstrip()
+            + _delete_outcome(transaction, "Any rows deleted").rstrip()
         )
 
 
