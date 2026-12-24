@@ -43,18 +43,19 @@ def attribute_names(definition, table_name=None, config=None):
 )
 def test_user_definition_rejects_leading_underscore(line):
     """The user-facing guarantee, checked on the path a user actually takes."""
-    with pytest.raises(DataJointError, match="reserved for platform-managed"):
+    with pytest.raises(DataJointError, match="reserved for hidden attributes"):
         parse(f"id : int32\n---\n{line}")
 
 
-def test_rejection_message_is_unchanged():
+def test_rejection_message_explains_the_reservation():
     """#1433's point was the message, not only the failure."""
     with pytest.raises(DataJointError) as exc:
         parse("id : int32\n---\n_hidden : bool")
     message = str(exc.value)
     assert "starts with an underscore" in message
     assert "_job_start_time" in message and "_singleton" in message
-    assert "proj()" in message
+    assert "unhide()" in message
+    assert "platform" not in message
 
 
 def test_indented_declarations_are_refused_too():
