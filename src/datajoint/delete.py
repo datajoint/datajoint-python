@@ -211,7 +211,7 @@ def _comparable(key: tuple) -> tuple:
     return tuple(_NAN if isinstance(v, (float, decimal.Decimal)) and v != v else v for v in key)
 
 
-def _check_counts(deleted: dict, expected: dict) -> None:
+def _check_counts(deleted: dict, expected: dict, transaction: bool) -> None:
     """Raise if the rows deleted from any table differ from the expected count."""
     differ = [
         (table, expected.get(table, 0), deleted.get(table, 0))
@@ -221,16 +221,23 @@ def _check_counts(deleted: dict, expected: dict) -> None:
     if differ:
         details = "; ".join(f"{table}: expected {e}, deleted {d}" for table, e, d in differ)
         raise DataJointError(
-            f"The delete was rolled back: the number of rows deleted differs from the expected counts ({details})."
+            f"The number of rows deleted differs from the expected counts ({details}). "
+            + _delete_outcome(transaction, "The rows deleted").rstrip()
         )
 
 
-def _blocked_delete_outcome(transaction: bool) -> str:
-    """What became of the earlier statements of a delete that a foreign key blocked."""
+def _delete_outcome(transaction: bool, deleted: str = "The tables deleted from before it") -> str:
+    """
+    What became of the statements of a delete that failed: a foreign key blocked it, or verify found other counts.
+
+    With its own transaction, the delete is rolled back. Without one, the rows
+    already deleted stay deleted, committed or pending in the caller's
+    transaction, which then decides. ``deleted`` names those rows.
+    """
     if transaction:
         return "Nothing was deleted. "
     return (
-        "The tables deleted from before it were not rolled back: the delete ran without its own "
+        f"{deleted} were not rolled back: the delete ran without its own "
         "transaction, so the caller's transaction, if any, decides. "
     )
 
@@ -313,7 +320,7 @@ def run_delete(connection, build, transaction: bool, prompt: bool | None, expect
             deleted[name] = 0 if restriction is None else keys.delete(name, restriction)
             logger.info(f"Deleting {deleted[name]} rows from {name}")
         if expected is not None:
-            _check_counts(deleted, expected)
+            _check_counts(deleted, expected, transaction)
     except IntegrityError as error:
         if transaction:
             connection.cancel_transaction()
@@ -321,7 +328,7 @@ def run_delete(connection, build, transaction: bool, prompt: bool | None, expect
         child = f" from {match['child']}" if match else ""
         raise DataJointError(
             f"Delete blocked by a foreign key{child}. "
-            + _blocked_delete_outcome(transaction)
+            + _delete_outcome(transaction)
             + "The likely causes are a row that another session inserted during the delete, or a table "
             "that references these rows in a schema that is not loaded or that this connection cannot "
             "see. Activate every dependent schema before deleting." + _off_route_note(connection, diagram)

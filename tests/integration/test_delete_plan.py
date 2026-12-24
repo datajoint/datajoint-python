@@ -349,15 +349,51 @@ def test_verify_passes_and_rolls_back(k_schema):
     cascade.counts()
     Trial.insert1({"subject_id": 2, "session_id": 1, "trial_id": 3})  # changes the count of Trial
     before = _rows([Subject, Session, Trial, Flag])
-    with pytest.raises(DataJointError, match="rolled back") as error:
+    with pytest.raises(DataJointError, match="differs from the expected counts") as error:
         cascade.delete(verify=True, prompt=False)
     assert Trial.full_table_name in str(error.value)
+    assert "Nothing was deleted." in str(error.value)
     assert _rows([Subject, Session, Trial, Flag]) == before
     cascade.counts()
     assert cascade.delete(verify=True, prompt=False)[Trial.full_table_name] == 5
     # Table.delete takes the counts of a preview as a dict
     preview = (Session & {"subject_id": 1}).cascade().counts()
     assert (Session & {"subject_id": 1}).delete(verify=preview, prompt=False)[Session.full_table_name] == 2
+
+
+def test_verify_mismatch_without_own_transaction_says_rows_stay_deleted(k_schema):
+    """
+    Without its own transaction, a delete whose counts differ from verify is not rolled back:
+    the message says so, whether the delete commits at once or joins the caller's transaction.
+    """
+    Subject, Session, Trial, Flag = k_schema
+    connection = Session.connection
+
+    # transaction=False with no open transaction: the rows are deleted and committed
+    cascade = (Session & {"subject_id": 2}).cascade()
+    cascade.counts()
+    Trial.insert1({"subject_id": 2, "session_id": 1, "trial_id": 3})  # changes the count of Trial
+    with pytest.raises(DataJointError, match="differs from the expected counts") as error:
+        cascade.delete(verify=True, prompt=False, transaction=False)
+    assert "were not rolled back" in str(error.value)
+    assert "Nothing was deleted" not in str(error.value)
+    assert len(Session & {"subject_id": 2}) == 0  # deleted, as the message says
+
+    # transaction=True inside the caller's transaction, with prompt=False: the deletes are
+    # pending in the caller's transaction, which decides
+    cascade = (Session & {"subject_id": 1}).cascade()
+    cascade.counts()
+    Trial.insert1({"subject_id": 1, "session_id": 1, "trial_id": 9})
+    connection.start_transaction()
+    try:
+        with pytest.raises(DataJointError, match="differs from the expected counts") as error:
+            cascade.delete(verify=True, prompt=False)
+        assert "were not rolled back" in str(error.value)
+        assert "caller's transaction" in str(error.value)
+        assert len(Session & {"subject_id": 1}) == 0  # pending in the caller's transaction
+    finally:
+        connection.cancel_transaction()
+    assert len(Session & {"subject_id": 1}) == 2  # the caller rolled back
 
 
 def test_prompt_shows_counts_and_commits(k_schema, caplog):
