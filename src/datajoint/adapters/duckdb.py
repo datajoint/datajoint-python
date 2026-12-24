@@ -1146,8 +1146,9 @@ class DuckDBAdapter(DatabaseAdapter):
         """
         Translate a DuckDB exception into DataJoint's error classes.
 
-        AccessError and LostConnectionError are
-        never raised: an in-memory database has no privileges and no network.
+        LostConnectionError is never raised: an in-memory database has no network.
+        It has no privileges either; AccessError reports SQL that reaches for a file,
+        URL, or extension, which the connection turns off.
         """
         if isinstance(error, errors.DataJointError):
             return error
@@ -1184,6 +1185,23 @@ class DuckDBAdapter(DatabaseAdapter):
                 "The in-memory database ran out of memory; database.duckdb.memory_limit sets how much "
                 "it may use. " + message
             )
+        if isinstance(error, duckdb.PermissionException):
+            return errors.AccessError(
+                "The in-memory database cannot read or write files, URLs, or extensions.", message, query
+            )
+        if isinstance(error, duckdb.InvalidInputException):
+            if "configuration has been locked" in message:
+                return errors.DataJointError(
+                    "The in-memory database's settings cannot change once it is open; set "
+                    "database.duckdb.memory_limit, threads, and temp_directory before connecting. " + message
+                )
+            return errors.DataJointError(message)
+        if isinstance(error, duckdb.TransactionException):
+            if "transaction is aborted" in message:
+                return errors.DataJointError(
+                    "An earlier error aborted the transaction; cancel it before running another query. " + message
+                )
+            return errors.DataJointError(message)
         if isinstance(error, duckdb.ConnectionException):
             return errors.DataJointError("The in-memory database was closed; its contents are gone. " + message)
         return error

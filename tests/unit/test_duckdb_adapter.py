@@ -134,6 +134,41 @@ def test_out_of_memory_is_translated(adapter):
     assert "database.duckdb.memory_limit" in str(error)
 
 
+@pytest.mark.parametrize(
+    "exception, message, error_class, says",
+    [
+        (
+            "PermissionException",
+            'Permission Error: Cannot access file "data.csv" - file system operations are disabled by configuration',
+            "AccessError",
+            "cannot read or write files",
+        ),
+        (
+            "InvalidInputException",
+            'Invalid Input Error: Cannot change configuration option "threads" - the configuration has been locked',
+            "DataJointError",
+            "settings cannot change once it is open",
+        ),
+        ("InvalidInputException", "Invalid Input Error: something else", "DataJointError", "something else"),
+        (
+            "TransactionException",
+            "TransactionContext Error: Current transaction is aborted (please ROLLBACK)",
+            "DataJointError",
+            "aborted the transaction; cancel it",
+        ),
+        ("TransactionException", "TransactionContext Error: other", "DataJointError", "other"),
+    ],
+)
+def test_errors_are_translated(adapter, exception, message, error_class, says):
+    import duckdb
+
+    from datajoint import errors
+
+    error = adapter.translate_error(getattr(duckdb, exception)(message), "SELECT 1")
+    assert type(error) is getattr(errors, error_class)
+    assert says in str(error)
+
+
 def test_replace_source_table(adapter):
     """A replacing insert from a query copies the rows to a connection-private table, without savepoints."""
     name = adapter.replace_source_table("lab")

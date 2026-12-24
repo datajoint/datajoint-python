@@ -13,7 +13,7 @@ import uuid
 import pytest
 
 import datajoint as dj
-from datajoint.errors import DataJointError, DuplicateError, IntegrityError
+from datajoint.errors import AccessError, DataJointError, DuplicateError, IntegrityError
 
 duckdb = pytest.importorskip("duckdb")
 
@@ -139,7 +139,7 @@ def test_resource_settings_apply_when_the_connection_opens(tmp_path):
         assert _setting(connection, "threads") == 2
         assert _setting(connection, "temp_directory") == spill
         # The settings are locked once the database is open
-        with pytest.raises(Exception, match="(?i)locked"):
+        with pytest.raises(DataJointError, match="settings cannot change once it is open"):
             connection.query("SET threads = 1")
     finally:
         connection.close()
@@ -225,9 +225,9 @@ def test_other_databases_are_refused(conn, sql):
 def test_file_access_and_settings_are_locked(conn, tmp_path):
     path = tmp_path / "data.csv"
     path.write_text("a\n1\n")
-    with pytest.raises(Exception, match="(?i)permission|disabled"):
+    with pytest.raises(AccessError, match="cannot read or write files"):
         conn.query(f"SELECT * FROM read_csv('{path}')")
-    with pytest.raises(Exception, match="(?i)locked"):
+    with pytest.raises(DataJointError, match="settings cannot change once it is open"):
         conn.query("SET enable_external_access = true")
 
 
@@ -317,6 +317,19 @@ def test_duplicate_aborts_the_transaction(lab):
             Subject.insert1(dict(subject_id=1, species="mouse"))
             Subject.insert1(dict(subject_id=1, species="mouse"))
     assert len(Subject()) == 0
+
+
+def test_query_after_an_aborted_transaction_names_the_cause(conn):
+    """After an error aborts a transaction, the next query says to cancel it."""
+    conn.start_transaction()
+    try:
+        with pytest.raises(duckdb.ConversionException):
+            conn.query("SELECT CAST('x' AS INTEGER)")
+        with pytest.raises(DataJointError, match="aborted the transaction; cancel it"):
+            conn.query("SELECT 1")
+    finally:
+        conn.cancel_transaction()
+    assert conn.query("SELECT 1").fetchone() == (1,)
 
 
 def test_delete_quick_and_cascading_delete(lab):
