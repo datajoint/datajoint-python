@@ -241,7 +241,7 @@ def test_migration_from_prefixed_schema_names(db_creds_by_backend, connection_by
         assert len(Session & (Subject & "species = 'mouse'")) == 1
         TrialCount.populate()
         assert TrialCount.fetch1("n_trials") == 2
-        counts = dj.Diagram.cascade(Subject & "subject_id = 1").counts()
+        counts = (Subject & "subject_id = 1").cascade(part_integrity="enforce").counts()
         assert counts[Session.full_table_name] == 1
         assert counts[Session.Trial.full_table_name] == 2
         assert counts[TrialCount.full_table_name] == 1
