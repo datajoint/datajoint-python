@@ -5,6 +5,7 @@ part_integrity: it drops the tables that reference a table and a master's parts,
 and a part can be dropped like any other table.
 """
 
+import logging
 import time
 from unittest import mock
 
@@ -126,6 +127,32 @@ def test_missing_jobs_table_raises_and_declare_jobs_adds_it(schema_by_backend):
     assert [jobs.table_name for jobs in declared] == ["~~analysis"]
     assert schema_by_backend.declare_jobs() == []
     assert Analysis().jobs.progress()["total"] == 0
+
+
+def test_declare_jobs_warns_and_skips_a_jobs_table_it_cannot_declare(schema_by_backend, caplog):
+    """A jobs table that cannot be declared is reported with a warning and skipped; the others are still declared."""
+    _, _, Recording, Analysis = _pipeline(schema_by_backend)
+    for table in (Recording, Analysis):
+        dj.FreeTable(schema_by_backend.connection, Job(table()).full_table_name).drop_quick()
+    assert not {"~~recording", "~~analysis"} & _all_tables(schema_by_backend)
+
+    declare = Job.declare
+
+    def fail_for_recording(self, *args, **kwargs):
+        # Recording comes first in the schema's order, so the skip must not stop the loop
+        if self.table_name == "~~recording":
+            raise DataJointError("cannot create table")
+        return declare(self, *args, **kwargs)
+
+    with mock.patch.object(Job, "declare", fail_for_recording), caplog.at_level(logging.WARNING, logger="datajoint"):
+        declared = schema_by_backend.declare_jobs()
+    assert [jobs.table_name for jobs in declared] == ["~~analysis"]
+    assert f"The jobs table of {Recording.full_table_name} could not be declared: cannot create table" in caplog.text
+    tables = _all_tables(schema_by_backend)
+    assert "~~analysis" in tables and "~~recording" not in tables
+
+    # Once the cause is gone, a second run declares the skipped one
+    assert [jobs.table_name for jobs in schema_by_backend.declare_jobs()] == ["~~recording"]
 
 
 def test_drop_master_drops_its_parts_and_jobs_table(schema_by_backend):
