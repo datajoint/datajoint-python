@@ -18,6 +18,8 @@ import datajoint as dj
 from datajoint.declare import alter
 from datajoint.errors import DataJointError
 
+pytestmark = pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
+
 
 REFERENCE_NUMBERS = itertools.count()
 

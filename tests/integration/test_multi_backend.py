@@ -252,6 +252,7 @@ def test_table_comments(connection_by_backend, backend, prefix):
 
 
 @pytest.mark.backend_agnostic
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 def test_alter_adds_enum_attribute(connection_by_backend, backend, prefix):
     """Altering a table to add an enum attribute works on both backends.
 
@@ -308,3 +309,55 @@ def test_alter_adds_enum_attribute(connection_by_backend, backend, prefix):
     assert "note" in Subject().heading.names
 
     schema.drop()
+
+
+@pytest.mark.backend_agnostic
+def test_insert_replace(connection_by_backend, backend, prefix):
+    """insert(replace=True) was removed in 2.4: it raises on every backend and writes nothing."""
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_replace", connection=connection_by_backend)
+
+    @schema
+    class Probe(dj.Entry):
+        definition = """
+        probe_id : int32
+        ---
+        label : varchar(16)
+        gain = 7 : int32
+        """
+
+    try:
+        Probe.insert([dict(probe_id=1, label="a", gain=1), dict(probe_id=2, label="b", gain=2)])
+        removed = [
+            lambda: Probe.insert1(dict(probe_id=1, label="c"), replace=True),
+            lambda: Probe.insert([dict(probe_id=3, label="d")], replace=True),
+            lambda: Probe.insert(Probe.proj(label="concat(label, 'x')", gain="gain + 1"), replace=True),
+        ]
+        for insert in removed:
+            with pytest.raises(dj.DataJointError, match="removed in DataJoint 2.4. Delete the rows, then insert them"):
+                insert()
+        assert Probe.to_dicts(order_by="probe_id") == [
+            dict(probe_id=1, label="a", gain=1),
+            dict(probe_id=2, label="b", gain=2),
+        ]
+    finally:
+        schema.drop(prompt=False)
+
+
+@pytest.mark.backend_agnostic
+def test_insert_skip_without_declared_key(connection_by_backend, backend, prefix):
+    """A table that declares no primary key holds one row, which skip_duplicates=True respects."""
+    schema = dj.Schema(f"{prefix}_multi_backend_{backend}_singleton", connection=connection_by_backend)
+
+    @schema
+    class Setting(dj.Lookup):
+        definition = """
+        ---
+        value : int32
+        """
+
+    try:
+        Setting.insert1(dict(value=3))
+        Setting.insert1(dict(value=5), skip_duplicates=True)
+        assert Setting.to_dicts() == [dict(value=3)]
+    finally:
+        schema.drop(prompt=False)

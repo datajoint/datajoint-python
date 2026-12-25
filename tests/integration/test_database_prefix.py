@@ -12,6 +12,8 @@ import pytest
 
 import datajoint as dj
 
+pytestmark = pytest.mark.requires_server(reason="database.name selects a PostgreSQL database")
+
 
 @pytest.fixture
 def schema_name(connection_by_backend, db_creds_by_backend):

@@ -10,6 +10,8 @@ import datajoint as dj
 from tests import schema as schema_any_module
 from tests.schema_alter import LOCALS_ALTER, Experiment, Parent
 
+server_only = pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
+
 COMBINED_CONTEXT = {
     **schema_any_module.LOCALS_ANY,
     **LOCALS_ALTER,
@@ -25,6 +27,7 @@ def schema_alter(connection_test, schema_any_fresh):
     schema_any_fresh.drop()
 
 
+@server_only
 class TestAlter:
     def verify_alter(self, schema_alter, table, attribute_sql):
         definition_original = schema_alter.connection.query(f"SHOW CREATE TABLE {table.full_table_name}").fetchone()[1]
@@ -125,6 +128,7 @@ def pipeline(schema_by_backend, tmp_path, monkeypatch):
 # PostgreSQL does not accept. Foreign keys resolve before any SQL is generated.
 
 
+@server_only
 def test_alter_from_another_module(pipeline):
     """alter() resolves foreign keys in the declaration context, not in the caller's namespace (#1602)."""
     # This module has no `Item`, so resolving `-> Item` here would fail
@@ -138,6 +142,7 @@ def test_alter_from_another_module(pipeline):
     assert pipeline.Measurement.heading.secondary_attributes == ["value", "unit"]
 
 
+@server_only
 def test_alter_part_from_another_module(pipeline):
     """A Part table still resolves `-> master` in its declaration context."""
     pipeline.Measurement.Note.definition = """
@@ -150,6 +155,7 @@ def test_alter_part_from_another_module(pipeline):
     assert pipeline.Measurement.Note.heading.secondary_attributes == ["note", "author"]
 
 
+@server_only
 def test_alter_explicit_context(pipeline):
     """An explicit context takes precedence over the declaration context."""
     # `Upstream` is defined nowhere else, so it resolves only in the explicit context
@@ -163,6 +169,37 @@ def test_alter_explicit_context(pipeline):
     assert pipeline.Measurement.heading.secondary_attributes == ["value", "unit"]
 
 
+def test_describe_projected_foreign_key(pipeline):
+    """describe() writes a projected foreign key as declared."""
+    assert '-> Item.proj(other_item="item")' in pipeline.Link.describe(context=vars(pipeline))
+
+
+def test_describe_reads_catalog_text_as_data(pipeline):
+    """Text stored in the catalog is reproduced by describe() on one line and never evaluated."""
+    calls = []
+
+    def record():
+        calls.append(True)
+        return pipeline.Item
+
+    context = dict(vars(pipeline), record=record)
+    table = pipeline.Item()
+    comment = "note\n-> record()"
+    adapter = table.connection.adapter
+    if adapter.backend == "duckdb":
+        # DuckDB takes no parameter in COMMENT ON
+        table.connection.query(adapter.table_comment_ddl(table.full_table_name, comment))
+    elif adapter.backend == "postgresql":
+        table.connection.query(f"COMMENT ON TABLE {table.full_table_name} IS %s", args=(comment,))
+    else:
+        table.connection.query(f"ALTER TABLE {table.full_table_name} COMMENT = %s", args=(comment,))
+    table.__class__._heading = dj.heading.Heading(table_info=table.heading.table_info)
+    described = table.describe(context=context)
+    assert described.splitlines()[0] == "# note -> record()"
+    assert calls == []
+
+
+@server_only
 def test_alter_projected_foreign_key(pipeline):
     """A projected foreign key round-trips through describe() and alter()."""
     assert '-> Item.proj(other_item="item")' in pipeline.Link.describe(context=vars(pipeline))
@@ -177,6 +214,7 @@ def test_alter_projected_foreign_key(pipeline):
     assert pipeline.Link.heading.secondary_attributes == ["weight"]
 
 
+@server_only
 def test_alter_reads_catalog_text_as_data(pipeline):
     """Text stored in the catalog is reproduced by describe() on one line and only read by alter()."""
     calls = []
@@ -210,6 +248,7 @@ def test_alter_reads_catalog_text_as_data(pipeline):
     assert table.heading.secondary_attributes == ["label"]
 
 
+@server_only
 def test_alter_unresolved_parent(pipeline):
     """A parent that is not in the context is reported as unresolved."""
     pipeline.Measurement.definition = """

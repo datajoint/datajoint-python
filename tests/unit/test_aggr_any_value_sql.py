@@ -37,7 +37,7 @@ def make_table(connection, name, primary_key, secondary, lineage, hidden_key=())
 
 
 @pytest.fixture(
-    params=[(backend, prune) for backend in ("mysql", "postgresql") for prune in (True, False)],
+    params=[(backend, prune) for backend in ("mysql", "postgresql", "duckdb") for prune in (True, False)],
     ids=lambda p: f"{p[0]}-{'pruned' if p[1] else 'unpruned'}",
 )
 def tables(request):
@@ -137,12 +137,12 @@ def test_computed_kept_attribute_is_computed_in_a_subquery(tables):
 
 
 def test_top_ordered_by_an_input_column_stays_in_the_grouped_query(tables):
-    """On PostgreSQL, dj.Top moves outside the GROUP BY only when its ORDER BY names selected attributes."""
+    """On PostgreSQL and DuckDB, dj.Top moves outside the GROUP BY only when its ORDER BY names selected attributes."""
     dj = importlib.import_module("datajoint")
     parent, child, q = tables
     per_parent = parent.aggr(child, "label", n="count(child_id)")
     outer = "SELECT * FROM ("
-    postgresql = per_parent.connection.adapter.backend == "postgresql"
+    postgresql = per_parent.connection.adapter.backend in ("postgresql", "duckdb")
     for order_by in ("count(child_id) DESC", "count(*) DESC", "max(n) DESC", "n DESC", "KEY"):
         assert not (per_parent & dj.Top(1, order_by=order_by)).make_sql().startswith(outer), order_by
     for order_by in ("length(label) DESC", "label, n DESC"):

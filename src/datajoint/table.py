@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pandas
 
-from . import provenance
+from . import foreign_key_catalog, provenance
 from .condition import AndList, make_condition
 from .declare import alter, declare, parse_foreign_key_reference
 from .dependencies import extract_master
@@ -175,6 +175,13 @@ class Table(QueryExpression):
         self._declare_check(primary_key, fk_attribute_map)
 
         sql = _substitute_database(sql, self.database)
+        recorded_foreign_keys = None
+        if self.connection.adapter.records_foreign_keys:
+            # The engine does not enforce these foreign keys; DataJoint records and checks them
+            sql, recorded_foreign_keys = self.connection.adapter.split_foreign_keys(sql)
+            if self.is_declared:
+                # CREATE TABLE IF NOT EXISTS leaves the table as it is, and so its records
+                recorded_foreign_keys = None
         try:
             # Execute pre-DDL statements (e.g., CREATE TYPE for PostgreSQL enums)
             for ddl in pre_ddl:
@@ -187,6 +194,8 @@ class Table(QueryExpression):
             # Execute post-DDL statements (e.g., COMMENT ON for PostgreSQL)
             for ddl in post_ddl:
                 self.connection.query(_substitute_database(ddl, self.database))
+            if recorded_foreign_keys is not None:
+                foreign_key_catalog.record(self.connection, self.full_table_name, recorded_foreign_keys)
         except AccessError:
             # Only suppress if table already exists (idempotent declaration)
             # Otherwise raise - user needs to know about permission issues
@@ -332,10 +341,15 @@ class Table(QueryExpression):
         Raises
         ------
         DataJointError
-            If called inside a transaction. On PostgreSQL, alter() runs its
-            statements in a transaction of its own, so that a failure in any of
-            them leaves the table as it was.
+            If called inside a transaction, or on the in-memory backend, whose
+            schemas are revised by declaring them again. On PostgreSQL, alter()
+            runs its statements in a transaction of its own, so that a failure in
+            any of them leaves the table as it was.
         """
+        if not self.connection.adapter.supports_alter:
+            raise DataJointError(
+                "alter() is not available on the in-memory backend: declare the schema again with the new definitions."
+            )
         if self.connection.in_transaction:
             raise DataJointError("Cannot update table declaration inside a transaction, e.g. from inside a populate/make call")
         if context is None:
@@ -654,10 +668,13 @@ class Table(QueryExpression):
         # UPDATE query
         row = [self.__make_placeholder(k, v) for k, v in row.items() if k not in self.primary_key]
         assignments = ",".join(f"{self.adapter.quote_identifier(r[0])}={r[1]}" for r in row)
+        where = make_condition(self, key, set())
+        if self.adapter.records_foreign_keys:
+            foreign_key_catalog.check_update(self, where, {r[0]: (r[1], r[2]) for r in row})
         query = "UPDATE {table} SET {assignments} WHERE {where}".format(
             table=self.full_table_name,
             assignments=assignments,
-            where=make_condition(self, key, set()),
+            where=where,
         )
         self.connection.query(query, args=list(r[2] for r in row if r[2] is not None))
 
@@ -876,7 +893,8 @@ class Table(QueryExpression):
             (b) a pathlib.Path object specifying a path relative to the current
             directory with a CSV file, the contents of which will be inserted.
         replace : bool, optional
-            If True, replaces the existing tuple.
+            Removed in DataJoint 2.4. Passing True raises ``DataJointError``
+            and writes nothing. To correct rows, delete them, then insert them.
         skip_duplicates : bool, optional
             If True, silently skip rows with duplicate primary key values.
             On **PostgreSQL**, secondary unique constraint violations still
@@ -904,6 +922,8 @@ class Table(QueryExpression):
 
         >>> Table.insert(large_dataset, chunk_size=10000)
         """
+        if replace:
+            raise DataJointError("insert(replace=True) was removed in DataJoint 2.4. Delete the rows, then insert them.")
         if isinstance(rows, pandas.DataFrame):
             # drop 'extra' synthetic index for 1-field index case -
             # frames with more advanced indices should be prepared by user.
@@ -958,9 +978,11 @@ class Table(QueryExpression):
             else:
                 duplicate = ""
 
-            command = "REPLACE" if replace else "INSERT"
-            query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {rows.make_sql(fields)}{duplicate}"
+            select_sql = rows.make_sql(fields)
+            query = f"INSERT INTO {self.full_table_name} ({quoted_fields}) {select_sql}{duplicate}"
             try:
+                if self.adapter.records_foreign_keys:
+                    foreign_key_catalog.check_insert_query(self, fields, select_sql)
                 self.connection.query(query)
             except IntegrityError as err:
                 raise self._explain_missing_singleton_row(err)
@@ -973,13 +995,13 @@ class Table(QueryExpression):
                 chunk = list(itertools.islice(rows_iter, chunk_size))
                 if not chunk:
                     break
-                self._insert_rows(chunk, replace, skip_duplicates, ignore_extra_fields)
+                self._insert_rows(chunk, skip_duplicates, ignore_extra_fields)
             return
 
         # Single batch insert (original behavior)
-        self._insert_rows(rows, replace, skip_duplicates, ignore_extra_fields)
+        self._insert_rows(rows, skip_duplicates, ignore_extra_fields)
 
-    def _insert_rows(self, rows, replace, skip_duplicates, ignore_extra_fields):
+    def _insert_rows(self, rows, skip_duplicates, ignore_extra_fields):
         """
         Internal helper to insert a batch of rows.
 
@@ -987,8 +1009,6 @@ class Table(QueryExpression):
         ----------
         rows : iterable
             Iterable of rows to insert.
-        replace : bool
-            If True, use REPLACE instead of INSERT.
         skip_duplicates : bool
             If True, use ON DUPLICATE KEY UPDATE.
         ignore_extra_fields : bool
@@ -1000,6 +1020,8 @@ class Table(QueryExpression):
         self._attach_provenance(rows, field_list)
         if rows:
             try:
+                if self.adapter.records_foreign_keys:
+                    foreign_key_catalog.check_insert_rows(self, rows)
                 # Handle empty field_list (all-defaults insert)
                 if field_list:
                     fields_clause = f"({','.join(self.adapter.quote_identifier(f) for f in field_list)})"
@@ -1012,15 +1034,14 @@ class Table(QueryExpression):
                 else:
                     duplicate = ""
 
-                command = "REPLACE" if replace else "INSERT"
-                if not field_list and self.adapter.backend == "postgresql":
-                    # PostgreSQL has no empty column list; a row of defaults is
+                if not field_list and self.adapter.backend != "mysql":
+                    # PostgreSQL and DuckDB have no empty column list; a row of defaults is
                     # inserted with DEFAULT VALUES, one statement per row.
                     for _ in rows:
-                        self.connection.query(f"{command} INTO {self.from_clause()} DEFAULT VALUES{duplicate}")
+                        self.connection.query(f"INSERT INTO {self.from_clause()} DEFAULT VALUES{duplicate}")
                     return
                 placeholders = ",".join("(" + ",".join(row["placeholders"]) + ")" for row in rows)
-                query = f"{command} INTO {self.from_clause()}{fields_clause} VALUES {placeholders}{duplicate}"
+                query = f"INSERT INTO {self.from_clause()}{fields_clause} VALUES {placeholders}{duplicate}"
                 self.connection.query(
                     query,
                     args=list(itertools.chain.from_iterable((v for v in r["values"] if v is not None) for r in rows)),
@@ -1124,7 +1145,7 @@ class Table(QueryExpression):
               match table primary key.
             - False: Ignore index entirely (drop it).
         **insert_kwargs
-            Passed to insert() - replace, skip_duplicates, ignore_extra_fields,
+            Passed to insert() - skip_duplicates, ignore_extra_fields,
             allow_direct_insert, chunk_size.
 
         Examples
@@ -1197,6 +1218,8 @@ class Table(QueryExpression):
             target = copy.copy(self)
             target._top = None
             return (target & self.keys()).delete_quick(get_count=get_count)
+        if self.adapter.records_foreign_keys:
+            foreign_key_catalog.check_delete(self)
         query = "DELETE FROM " + self.full_table_name + self.where_clause()
         cursor = self.connection.query(query)
         # Use cursor.rowcount (DB-API 2.0 standard, works for both MySQL and PostgreSQL)
@@ -1352,7 +1375,8 @@ class Table(QueryExpression):
                         # have committed, and the connection may be out of step with it
                         logger.warning(
                             f"Committing the deletes failed or was interrupted ({error!r}); "
-                            "the server may or may not have committed them. Closing the connection."
+                            "the server may or may not have committed them. "
+                            + ("Closing the connection." if conn.adapter.connects_to_server else "Rolling back.")
                         )
                         _discard_transaction(conn)
                         raise
@@ -1371,6 +1395,9 @@ class Table(QueryExpression):
         Drops the table without cascading to dependent tables and without user prompt.
         """
         if self.is_declared:
+            if self.adapter.records_foreign_keys:
+                foreign_key_catalog.check_drop_table(self.connection, self.database, self.table_name)
+
             # Clean up lineage entries for this table
             from .lineage import delete_table_lineages
 
@@ -1390,6 +1417,8 @@ class Table(QueryExpression):
 
             query = "DROP TABLE %s" % self.full_table_name
             self.connection.query(query)
+            if adapter.records_foreign_keys:
+                foreign_key_catalog.forget_table(self.connection, self.database, self.table_name)
             logger.info("Dropped table %s" % self.full_table_name)
 
             # For PostgreSQL, clean up enum types after dropping the table. An enum
@@ -1710,6 +1739,8 @@ class Table(QueryExpression):
             placeholder, value = "DEFAULT", None
         else:
             placeholder = "%s"
+            # What the database would store differently from the servers, or accept silently
+            value = self.adapter.adapt_insert_value(attr, value)
             # UUID - convert to bytes
             if attr.uuid:
                 if not isinstance(value, uuid.UUID):
@@ -1856,7 +1887,10 @@ def _cancel_interrupted_transaction(conn):
     try:
         conn.cancel_transaction()
     except BaseException as error:
-        logger.warning(f"Could not roll back the delete transaction ({error!r}); closing the connection.")
+        logger.warning(
+            f"Could not roll back the delete transaction ({error!r}); "
+            + ("closing the connection." if conn.adapter.connects_to_server else "rolling back again.")
+        )
         _discard_transaction(conn)
 
 
@@ -1867,7 +1901,18 @@ def _discard_transaction(conn):
 
     Without the reset, the next query would reconnect and then fail with
     "Connection was lost during a transaction".
+
+    An in-memory database is not closed, which would discard all of it: the
+    transaction is rolled back instead.
     """
+    if not conn.adapter.connects_to_server:
+        try:
+            conn.query(conn.adapter.rollback_sql())
+        except Exception as error:
+            logger.debug(f"Rolling back failed ({error!r}).")
+        finally:
+            conn._in_transaction = False
+        return
     try:
         conn.close()
     except Exception as error:

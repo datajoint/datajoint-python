@@ -424,6 +424,13 @@ class AutoPopulate:
         """
         if self.connection.in_transaction:
             raise DataJointError("Populate cannot be called during a transaction.")
+        if processes != 1 and not self.connection.adapter.connects_to_server:
+            # Worker processes cannot reach a database that lives in this process.
+            # processes=None or 0 means one process per CPU.
+            raise DataJointError(
+                "populate() with the in-memory backend runs in one process only (processes=1): "
+                "worker processes cannot reach a database that lives in this process."
+            )
 
         if reserve_jobs:
             return self._populate_distributed(
@@ -565,9 +572,9 @@ class AutoPopulate:
             # such jobs. This is one subquery in the fetch, not a check per key.
             # semantic_check=False is required because the jobs table PK has
             # different lineage than key_source (see jobs.py refresh()).
-            pending_query = (self.jobs.pending & "scheduled_time <= CURRENT_TIMESTAMP(3)").restrict(
-                self._jobs_to_do(restrictions) - self.proj(), semantic_check=False
-            )
+            pending_query = (
+                self.jobs.pending & f"scheduled_time <= {self.connection.adapter.current_timestamp_expr(3)}"
+            ).restrict(self._jobs_to_do(restrictions) - self.proj(), semantic_check=False)
             if priority is not None:
                 pending_query = pending_query & f"priority <= {priority}"
 

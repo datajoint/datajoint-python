@@ -11,6 +11,8 @@ import pytest
 
 import datajoint as dj
 
+pytestmark = pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
+
 
 @pytest.fixture(scope="function")
 def schema_by_backend(connection_by_backend, db_creds_by_backend):

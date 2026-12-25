@@ -247,9 +247,9 @@ def test_kept_attribute_in_select_is_any_value(tables):
 
 
 def test_top_ordered_by_aggregate_expression(tables):
-    """On PostgreSQL, dj.Top ordered by an aggregate expression stays in the grouped query."""
+    """On PostgreSQL and DuckDB, dj.Top ordered by an aggregate expression stays in the grouped query."""
     Subject, Session, Trial = tables
-    if Subject.connection.adapter.backend != "postgresql":
+    if Subject.connection.adapter.backend == "mysql":
         pytest.skip("MySQL takes the quoted function name for a stored function (see the dj.Top docstring)")
     per_subject = Subject.aggr(Session, ..., n_sessions="count(session_id)")
     top = per_subject & dj.Top(limit=1, order_by="count(session_id) DESC")
@@ -336,6 +336,8 @@ def grouping_error(connection):
         import psycopg2.errors
 
         return psycopg2.errors.GroupingError
+    if connection.adapter.backend == "duckdb":
+        return dj.errors.QuerySyntaxError
     import pymysql.err
 
     return pymysql.err.OperationalError

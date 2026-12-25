@@ -823,12 +823,12 @@ class QueryExpression:
 
         A computation that uses an attribute of ``self`` outside the primary key must wrap
         it in ``ANY_VALUE(...)``, which states that it has one value per group. PostgreSQL
-        requires this; MySQL accepts it too.
+        and DuckDB require this; MySQL accepts it too.
 
         To order the result with ``dj.Top``, order by the name of a computed attribute,
         such as ``order_by="n DESC"``, which works on every backend. Its expression, such as
         ``order_by="count(session_idx) DESC"``, fails on MySQL and, when the result is also
-        restricted, on PostgreSQL.
+        restricted, on PostgreSQL and DuckDB.
 
         Examples
         --------
@@ -1380,7 +1380,6 @@ class QueryExpression:
         has_left_join = any(is_left for is_left, _ in result._joins)
 
         # Build COUNT query - PostgreSQL requires different syntax for multi-column DISTINCT
-        adapter = result.connection.adapter
         fields = result.heading.as_sql(result.primary_key, include_aliases=False, adapter=adapter)
         from_ = result.from_clause(result.primary_key)
         if has_left_join or len(result.primary_key) > 1:
@@ -1667,6 +1666,9 @@ class Aggregation(QueryExpression):
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
+        # DuckDB, like PostgreSQL, refuses a selected attribute that is neither grouped nor
+        # aggregated. The kept attributes of a keyed grouping operand are selected as
+        # ANY_VALUE, so the GROUP BY lists the grouping attributes alone on every backend.
         # Without grouping attributes (``dj.U().aggr(...)``), the whole input is one group.
         group_by = (
             " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes))
@@ -1680,11 +1682,12 @@ class Aggregation(QueryExpression):
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
+        # DuckDB takes the same form.
         # dj.Top uses the same wrapper when its ORDER BY names a kept attribute, so that it,
         # like the WHERE, refers to the selected ANY_VALUE: in the grouped query it would
         # name the ungrouped input column.
         top_outside = self._top is not None and self._orders_by_kept_attribute(selected)
-        if adapter.backend == "postgresql" and (self.restriction or top_outside):
+        if adapter.backend in ("postgresql", "duckdb") and (self.restriction or top_outside):
             # Generate the inner query without the restriction, which goes in the outer WHERE
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",
@@ -1698,8 +1701,8 @@ class Aggregation(QueryExpression):
             where = f" WHERE ({conditions})" if self.restriction else ""
             return f"SELECT * FROM ({inner_sql}) AS {subquery_alias}{where}{self.sorting_clauses()}"
         else:
-            # MySQL, or PostgreSQL with neither a restriction nor a dj.Top ordered by a kept
-            # attribute: use HAVING directly, which both accept without GROUP BY
+            # MySQL, or PostgreSQL and DuckDB with neither a restriction nor a dj.Top ordered
+            # by a kept attribute: use HAVING directly, which all accept without GROUP BY
             having = ([f"({conditions})"] if self.restriction else []) + nonempty
             return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(
                 distinct="DISTINCT " if distinct else "",

@@ -29,6 +29,11 @@ def _plant_column_comment(table, column, sql_type, comment):
     """Set a column comment through SQL and reload the table's heading."""
     conn = table.connection
     adapter = conn.adapter
+    if adapter.backend == "duckdb":
+        # DuckDB takes no parameter in COMMENT ON
+        conn.query(adapter.column_comment_ddl(table.full_table_name, column, comment).replace("%", "%%"))
+        table.__class__._heading = dj.heading.Heading(table_info=table.heading.table_info)
+        return
     if adapter.backend == "postgresql":
         sql = f"COMMENT ON COLUMN {table.full_table_name}.{adapter.quote_identifier(column)} IS %s"
     else:
@@ -158,6 +163,8 @@ def test_declared_types_round_trip(schema_by_backend):
 
     assert _attribute_lines(Job(Analysis()).definition) == ["subject_id : int32", "sample_id : uuid"]
 
+    if not Sample.connection.adapter.supports_alter:
+        return  # the in-memory backend refuses alter()
     Sample.definition = Sample.definition.replace(
         "note = null : varchar(255)", "note = null : varchar(255)\n        size = 0 : int16"
     )

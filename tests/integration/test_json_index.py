@@ -19,6 +19,9 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 
 
 def test_declare_json_path_index(schema_by_backend):
+    if schema_by_backend.connection.adapter.backend == "duckdb":
+        pytest.skip("DuckDB cannot index an expression that calls a function, such as a JSON path")
+
     @schema_by_backend
     class Indexed(dj.Manual):
         definition = """

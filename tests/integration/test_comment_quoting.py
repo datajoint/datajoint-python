@@ -81,6 +81,7 @@ def test_describe_round_trip(schema):
     assert Copy().describe() == described
 
 
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 def test_alter_finds_nothing_to_alter(schema, monkeypatch):
     @schema
     class Item(dj.Manual):
@@ -109,6 +110,7 @@ def test_foreign_key_copies_comment(schema):
     assert Child.heading["item_id"].type == Item.heading["item_id"].type
 
 
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 def test_alter_writes_comments_as_declared(schema, backend):
     # alter() leaves the primary key as it is, so it starts with the key comment
     @schema

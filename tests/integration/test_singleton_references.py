@@ -436,6 +436,7 @@ def test_describe_round_trip(schema_singleton_refs, tables):
         assert set(all_attributes(copy())) == set(all_attributes(tables[name]))
 
 
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 def test_alter(tables):
     Settings, Run = tables["Settings"], tables["Run"]
     Settings.insert1({"level": 3})

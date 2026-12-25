@@ -82,6 +82,7 @@ def projected_tables(schema_fu):
     return Parent, Child, context
 
 
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 def test_comment_and_referenced_name_through_describe_and_alter(projected_tables):
     """alter() parses describe() of the current table, so both must survive the round trip."""
     _, Child, context = projected_tables
@@ -124,7 +125,8 @@ def test_projected_name_that_is_a_python_identifier(schema_fu, new_name):
     Parent.insert1({"parent_id": 1})
     Child.insert1({"child_id": 1, new_name: 1})
     assert f'-> Parent.proj({new_name}="parent_id")' in Child().describe(context=context)
-    Child().alter(prompt=False, context=context)  # describe() is parsed back; nothing to alter
+    if Child.connection.adapter.supports_alter:
+        Child().alter(prompt=False, context=context)  # describe() is parsed back; nothing to alter
     assert Child.fetch1(new_name) == 1
     assert "Child" in dj.Diagram(schema_fu, context=context).make_svg().data
 
@@ -136,6 +138,11 @@ NAMES_NOT_READ_BACK = ["x=1", 'a"b', "a'b", "a\\b", 'a\\"b', "a-b", "a b", "1st_
 
 
 def _rename_column(connection, table, old_name, new_name):
+    if connection.adapter.backend == "duckdb":
+        pytest.skip(
+            "A column renamed with raw SQL keeps its old name in the foreign keys that DataJoint records, "
+            "and DuckDB cannot rename a column that an index or check depends on"
+        )
     quote = connection.adapter.quote_identifier
     q = quote("")[0]  # the backend's identifier quote, doubled inside a quoted name
     connection.query(
