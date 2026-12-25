@@ -652,7 +652,10 @@ class Table(QueryExpression):
         if len(self & key) != 1:
             raise DataJointError("Update can only be applied to one existing entry.")
         # UPDATE query
-        row = [self.__make_placeholder(k, v) for k, v in row.items() if k not in self.primary_key]
+        # Pass the full row, as insert does, so that codecs receive the primary key
+        # (e.g. schema-addressed codecs place the object under the row's key folder).
+        row_dict = dict(row)
+        row = [self.__make_placeholder(k, v, row=row_dict) for k, v in row.items() if k not in self.primary_key]
         assignments = ",".join(f"{self.adapter.quote_identifier(r[0])}={r[1]}" for r in row)
         query = "UPDATE {table} SET {assignments} WHERE {where}".format(
             table=self.full_table_name,
