@@ -353,7 +353,9 @@ class GarbageCollector:
         Schemas (objects or names) whose rows are read for references. By
         default every DataJoint schema on the server is read. Narrowing it
         emits a warning: a file referenced only from an unread schema is
-        collected.
+        collected. On MySQL, a connection that cannot read every schema on
+        the server is a scan error, since MySQL's catalog leaves out the
+        columns it cannot read.
 
     Raises
     ------
