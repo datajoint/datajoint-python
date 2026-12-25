@@ -26,6 +26,9 @@ from .preview import preview, repr_html
 logger = logging.getLogger(__name__.split(".")[0])
 
 
+_ARRAY_HOOKS = ("__array__", "__array_interface__", "__array_struct__")
+
+
 def _is_lazy_array_like(value) -> bool:
     """
     True for objects that implement the NumPy array protocol without being arrays.
@@ -35,8 +38,16 @@ def _is_lazy_array_like(value) -> bool:
     protocol on every element, so such values must never be passed to it.
     ``np.ndarray`` and NumPy scalars (``np.generic``) are excluded: converting
     them reads nothing.
+
+    Only the value's type is inspected, for ``__array__``,
+    ``__array_interface__`` or ``__array_struct__``; reading these on the
+    instance could itself trigger the load. A proxy that supplies the hooks
+    only through instance ``__getattr__`` is therefore not detected.
     """
-    return hasattr(type(value), "__array__") and not isinstance(value, (np.ndarray, np.generic))
+    if isinstance(value, (np.ndarray, np.generic)):
+        return False
+    cls = type(value)
+    return any(hasattr(cls, hook) for hook in _ARRAY_HOOKS)
 
 
 def _object_array(values) -> np.ndarray:
@@ -1266,6 +1277,8 @@ class QueryExpression:
         from the store until a reference is used. Other attributes are
         converted with ``np.array``: equal-shape arrays (e.g. ``<blob>``) are
         stacked into one array, ragged ones become a 1-D object array.
+        ``squeeze`` applies to decoded arrays only, not to lazy references;
+        call ``np.stack([r.load() for r in refs])`` to get a stacked array.
 
         Examples
         --------

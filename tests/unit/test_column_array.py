@@ -18,8 +18,37 @@ class LazyArray:
         return self.data
 
 
+class LazyInterface:
+    """Lazy stand-in exposing ``__array_interface__`` as a class property."""
+
+    resolved = 0
+
+    def __init__(self, data):
+        self.data = data
+
+    @property
+    def __array_interface__(self):
+        LazyInterface.resolved += 1
+        return self.data.__array_interface__
+
+
+class LazyStruct:
+    """Lazy stand-in exposing ``__array_struct__`` as a class property."""
+
+    resolved = 0
+
+    def __init__(self, data):
+        self.data = data
+
+    @property
+    def __array_struct__(self):
+        LazyStruct.resolved += 1
+        return self.data.__array_struct__
+
+
 def test_is_lazy_array_like():
-    assert _is_lazy_array_like(LazyArray(np.zeros(2)))
+    for cls in (LazyArray, LazyInterface, LazyStruct):
+        assert _is_lazy_array_like(cls(np.zeros(2)))
     for value in (np.zeros(2), np.float64(1.0), np.int32(3), 1.0, "a", [1, 2], {"a": 1}, None, np.ma.masked_array([1])):
         assert not _is_lazy_array_like(value)
 
@@ -32,6 +61,16 @@ def test_lazy_values_are_not_resolved():
         assert arr.dtype == object and arr.shape == (len(values) + 1,)
         assert all(a is v for a, v in zip(arr, values)) and arr[-1] is None
         assert LazyArray.resolved == 0
+
+
+def test_lazy_interface_values_are_not_resolved():
+    for cls in (LazyInterface, LazyStruct):
+        cls.resolved = 0
+        values = [cls(np.zeros(3)), cls(np.zeros(3))]
+        arr = _column_array(values)
+        assert arr.dtype == object and arr.shape == (2,)
+        assert all(a is v for a, v in zip(arr, values))
+        assert cls.resolved == 0
 
 
 def test_other_values_match_np_array():
