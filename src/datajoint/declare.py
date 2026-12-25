@@ -17,6 +17,7 @@ import pyparsing as pp
 from .codecs import lookup_codec
 from .condition import translate_attribute
 from .errors import DataJointError
+from .utils import to_camel_case
 
 # Core DataJoint types - scientist-friendly names that are fully supported
 # These are recorded in field comments using :type: syntax for reconstruction
@@ -476,6 +477,68 @@ def _column(
     )
 
 
+def _referenced_table_text(ref_table: str) -> str:
+    """
+    Return the part of a foreign-key reference that names the table, as the user wrote it.
+
+    The leading names and attributes are kept, and a ``()`` or ``.proj(...)`` step and
+    everything after it are dropped: ``"ns.Y.proj(k='ix')"`` gives ``"ns.Y"``. The text
+    names the table in the declaration context, since the reference resolved there.
+    """
+    names = []
+    for step in parse_foreign_key_reference(ref_table.strip()):
+        if step[0] not in ("name", "attr"):
+            break
+        names.append(step[1])
+    return ".".join(names)
+
+
+def _check_namesake_lineage(attr, ref, earlier, line, context, ref_table, earlier_ref_table=None):
+    """
+    Refuse a foreign key that brings an attribute already brought by another foreign key
+    of the table, when the two have different lineages (#1748).
+
+    Namesakes with the same lineage, such as ``subject_id`` reached through two parents
+    that both inherit it from ``Subject``, share one column as before. Namesakes with
+    different lineages would be merged into one column that pairs unrelated values.
+    Nothing is checked when either lineage is unknown (a schema without lineage).
+
+    The error names the table of the earlier foreign key and suggests renaming the
+    attribute in the new one. The rename maps a new name to the referenced table's own
+    attribute name, which differs from ``attr`` when the new foreign key is a projection,
+    and keeps the projection's other renames, so the suggestion can replace the line as is.
+    Each table is named as the context names it, or, when the context search does not
+    find it, as the reference the user wrote names it: ``ref_table`` for the new foreign
+    key and ``earlier_ref_table`` for the earlier one.
+    """
+    from .lineage import get_lineage
+    from .table import lookup_class_name
+
+    new = ref.heading[attr].lineage
+    earlier_table, earlier_attr = earlier
+    database, table_name = ref.connection.adapter.split_full_table_name(earlier_table)
+    old = get_lineage(ref.connection, database, table_name, earlier_attr)
+    if new and old and new != old:
+        earlier_name = (
+            lookup_class_name(earlier_table, context)
+            or (earlier_ref_table and _referenced_table_text(earlier_ref_table))
+            or earlier_table
+        )
+        ref_name = lookup_class_name(ref.support[0], context) or _referenced_table_text(ref_table)
+        renames = []
+        for name in ref.primary_key:
+            original = ref.heading[name].original_name
+            if name == attr:
+                renames.append(f'other_{attr}="{original}"')
+            elif name != original:
+                renames.append(f'{name}="{original}"')
+        raise DataJointError(
+            f'Foreign key "{line}" brings attribute `{attr}`, which the foreign key to {earlier_name} '
+            f"already brings with a different lineage ({old} vs {new}). The two would share one "
+            f'column and pair unrelated values. Rename one of them, as in "-> {ref_name}.proj({", ".join(renames)})".'
+        )
+
+
 def compile_foreign_key(
     line: str,
     context: dict,
@@ -489,6 +552,7 @@ def compile_foreign_key(
     fk_index_candidates: list[list[str]] | None = None,
     column_comments: dict[str, str] | None = None,
     columns: dict[str, dict] | None = None,
+    fk_reference_text: dict[str, str] | None = None,
 ) -> None:
     """
     Parse a foreign key line and update declaration components.
@@ -527,6 +591,10 @@ def compile_foreign_key(
     columns : dict, optional
         Mapping of ``column -> parts`` (see ``_column``) for ``alter``.
         Updated in place.
+    fk_reference_text : dict, optional
+        Mapping of ``child_attr -> reference``, the reference of the foreign key that
+        brought the attribute as the user wrote it (e.g. ``"ns.Parent"``), kept beside
+        ``fk_attribute_map`` for error messages. Updated in place.
 
     Raises
     ------
@@ -550,8 +618,6 @@ def compile_foreign_key(
             raise DataJointError('Invalid foreign key option "{opt}"'.format(opt=opt))
     is_nullable = "NULLABLE" in options
     is_unique = "UNIQUE" in options
-    if is_nullable and primary_key is not None:
-        raise DataJointError('Primary dependencies cannot be nullable in line "{line}"'.format(line=line))
 
     if isinstance(ref, type) and issubclass(ref, Table):
         ref = ref()
@@ -560,13 +626,52 @@ def compile_foreign_key(
     if (
         not isinstance(ref, QueryExpression)
         or len(ref.restriction)
+        or ref._top is not None
+        or ref._distinct
         or len(ref.support) != 1
         or not isinstance(ref.support[0], str)
     ):
         raise DataJointError('Dependency "%s" is not supported (yet). Use a base table or its projection.' % result.ref_table)
 
+    if not ref.primary_key:
+        # Every table has a primary key; only a singleton table's is empty.
+        _compile_singleton_reference(
+            line.strip(),
+            ref,
+            is_projection=_is_projection(result.ref_table),
+            in_key=primary_key is not None,
+            is_nullable=is_nullable,
+            is_unique=is_unique,
+            context=context,
+            attributes=attributes,
+            attr_sql=attr_sql,
+            foreign_key_sql=foreign_key_sql,
+            adapter=adapter,
+            column_comments=column_comments,
+            columns=columns,
+        )
+        return
+
+    if is_nullable and primary_key is not None:
+        raise DataJointError('Primary dependencies cannot be nullable in line "{line}"'.format(line=line))
+
+    # The parent's schema and table name, from its full table name: ref may be a
+    # projection, which is a query expression, not a table, and has no `database`.
+    # ref.support[0] may carry another backend's quoting.
+    parent_database, parent_table_name = adapter.split_full_table_name(ref.support[0])
+
     # declare new foreign key attributes
     for attr in ref.primary_key:
+        if attr in attributes and fk_attribute_map is not None and attr in fk_attribute_map:
+            _check_namesake_lineage(
+                attr,
+                ref,
+                fk_attribute_map[attr],
+                line,
+                context,
+                result.ref_table,
+                (fk_reference_text or {}).get(attr),
+            )
         if attr not in attributes:
             attributes.append(attr)
             if primary_key is not None:
@@ -578,7 +683,7 @@ def compile_foreign_key(
             # For PostgreSQL enum types, qualify with schema name
             # Enum type names start with "enum_" (generated hash-based names)
             if sql_type.startswith("enum_") and adapter.backend == "postgresql":
-                sql_type = f"{adapter.quote_identifier(ref.database)}.{adapter.quote_identifier(sql_type)}"
+                sql_type = f"{adapter.quote_identifier(parent_database)}.{adapter.quote_identifier(sql_type)}"
             comment = parent_attr.sql_comment
             col_def = adapter.format_column_definition(
                 name=attr,
@@ -598,18 +703,15 @@ def compile_foreign_key(
             parent_table = ref.support[0]  # e.g., `schema`.`table`
             parent_attr = ref.heading[attr].original_name
             fk_attribute_map[attr] = (parent_table, parent_attr)
+            if fk_reference_text is not None:
+                fk_reference_text[attr] = result.ref_table
 
     # declare the foreign key using adapter for identifier quoting
     fk_cols = ", ".join(adapter.quote_identifier(col) for col in ref.primary_key)
     pk_cols = ", ".join(adapter.quote_identifier(ref.heading[name].original_name) for name in ref.primary_key)
 
-    # Build referenced table name with proper quoting
-    # ref.support[0] may have cached quoting from a different backend
-    # Extract database and table name and rebuild with current adapter
-    parent_full_name = ref.support[0]
-    # Parse as database.table using the adapter's quoting convention
-    parts = adapter.split_full_table_name(parent_full_name)
-    ref_table_name = adapter.make_full_table_name(parts[0], parts[1])
+    # Rebuild the referenced table name with the current adapter's quoting.
+    ref_table_name = adapter.make_full_table_name(parent_database, parent_table_name)
 
     foreign_key_sql.append(
         f"FOREIGN KEY ({fk_cols}) REFERENCES {ref_table_name} ({pk_cols}) ON UPDATE CASCADE ON DELETE RESTRICT"
@@ -633,6 +735,114 @@ def compile_foreign_key(
         fk_index_candidates.append(fk_attrs)
 
 
+def _is_projection(ref_table: str) -> bool:
+    """Whether the reference text of a foreign key line is a projection, ``Parent.proj(...)``."""
+    return any(step[0] == "proj" for step in parse_foreign_key_reference(ref_table.strip()))
+
+
+def _reserved_attributes() -> set[str]:
+    """The hidden attributes the library declares itself, which a singleton reference may not take."""
+    definitions = (SINGLETON_DEFINITION, *JOB_METADATA_DEFINITION, PROV_DEFINITION)
+    return {definition.split("=", 1)[0].strip() for definition in definitions}
+
+
+def _singleton_reference_attribute(table_name: str) -> str:
+    """
+    The hidden attribute that stores a reference to the singleton table ``table_name``.
+
+    It is the table's name without its tier prefix, after an underscore, which
+    hides it: ``#settings`` gives ``_settings``.
+    """
+    return "_" + table_name.lstrip("#_")
+
+
+def _compile_singleton_reference(
+    line: str,
+    ref,
+    *,
+    is_projection: bool,
+    in_key: bool,
+    is_nullable: bool,
+    is_unique: bool,
+    context: dict,
+    attributes: list[str],
+    attr_sql: list[str],
+    foreign_key_sql: list[str],
+    adapter,
+    column_comments: dict[str, str] | None,
+    columns: dict[str, dict] | None,
+) -> None:
+    """
+    Declare a reference to a singleton table, such as ``-> Settings``.
+
+    A singleton table's primary key is empty, so it holds one row or none. A
+    reference to it adds nothing to the child's primary key and is declared among
+    the secondary attributes, where every row of the child references the one
+    row. It is stored in a hidden attribute named after the referenced table
+    (``_settings``), with the default ``true``, so that inserts need not name it,
+    and a foreign key to the singleton's hidden key ``_singleton``. Each
+    singleton table referenced gets its own attribute and foreign key.
+
+    The forms that would need special cases elsewhere are refused: a reference
+    in the primary key, a nullable or unique reference, a projection, and a
+    second reference to the same table.
+    """
+
+    database, table_name = adapter.split_full_table_name(ref.support[0])
+    parent = ".".join(to_camel_case(name) for name in table_name.lstrip("#_").split("__"))
+    prefix = f'Cannot declare "{line}": {parent} is a singleton table, whose primary key is empty.'
+    if is_nullable:
+        raise DataJointError(
+            f"{prefix} Every row of a table that references it references its one row, so the reference "
+            f"cannot be nullable. To model an optional dependency, declare a separate table, keyed by this one, "
+            f"that references {parent}, or decide in make() whether to use {parent}."
+        )
+    if in_key:
+        raise DataJointError(
+            f"{prefix} A reference to it would add no attributes to the primary key, so it is declared "
+            'among the secondary attributes, below the "---" separator.'
+        )
+    if is_projection:
+        raise DataJointError(f'{prefix} A projection has nothing to rename. Write "-> {parent}".')
+    if is_unique:
+        raise DataJointError(
+            f"{prefix} A unique reference to it would allow this table one row. A table that holds at most "
+            'one row is declared with an empty primary key: start its definition with "---".'
+        )
+    name = _singleton_reference_attribute(table_name)
+    if name in _reserved_attributes():
+        raise DataJointError(
+            f"{prefix} A reference to it would be stored in the hidden attribute {name}, which DataJoint "
+            f"reserves for its own use. Rename the table {parent} to reference it."
+        )
+    if name in attributes:
+        raise DataJointError(
+            f"{prefix} A reference to it is stored in the hidden attribute {name}, which this definition already "
+            f"declares: {parent} is referenced twice, or another singleton table has the same name. A table can "
+            "reference a singleton table only once."
+        )
+    column = {}
+    name, sql, _, comment = compile_attribute(
+        f"{name} = 1 : bool # reference to the singleton table {parent}",
+        False,
+        foreign_key_sql,
+        context,
+        adapter,
+        column=column,
+    )
+    attributes.append(name)
+    attr_sql.append(sql)
+    if comment and column_comments is not None:
+        column_comments[name] = comment
+    if columns is not None:
+        columns[name] = column
+    ref_table_name = adapter.make_full_table_name(database, table_name)
+    foreign_key_sql.append(
+        f"FOREIGN KEY ({adapter.quote_identifier(name)}) REFERENCES {ref_table_name} "
+        f"({adapter.quote_identifier(SINGLETON_ATTRIBUTE)}) ON UPDATE CASCADE ON DELETE RESTRICT"
+    )
+
+
 # =============================================================================
 # Platform-managed attributes
 #
@@ -643,6 +853,9 @@ def compile_foreign_key(
 
 #: Primary key for a table that declares none of its own.
 SINGLETON_DEFINITION = "_singleton = 1 : bool # singleton primary key"
+
+#: The hidden attribute that keys a singleton table's one row.
+SINGLETON_ATTRIBUTE = "_singleton"
 
 #: Per-row execution record on the auto-populated tiers.
 JOB_METADATA_DEFINITION = (
@@ -726,6 +939,7 @@ def prepare_declare(
     index_sql = []
     external_stores = []
     fk_attribute_map = {}  # child_attr -> (parent_table, parent_attr)
+    fk_reference_text = {}  # child_attr -> foreign-key reference as written, for error messages
     column_comments = {}  # column_name -> comment (for PostgreSQL COMMENT ON)
     fk_index_candidates = []  # PostgreSQL: FK column-lists that may need a support index (#1512)
 
@@ -763,6 +977,7 @@ def prepare_declare(
                 fk_index_candidates,
                 column_comments,
                 columns,
+                fk_reference_text,
             )
         elif re.match(r"^(unique\s+)?index\s*\(.*\)\s*(#.*)?$", line, re.I):  # index
             compile_index(re.sub(r"\s*#.*$", "", line), index_sql, adapter)

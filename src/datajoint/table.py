@@ -16,7 +16,7 @@ import numpy as np
 import pandas
 
 from . import provenance
-from .condition import make_condition
+from .condition import AndList, make_condition
 from .declare import alter, declare, parse_foreign_key_reference
 from .dependencies import extract_master
 from .errors import (
@@ -391,9 +391,44 @@ class Table(QueryExpression):
                     if prompt:
                         logger.info("Table altered")
 
-    def from_clause(self):
+    def _copy_for_projection(self):
+        """
+        Return the plain query expression that ``proj()`` modifies.
+
+        A projection of a table is a query, never a table: it has none of the
+        table's methods, such as ``insert`` or ``delete``. The fields are copied
+        through their properties, so a lazily loaded heading is loaded, and the
+        restriction list is a new list, not shared with the table.
+
+        Returns
+        -------
+        QueryExpression
+            A query expression with the table's heading, restriction and limit.
+        """
+        # Copy every field that QueryExpression declares: a field added there and not
+        # copied here would be silently dropped from projections of tables.
+        result = QueryExpression()
+        result._connection = self.connection
+        result._support = [self.full_table_name]
+        result._heading = self.heading
+        result._original_heading = self._original_heading
+        result._restriction = AndList(self.restriction)
+        result._restriction_attributes = set(self.restriction_attributes)
+        result._restriction_attributes_exact = self._restriction_attributes_exact
+        result._joins = list(self._joins)
+        result._top = self._top
+        result._distinct = self._distinct
+        result._keyed = self._keyed
+        return result
+
+    def from_clause(self, fields=None):
         """
         Return the FROM clause of SQL SELECT statements.
+
+        Parameters
+        ----------
+        fields : list, optional
+            Ignored: a table has no subqueries to narrow.
 
         Returns
         -------
@@ -532,6 +567,17 @@ class Table(QueryExpression):
         self.connection.dependencies.load(force=False)
         nodes = [node for node in self.connection.dependencies.nodes if node.startswith(self.full_table_name[:-1] + "__")]
         return [FreeTable(self.connection, c) for c in nodes] if as_objects else nodes
+
+    @property
+    def _declared_primary_key(self):
+        """
+        The primary key as declared in the database, hidden attributes included.
+
+        A singleton table's primary key is the hidden ``_singleton``, which
+        ``primary_key`` leaves out.
+        """
+        self.heading.attributes  # load the heading  # noqa: B018
+        return [name for name, attr in self.heading._attributes.items() if attr.in_key]
 
     @property
     def is_declared(self):
@@ -908,17 +954,20 @@ class Table(QueryExpression):
 
             # Duplicate handling (backend-agnostic)
             if skip_duplicates:
-                duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self.primary_key)
+                duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self._declared_primary_key)
             else:
                 duplicate = ""
 
             command = "REPLACE" if replace else "INSERT"
             query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {rows.make_sql(fields)}{duplicate}"
             store_fields = self._store_backed_fields(fields)
-            if store_fields:
-                self._copy_store_references(query, store_fields)
-            else:
-                self.connection.query(query)
+            try:
+                if store_fields:
+                    self._copy_store_references(query, store_fields)
+                else:
+                    self.connection.query(query)
+            except IntegrityError as err:
+                raise self._explain_missing_singleton_row(err)
             return
 
         # Chunked insert mode
@@ -1069,11 +1118,17 @@ class Table(QueryExpression):
 
                 # Build duplicate clause (backend-agnostic)
                 if skip_duplicates:
-                    duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self.primary_key)
+                    duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self._declared_primary_key)
                 else:
                     duplicate = ""
 
                 command = "REPLACE" if replace else "INSERT"
+                if not field_list and self.adapter.backend == "postgresql":
+                    # PostgreSQL has no empty column list; a row of defaults is
+                    # inserted with DEFAULT VALUES, one statement per row.
+                    for _ in rows:
+                        self.connection.query(f"{command} INTO {self.from_clause()} DEFAULT VALUES{duplicate}")
+                    return
                 placeholders = ",".join("(" + ",".join(row["placeholders"]) + ")" for row in rows)
                 query = f"{command} INTO {self.from_clause()}{fields_clause} VALUES {placeholders}{duplicate}"
                 self.connection.query(
@@ -1084,6 +1139,39 @@ class Table(QueryExpression):
                 raise err.suggest("To ignore extra fields in insert, set ignore_extra_fields=True")
             except DuplicateError as err:
                 raise err.suggest("To ignore duplicate entries in insert, set skip_duplicates=True")
+            except IntegrityError as err:
+                raise self._explain_missing_singleton_row(err)
+
+    def _explain_missing_singleton_row(self, err):
+        """
+        Name the singleton table whose missing row made an insert fail.
+
+        A reference to a singleton table is stored in a hidden attribute that
+        inserts never name and that always holds ``true``, so its foreign key
+        fails only when the singleton table has no row. The database's message
+        names the hidden attribute; this adds which table needs its row. The
+        message is read rather than the table, since on PostgreSQL the failed
+        statement aborts the enclosing transaction (such as that of ``make()``).
+        """
+        from .declare import SINGLETON_ATTRIBUTE
+
+        try:
+            parents = self.parents(foreign_key_info=True)
+        except DataJointError:  # the hint is best effort; the integrity error stands
+            return err
+        message = str(err)
+        missing = [
+            name
+            for name, props in parents
+            if list(props["attr_map"].values()) == [SINGLETON_ATTRIBUTE]
+            and any(re.search(rf"\b{re.escape(column)}\b", message) for column in props["attr_map"])
+        ]
+        if not missing:
+            return err
+        return err.suggest(
+            f"{self.full_table_name} references the singleton table {', '.join(missing)}, which has no row. "
+            "Insert its row before inserting rows that reference it."
+        )
 
     def _has_prov_attribute(self):
         """Whether this table carries the hidden extrinsic-provenance attribute."""
@@ -1280,7 +1368,8 @@ class Table(QueryExpression):
             part_integrity: Policy for master-part integrity. One of:
                 - ``"enforce"`` (default): Error if parts would be deleted without masters.
                 - ``"ignore"``: Allow deleting parts without masters (breaks integrity).
-                - ``"cascade"``: Also delete masters when parts are deleted (maintains integrity).
+                - ``"cascade"``: Also delete the master row of every deleted part row, with all of
+                  that master's parts and dependents (maintains integrity).
 
         Returns:
             Number of deleted rows (excluding those from dependent tables).
@@ -1547,7 +1636,13 @@ class Table(QueryExpression):
         attributes_declared = set()
         unreadable = []  # projected names written as is, which the parser does not read back
         indexes = self.heading.indexes.copy() if self.heading.indexes else {}
-        for attr in self.heading.attributes.values():
+        # Hidden attributes are skipped, except one that stores a foreign key:
+        # a reference to a singleton table is stored in a hidden attribute.
+        fk_attributes = {name for _, fk_props in parents for name in fk_props["attr_map"]}
+        self.heading.attributes  # load the heading  # noqa: B018
+        for attr in self.heading._attributes.values():
+            if attr.is_hidden and attr.name not in fk_attributes:
+                continue
             if in_key and not attr.in_key:
                 definition += "---\n"
                 in_key = False
@@ -1561,7 +1656,7 @@ class Table(QueryExpression):
                         fk_options = []
 
                         # Check if FK is nullable (any FK attribute has nullable=True)
-                        is_nullable = any(self.heading.attributes[attr_name].nullable for attr_name in fk_props["attr_map"])
+                        is_nullable = any(self.heading._attributes[attr_name].nullable for attr_name in fk_props["attr_map"])
                         if is_nullable:
                             fk_options.append("nullable")
 

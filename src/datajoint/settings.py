@@ -387,7 +387,8 @@ class DatabaseSettings(BaseSettings):
     database_prefix: str = Field(
         default="",
         validation_alias="DJ_DATABASE_PREFIX",
-        description="Deprecated; will be removed in a future release. Not applied to schema names. Use database.name instead.",
+        description="Deprecated; will be removed in DataJoint 2.5. Not applied to schema names. "
+        "Give each project its own PostgreSQL database (database.name) or MySQL server instead.",
     )
     create_tables: bool = Field(
         default=True,
@@ -642,6 +643,17 @@ class Config(BaseSettings):
     # Top-level settings
     loglevel: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(default="INFO", validation_alias="DJ_LOG_LEVEL")
     safemode: bool = True
+
+    prune_subqueries: bool = Field(
+        default=True,
+        validation_alias="DJ_PRUNE_SUBQUERIES",
+        description="If True (default), nested subqueries select only the attributes their enclosing query uses "
+        "(the primary key plus any attribute it names). Avoids carrying unused columns, such as blobs, "
+        "through subqueries the database materializes (ORDER BY/LIMIT, GROUP BY, UNION). Set to False "
+        "to render every nested subquery with all of its attributes, as before 2.4. Read when the SQL "
+        "is generated, so it also applies to expressions built earlier, except for subqueries inside "
+        "restrictions, whose SQL is fixed when the restriction is applied. *New in 2.4*.",
+    )
 
     ignore_config_file: bool = Field(
         default=False,

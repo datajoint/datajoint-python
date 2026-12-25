@@ -118,25 +118,14 @@ class TestStorePathConfinement:
     @posix_only
     @pytest.mark.parametrize("location", [".", ""])
     def test_file_store_in_working_directory_rejects_protocol_and_home_paths(self, layout, monkeypatch, location):
-        from fsspec.implementations.local import LocalFileSystem
-
         root, store, _ = layout
         monkeypatch.chdir(store)
         monkeypatch.setenv("HOME", str(root))
         backend = StorageBackend({"protocol": "file", "location": location})
         outside = str(root / "outside.txt")
-        cwd = os.path.realpath(os.getcwd())
         for path in ("file://" + outside, "file:" + outside, "local://" + outside, "local:" + outside, "~/outside.txt"):
-            try:
-                full = backend._full_path(path)
-            except DataJointError as error:
-                assert "outside the store location" in str(error)
-                continue
-            # fsspec before 2024 does not read some of these prefixes as a protocol. A path it
-            # accepts then names a file inside the working directory, and I/O stays there
-            assert os.path.realpath(LocalFileSystem._strip_protocol(full)).startswith(cwd + "/")
-            backend.put_buffer(b"written", path)
-            assert backend.get_buffer(path) == b"written"
+            with pytest.raises(DataJointError, match="outside the store location"):
+                backend._full_path(path)
         assert (root / "outside.txt").read_text() == "outside"
         assert backend.get_buffer("data/inside.txt") == b"inside"
 
@@ -460,21 +449,6 @@ class TestObjectConfinement:
         ref.download(tmp_path / "dest")
         self._check_glob_folder(tmp_path / "dest")
 
-    @pytest.mark.parametrize("version", ["2023.1.0", "2023.6.0", "not-a-version"])
-    def test_download_folder_on_old_fsspec_fetches_files_one_by_one(self, memory_backend, tmp_path, monkeypatch, version):
-        """Before fsspec 2023.9, get(list, list) expands the sources as globs, so it is not used."""
-        import fsspec
-
-        monkeypatch.setattr(fsspec, "__version__", version)
-
-        def expanding_get(*args, **kwargs):
-            raise AssertionError("fs.get(list, list) expands sources on this fsspec version")
-
-        monkeypatch.setattr(memory_backend.fs, "get", expanding_get)
-        ref = self._glob_folder(memory_backend)
-        ref.download(tmp_path / "dest")
-        self._check_glob_folder(tmp_path / "dest")
-
     def test_download_folder_directory_marker_key(self, memory_backend, tmp_path, monkeypatch):
         """A key ending in '/' (an object store's directory marker) becomes a folder, not a file."""
         memory_backend.fs.pipe({"/dj-test-bucket/loc/obj/sub/b.txt": b"b"})
@@ -493,7 +467,7 @@ class TestObjectConfinement:
         assert (dest / "obj" / "sub" / "b.txt").read_bytes() == b"b"
 
     def test_download_empty_folder_when_find_omits_it(self, memory_backend, tmp_path, monkeypatch):
-        """Before fsspec 2024.3.1, find(withdirs=True) does not list the folder itself."""
+        """A filesystem whose find(withdirs=True) does not list the folder itself."""
         memory_backend.fs.mkdir("/dj-test-bucket/loc/empty")
         monkeypatch.setattr(memory_backend.fs, "find", lambda path, **kwargs: {})
         ref = ObjectRef(path="empty", size=None, hash=None, ext=None, is_dir=True, timestamp=None, _backend=memory_backend)

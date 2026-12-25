@@ -348,6 +348,7 @@ ENV_PRECEDENCE_CASES = {
     "provenance.source": ("DJ_PROVENANCE_SOURCE", '{"system": "env"}', {"system": "file"}),
     "loglevel": ("DJ_LOG_LEVEL", "DEBUG", "ERROR"),
     "safemode": ("DJ_SAFEMODE", "false", True),
+    "prune_subqueries": ("DJ_PRUNE_SUBQUERIES", "false", True),
     "ignore_config_file": ("DJ_IGNORE_CONFIG_FILE", "true", False),
     "query_cache": ("DJ_QUERY_CACHE", "/env/cache", "/file/cache"),
     "download_path": ("DJ_DOWNLOAD_PATH", "/env/downloads", "/file/downloads"),
@@ -1832,3 +1833,22 @@ class TestDiscoveredFileOwnership:
         cfg.load(shared / CONFIG_FILENAME)
 
         assert cfg.database.host == "from-shared"
+
+
+class TestPruneSubqueries:
+    """Test the prune_subqueries switch (#1665)."""
+
+    def test_default_on(self, monkeypatch):
+        monkeypatch.delenv("DJ_PRUNE_SUBQUERIES", raising=False)
+        assert settings.Config().prune_subqueries is True
+
+    @pytest.mark.parametrize("value, expected", [("0", False), ("false", False), ("1", True), ("true", True)])
+    def test_env_var(self, monkeypatch, value, expected):
+        monkeypatch.setenv("DJ_PRUNE_SUBQUERIES", value)
+        assert settings.Config().prune_subqueries is expected
+
+    def test_override(self):
+        original = dj.config.prune_subqueries
+        with dj.config.override(prune_subqueries=not original):
+            assert dj.config["prune_subqueries"] is (not original)
+        assert dj.config.prune_subqueries is original

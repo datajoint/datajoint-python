@@ -1,4 +1,5 @@
 import platform
+import time
 import pytest
 
 import datajoint as dj
@@ -112,10 +113,10 @@ def test_allow_insert(clean_autopopulate, subject, experiment):
         experiment.insert1(key)
 
 
-def test_populate_antijoin_with_secondary_attrs(clean_autopopulate, subject, experiment):
-    """Test that populate correctly computes pending keys via antijoin.
+def test_populate_pending_keys_with_secondary_attrs(clean_autopopulate, subject, experiment):
+    """Test that populate correctly computes pending keys as the complement key_source - self.
 
-    Verifies that partial populate + antijoin gives correct pending counts.
+    Verifies that partial populate + the complement gives correct pending counts.
     Note: Experiment.make() inserts fake_experiments_per_subject rows per key.
     """
     assert subject, "root tables are empty"
@@ -130,21 +131,21 @@ def test_populate_antijoin_with_secondary_attrs(clean_autopopulate, subject, exp
 
     # key_source - target must return only unpopulated keys
     pending = experiment.key_source - experiment
-    assert len(pending) == total_keys - 2, f"Antijoin returned {len(pending)} pending keys, expected {total_keys - 2}."
+    assert len(pending) == total_keys - 2, f"{len(pending)} pending keys, expected {total_keys - 2}."
 
     # Verify progress() reports correct counts
     remaining, total = experiment.progress()
     assert total == total_keys
     assert remaining == total_keys - 2
 
-    # Populate the rest and verify antijoin returns 0
+    # Populate the rest and verify that no keys are pending
     experiment.populate()
     pending_after = experiment.key_source - experiment
-    assert len(pending_after) == 0, f"Antijoin returned {len(pending_after)} pending keys after full populate, expected 0."
+    assert len(pending_after) == 0, f"{len(pending_after)} pending keys after full populate, expected 0."
 
 
-def test_populate_antijoin_overlapping_attrs(prefix, connection_test):
-    """Regression test: antijoin with overlapping secondary attribute names.
+def test_populate_pending_keys_overlapping_attrs(prefix, connection_test):
+    """Regression test: key_source - self with overlapping secondary attribute names.
 
     This reproduces the bug where `key_source - self` returns ALL keys instead
     of just unpopulated ones. The condition is:
@@ -161,7 +162,7 @@ def test_populate_antijoin_overlapping_attrs(prefix, connection_test):
     quality, processing_datetime as secondary attrs. InitialContainer (target)
     also has those same-named columns with different values.
     """
-    test_schema = dj.Schema(f"{prefix}_antijoin_overlap", connection=connection_test)
+    test_schema = dj.Schema(f"{prefix}_pending_overlap", connection=connection_test)
 
     @test_schema
     class Sensor(dj.Lookup):
@@ -196,7 +197,7 @@ def test_populate_antijoin_overlapping_attrs(prefix, connection_test):
             # Fetch source data (key only contains PK after projection)
             source = (Sensor() & key).fetch1()
             # Values intentionally differ from source — this is what triggers
-            # the bug: the antijoin tries to match on num_samples and quality
+            # the bug: the anti-restriction tries to match on num_samples and quality
             # too, and since values differ, no match is found.
             self.insert1(
                 dict(
@@ -229,11 +230,98 @@ def test_populate_antijoin_overlapping_attrs(prefix, connection_test):
         assert remaining == 0, f"Expected 0 remaining, got {remaining}"
         assert total == 4
 
-        # Verify antijoin with .proj() is correct
+        # Verify the anti-restriction by .proj() is correct
         pending = ProcessedSensor().key_source - ProcessedSensor().proj()
         assert len(pending) == 0
     finally:
         test_schema.drop(prompt=False)
+
+
+@pytest.fixture
+def progress_schema(connection_by_backend, db_creds_by_backend):
+    """A fresh schema on each backend for the progress() tests."""
+    backend = db_creds_by_backend["backend"]
+    schema_name = f"djtest_progress_{backend}_{str(int(time.time() * 1000))[-8:]}"
+    schema = dj.Schema(schema_name, connection=connection_by_backend)
+    yield schema
+    schema.drop(prompt=False)
+
+
+def test_progress_composite_key_with_separator(progress_schema):
+    """progress() counts composite keys that differ only in where a '|' falls (#1769)."""
+
+    @progress_schema
+    class Pair(dj.Entry):
+        definition = """
+        left_part : varchar(16)
+        right_part : varchar(16)
+        """
+
+    @progress_schema
+    class PairResult(dj.Compute):
+        definition = """
+        -> Pair
+        ---
+        joined : varchar(40)
+        """
+
+        def make(self, key):
+            self.insert1(dict(key, joined=key["left_part"] + "+" + key["right_part"]))
+
+    # Joined with a '|' separator, the first two keys and the last two keys look alike.
+    Pair.insert(
+        [
+            dict(left_part="a|b", right_part="c"),
+            dict(left_part="a", right_part="b|c"),
+            dict(left_part="x", right_part="|"),
+            dict(left_part="x|", right_part=""),
+            dict(left_part="y", right_part="z"),
+        ]
+    )
+    a_keys = [dict(left_part="a|b"), dict(left_part="a")]  # OR-list restriction
+    assert PairResult().progress() == (5, 5)
+    assert PairResult().progress(dict(left_part="a")) == (1, 1)
+    assert PairResult().progress(a_keys) == (2, 2)
+
+    PairResult().populate(dict(left_part="a|b"))
+    assert PairResult().progress() == (4, 5)
+    assert PairResult().progress(a_keys) == (1, 2)
+
+    PairResult().populate()
+    assert PairResult().progress() == (0, 5)
+    assert PairResult().progress(dict(left_part="x")) == (0, 1)
+
+
+def test_progress_single_attribute_key(progress_schema):
+    """progress() counts a single-attribute key exactly, with and without restrictions."""
+
+    @progress_schema
+    class Item(dj.Entry):
+        definition = """
+        item : varchar(16)
+        """
+
+    @progress_schema
+    class ItemResult(dj.Compute):
+        definition = """
+        -> Item
+        ---
+        size : int32
+        """
+
+        def make(self, key):
+            self.insert1(dict(key, size=len(key["item"])))
+
+    Item.insert([dict(item=name) for name in ("a|b", "a", "b", "c")])
+    assert ItemResult().progress() == (4, 4)
+
+    ItemResult().populate([dict(item="a"), dict(item="b")])
+    assert ItemResult().progress() == (2, 4)
+    assert ItemResult().progress(dict(item="a")) == (0, 1)
+    assert ItemResult().progress(dict(item="c")) == (1, 1)
+
+    ItemResult().populate()
+    assert ItemResult().progress() == (0, 4)
 
 
 def test_load_dependencies(prefix, connection_test):

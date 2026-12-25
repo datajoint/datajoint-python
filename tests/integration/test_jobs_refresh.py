@@ -201,7 +201,7 @@ def test_configured_stale_timeout_zero_means_no_grace_period(pipeline):
 def test_refresh_cleanup_is_set_based(pipeline, monkeypatch):
     """Cleanup issues a fixed number of statements, not one per vanished key."""
     Raw, Proc = pipeline
-    n = 20
+    n = 40
     with dj.config.override(jobs={"keep_completed": True}):
         Raw.insert([dict(raw_id=i, v=float(i)) for i in range(n)])
         Proc.populate(reserve_jobs=True)
@@ -223,5 +223,133 @@ def test_refresh_cleanup_is_set_based(pipeline, monkeypatch):
         assert result["removed"] == n
         assert len(Proc.jobs) == 0
         deletes = [sql for sql in queries if sql.lstrip().upper().startswith("DELETE")]
-        assert 1 <= len(deletes) <= 2
+        assert 1 <= len(deletes) <= 3  # vanished records, stale jobs, pending jobs already in the target
         assert len(queries) < n
+
+
+def test_refresh_keeps_completed_jobs_with_namesake_target_attributes(schema_by_backend):
+    """
+    Refresh with keep_completed matches the target by primary key only.
+
+    The target's secondary attributes duration and version share names with jobs
+    columns. Matched on them, a completed job looked missing from the target and
+    was re-pended.
+    """
+
+    @schema_by_backend
+    class Raw(dj.Manual):
+        definition = """
+        raw_id : int32
+        ---
+        v : float32
+        """
+
+    @schema_by_backend
+    class Timed(dj.Computed):
+        definition = """
+        -> Raw
+        ---
+        duration = null : float64
+        version = null : varchar(64)
+        """
+
+        def make(self, key):
+            self.insert1(dict(key, duration=None if key["raw_id"] % 2 else 1.5, version="1"))
+
+    with dj.config.override(jobs={"keep_completed": True}):
+        Raw.insert([dict(raw_id=i, v=float(i)) for i in range(4)])
+        Timed.populate(reserve_jobs=True)
+        assert len(Timed()) == 4
+        assert _statuses(Timed.jobs) == {i: "success" for i in range(4)}
+
+        result = Timed.jobs.refresh()
+
+        assert result["re_pended"] == 0
+        assert _statuses(Timed.jobs) == {i: "success" for i in range(4)}
+        # a deleted row is still re-pended
+        (Timed & "raw_id = 0").delete_quick()
+        assert Timed.jobs.refresh()["re_pended"] == 1
+        assert _statuses(Timed.jobs) == {0: "pending", 1: "success", 2: "success", 3: "success"}
+
+
+def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema_by_backend):
+    """A custom key_source whose secondary attribute shares a name with a jobs column."""
+
+    @schema_by_backend
+    class Raw(dj.Manual):
+        definition = """
+        raw_id : int32
+        ---
+        user : varchar(255)
+        """
+
+    @schema_by_backend
+    class Owned(dj.Computed):
+        definition = """
+        -> Raw
+        """
+
+        @property
+        def key_source(self):
+            return Raw & "raw_id >= 0"
+
+        def make(self, key):
+            self.insert1(key)
+
+    with dj.config.override(jobs={"keep_completed": True}):
+        Raw.insert([dict(raw_id=i, user="someone-else") for i in range(3)])
+        Owned.populate(reserve_jobs=True)
+        (Owned & "raw_id = 0").delete_quick()
+
+        result = Owned.jobs.refresh()
+
+        # matched on user too, the success record of raw_id 0 would not be re-pended
+        assert result["re_pended"] == 1
+        assert _statuses(Owned.jobs) == {0: "pending", 1: "success", 2: "success"}
+
+
+def test_refresh_keeps_completed_jobs_with_varchar_status_in_target(schema_by_backend):
+    """
+    The target's NOT NULL secondary attributes status, user, host and priority share
+    names with jobs columns, and its status is a varchar where the jobs status is an enum.
+
+    Matched on them, PostgreSQL could not compare varchar with the enum, and MySQL
+    found no match and re-pended every completed job.
+    """
+
+    @schema_by_backend
+    class Raw(dj.Manual):
+        definition = """
+        raw_id : int32
+        ---
+        v : float32
+        """
+
+    @schema_by_backend
+    class Reviewed(dj.Computed):
+        definition = """
+        -> Raw
+        ---
+        status : varchar(16)
+        user : varchar(255)
+        host : varchar(255)
+        priority : int8
+        """
+
+        def make(self, key):
+            self.insert1(dict(key, status="approved", user="alice", host="lab-1", priority=1))
+
+    with dj.config.override(jobs={"keep_completed": True}):
+        Raw.insert([dict(raw_id=i, v=float(i)) for i in range(5)])
+        Reviewed.populate(reserve_jobs=True)
+        assert len(Reviewed()) == 5
+        assert _statuses(Reviewed.jobs) == {i: "success" for i in range(5)}
+
+        result = Reviewed.jobs.refresh()
+
+        assert result["re_pended"] == 0
+        assert _statuses(Reviewed.jobs) == {i: "success" for i in range(5)}
+        # a deleted row is still re-pended
+        (Reviewed & "raw_id = 0").delete_quick()
+        assert Reviewed.jobs.refresh()["re_pended"] == 1
+        assert _statuses(Reviewed.jobs) == {0: "pending", **{i: "success" for i in range(1, 5)}}
