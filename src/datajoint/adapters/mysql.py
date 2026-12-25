@@ -388,6 +388,9 @@ class MySQLAdapter(DatabaseAdapter):
         Single quotes, which the ``:type:`` marker of an enum attribute contains,
         are left as they are.
 
+        MySQL stores comments in utf8mb3, which has no characters above U+FFFF
+        (such as emoji), and would store each of them as ``?``.
+
         Parameters
         ----------
         comment : str
@@ -398,11 +401,22 @@ class MySQLAdapter(DatabaseAdapter):
         str
             Quoted and escaped string literal.
 
+        Raises
+        ------
+        DataJointError
+            When the comment contains a character above U+FFFF.
+
         Examples
         --------
         >>> adapter.quote_comment('a "b" c')
         '"a ""b"" c"'
         """
+        for char in comment:
+            if ord(char) > 0xFFFF:
+                raise errors.DataJointError(
+                    f"MySQL cannot store {char!r} (U+{ord(char):X}) in a comment: it stores comments in utf8mb3, "
+                    "which has no characters above U+FFFF."
+                )
         escaped = comment.replace("\\", "\\\\").replace('"', '""')
         return f'"{escaped}"'
 
