@@ -1006,6 +1006,11 @@ class GarbageCollector:
         sql = f"UPDATE {table} SET {q('claimed')} = TRUE WHERE {q('path_hash')} = %s AND {q('claimed')} = FALSE"
         return session.query(sql, (digest,)).rowcount == 1
 
+    def _unclaim_label(self, session: GcSession, database: str, digest: str) -> None:
+        q = session.adapter.quote_identifier
+        table = gc_mark_table_name(session.adapter, database)
+        session.query(f"UPDATE {table} SET {q('claimed')} = FALSE WHERE {q('path_hash')} = %s", (digest,))
+
     def _delete_unclaimed_label(self, session: GcSession, database: str, digest: str) -> int:
         q = session.adapter.quote_identifier
         table = gc_mark_table_name(session.adapter, database)
@@ -1313,7 +1318,13 @@ class GarbageCollector:
                 except Exception as err:
                     report["errors"] += 1
                     report["delete_errors"].append(f"{rel}: {err}")
-                    logger.warning(f"Failed to delete {rel}: {err}; its label stays claimed and the next run retries it.")
+                    if isinstance(err, PermissionError) and len(files) == 1:
+                        # The store refused the unit's only delete call, which has ended: no delete is in
+                        # flight, so later purges and writes need not wait the settle time for it.
+                        self._unclaim_label(session, db, digest)
+                        logger.warning(f"The store refused to delete {rel}: {err}; the next run retries it.")
+                    else:
+                        logger.warning(f"Failed to delete {rel}: {err}; its label stays claimed and the next run retries it.")
                     return
                 report["deleted"] += 1
                 report["bytes_freed"] += size

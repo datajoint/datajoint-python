@@ -833,6 +833,35 @@ def test_delete_timeout_leaves_label_claimed(schemas, settle):
     np.testing.assert_array_equal((Gc2Blob & "rid=2").fetch1("payload"), payload)
 
 
+def test_refused_delete_of_a_hash_file_leaves_label_unclaimed(schemas, settle):
+    """A store that refuses a hash file's one delete call leaves no delete in flight: writes need not wait."""
+    source, _ = schemas
+    conn = source.connection
+    payload = np.arange(75)
+    path = _orphan_blob(payload)
+    collector = _collector(source)
+    collector.mark(dry_run=False)
+    fs = collector.backend.fs
+
+    def refuse(full_path):
+        raise PermissionError("access denied")
+
+    fs.rm_file = refuse
+    try:
+        report = collector.purge(dry_run=False, grace_seconds=0)
+    finally:
+        del fs.rm_file
+    assert report["errors"] == 1 and report["deleted"] == 0
+    assert _labels(conn, source.database)[path][0] is False
+    assert _exists(path)
+
+    start = time.monotonic()
+    Gc2Blob.insert1(dict(rid=2, payload=payload))
+    assert time.monotonic() - start < settle
+    assert path not in _labels(conn, source.database)
+    np.testing.assert_array_equal((Gc2Blob & "rid=2").fetch1("payload"), payload)
+
+
 def test_label_shared_by_two_stores_claimed_by_one(schemas, settle):
     """A purge of the other store leaves the claimed label in place."""
     source, _ = schemas
