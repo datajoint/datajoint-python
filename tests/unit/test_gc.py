@@ -408,13 +408,29 @@ class TestFilesystemOperations:
 def test_bounded_s3_filesystem_ends_calls_within_the_limit():
     """The collector's S3 client bounds its timeouts and retries to end each call within the settle time."""
     pytest.importorskip("s3fs")
+    import copy
+
+    import botocore.config
+    import botocore.session
+
     backend = StorageBackend.__new__(StorageBackend)
     backend.spec = {"protocol": "s3", "endpoint": "localhost:9", "bucket": "b", "location": "x"}
     backend.protocol = "s3"
     fs = backend._create_filesystem(call_limit_seconds=300)
     cfg = fs.config_kwargs
-    attempts = cfg["retries"]["max_attempts"]
     assert fs.retries == 1
+    # Read the total number of attempts as botocore resolves it: its "max_attempts"
+    # counts retries after the first request, so {"max_attempts": 2} makes three.
+    client = botocore.session.get_session().create_client(
+        "s3",
+        region_name="us-east-1",
+        endpoint_url="http://localhost:9",
+        aws_access_key_id="k",
+        aws_secret_access_key="s",
+        config=botocore.config.Config(**copy.deepcopy(cfg)),
+    )
+    attempts = client.meta.config.retries["total_max_attempts"]
+    assert attempts == 2
     assert attempts * (cfg["connect_timeout"] + cfg["read_timeout"]) < 300
     unbounded = backend._create_filesystem()
     assert unbounded is not fs and "connect_timeout" not in (unbounded.config_kwargs or {})

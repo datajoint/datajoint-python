@@ -500,12 +500,13 @@ class StorageBackend:
             if call_limit_seconds is not None:
                 # Two attempts in all, with connect and read timeouts adding to 40% of the limit each,
                 # leave room for the backoff between them (the read timeout limits the time between bytes).
+                # botocore's "max_attempts" counts retries after the first request; "total_max_attempts" counts all.
                 attempt = 0.4 * float(call_limit_seconds)
                 limits = dict(
                     config_kwargs={
                         "connect_timeout": attempt / 3,
                         "read_timeout": 2 * attempt / 3,
-                        "retries": {"max_attempts": 2, "mode": "standard"},
+                        "retries": {"total_max_attempts": 2, "mode": "standard"},
                     },
                 )
             fs = fsspec.filesystem(
