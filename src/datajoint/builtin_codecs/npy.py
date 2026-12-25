@@ -335,6 +335,9 @@ class NpyCodec(SchemaCodec):
         # Use in numpy ops - downloads automatically
         result = np.mean(ref, axis=0)
 
+        # Bulk fetch - a 1-D object array of NpyRef, nothing downloaded
+        refs = Recording().to_arrays('waveform')
+
         # Or load explicitly
         arr = ref.load()
 

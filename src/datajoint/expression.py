@@ -26,6 +26,47 @@ from .preview import preview, repr_html
 logger = logging.getLogger(__name__.split(".")[0])
 
 
+def _is_lazy_array_like(value) -> bool:
+    """
+    True for objects that implement the NumPy array protocol without being arrays.
+
+    Codecs may return lazy references (e.g. ``NpyRef`` from ``<npy@>``) whose
+    ``__array__`` downloads the stored object. ``np.array()`` invokes that
+    protocol on every element, so such values must never be passed to it.
+    ``np.ndarray`` and NumPy scalars (``np.generic``) are excluded: converting
+    them reads nothing.
+    """
+    return hasattr(type(value), "__array__") and not isinstance(value, (np.ndarray, np.generic))
+
+
+def _object_array(values) -> np.ndarray:
+    """1-D object array of ``values``, assigned item by item so NumPy neither
+    broadcasts nested sequences nor invokes the array protocol."""
+    arr = np.empty(len(values), dtype=object)
+    for i, v in enumerate(values):
+        arr[i] = v
+    return arr
+
+
+def _column_array(values) -> np.ndarray:
+    """
+    Build the array returned for one fetched attribute.
+
+    Values without lazy array-likes keep the result of ``np.array(values)``
+    (numeric columns, equal-shape blobs stacked into one array), falling back
+    to a 1-D object array when the values are ragged. If any value is a lazy
+    array-like, the result is a 1-D object array of the values as decoded, so
+    no stored object is read.
+    """
+    if any(_is_lazy_array_like(v) for v in values):
+        return _object_array(values)
+    try:
+        return np.array(values)
+    except ValueError:
+        # Variable-size data (e.g., arrays of different shapes)
+        return _object_array(values)
+
+
 def _select_list(heading, fields, adapter, any_value=frozenset()) -> str:
     """
     The SELECT list for ``fields``.
@@ -969,7 +1010,7 @@ class QueryExpression:
                         if is_key(attr):
                             results.append([{k: d[k] for k in self.primary_key} for d in dicts])
                         else:
-                            results.append(np.array([d[attr] for d in dicts]))
+                            results.append(_column_array([d[attr] for d in dicts]))
                     return results[0] if len(attrs) == 1 else tuple(results)
                 return self.to_arrays(*attrs, order_by=order_by, limit=limit, offset=offset, squeeze=squeeze)
 
@@ -1217,6 +1258,15 @@ class QueryExpression:
             Numpy recarray (no attrs) or tuple of arrays (with attrs).
             With ``include_key=True``: ``(keys, *arrays)`` where keys is ``list[dict]``.
 
+        Notes
+        -----
+        An attribute whose values are lazy references (objects implementing
+        ``__array__`` that are not arrays, such as ``NpyRef`` from ``<npy@>``)
+        is returned as a 1-D object array of the references; nothing is read
+        from the store until a reference is used. Other attributes are
+        converted with ``np.array``: equal-shape arrays (e.g. ``<blob>``) are
+        stacked into one array, ragged ones become a 1-D object array.
+
         Examples
         --------
         Fetch as structured array::
@@ -1255,17 +1305,7 @@ class QueryExpression:
             # Extract arrays for requested attributes
             result_arrays = []
             for attr in attrs:
-                values = [d[attr] for d in dicts]
-                # Try to create a homogeneous array, fall back to object array for variable-size data
-                try:
-                    arr = np.array(values)
-                except ValueError:
-                    # Variable-size data (e.g., arrays of different shapes)
-                    # Must assign individually to avoid numpy broadcasting issues
-                    arr = np.empty(len(values), dtype=object)
-                    for i, v in enumerate(values):
-                        arr[i] = v
-                result_arrays.append(arr)
+                result_arrays.append(_column_array([d[attr] for d in dicts]))
 
             if include_key:
                 return (keys, *result_arrays)
@@ -1297,7 +1337,15 @@ class QueryExpression:
             ret = np.array(rows, dtype=record_type)
             # Decode blobs and codecs
             for name in heading:
-                ret[name] = list(map(partial(get, heading[name]), ret[name]))
+                values = list(map(partial(get, heading[name]), ret[name]))
+                if any(_is_lazy_array_like(v) for v in values):
+                    # Slice assignment would invoke the array protocol on lazy
+                    # references (reading every stored object); assign per item.
+                    field = ret[name]
+                    for i, v in enumerate(values):
+                        field[i] = v
+                else:
+                    ret[name] = values
             return ret
 
     def keys(self, order_by=None, limit=None, offset=None):
