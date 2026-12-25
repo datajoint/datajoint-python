@@ -559,6 +559,32 @@ class GarbageCollector:
             return bool(session.query("SELECT @@global.read_only OR @@innodb_read_only").fetchone()[0])
         return False
 
+    @staticmethod
+    def _reads_every_schema(session: GcSession) -> bool:
+        """
+        True if a MySQL session can read every schema on the server.
+
+        MySQL's catalog lists only the columns the session can read, so a scan
+        that cannot read some schemas would miss their references without an
+        error. ``SHOW GRANTS`` of the current user includes its active roles.
+        """
+        system = _SYSTEM_SCHEMAS["mysql"]
+        reads_all = False
+        for (line,) in session.query("SHOW GRANTS").fetchall():
+            line = line.decode() if isinstance(line, bytes) else str(line)
+            match = re.match(r"(GRANT|REVOKE) (.+?) ON (\*|`(?:[^`]|``)+`)\.\* (TO|FROM) ", line)
+            if not match:
+                continue
+            command, privileges = match.group(1), match.group(2)
+            database = match.group(3)[1:-1].replace("``", "`") if match.group(3) != "*" else "*"
+            if not any(p.strip().upper() in ("SELECT", "ALL", "ALL PRIVILEGES") for p in privileges.split(",")):
+                continue
+            if command == "GRANT" and database == "*":
+                reads_all = True
+            elif command == "REVOKE" and database not in system:
+                return False  # a partial revoke hides a schema
+        return reads_all
+
     def _store_columns(self, session: GcSession) -> list[tuple[str, str, str, str | None, str]]:
         """
         ``(schema, table, column, comment, sql_type)`` of every column that records a codec type.
@@ -642,6 +668,19 @@ class GarbageCollector:
         except Exception as err:
             self._scan_errors.append(f"references: {err}")
             return refs
+
+        if session.backend == "mysql":
+            try:
+                reads_all = self._reads_every_schema(session)
+            except Exception as err:
+                self._scan_errors.append(f"references: {err}")
+                return refs
+            if not reads_all:
+                self._scan_errors.append(
+                    "references: the reference scan cannot read every schema on the server, "
+                    "so it could miss references; files are kept."
+                )
+                return refs
 
         pg = session.backend == "postgresql"
         try:

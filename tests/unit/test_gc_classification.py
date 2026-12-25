@@ -224,6 +224,7 @@ def _collector(heading, row):
     columns = [("s", "note", name, f":{attr.type}:") for name, attr in heading.attributes.items() if attr.codec]
     collector._open_session = lambda: session
     collector._is_replica = lambda s: False
+    collector._reads_every_schema = lambda s: True
     collector._store_columns = lambda s: columns
     collector._column_values = lambda s, db, table, column: [row[column]]
     return collector

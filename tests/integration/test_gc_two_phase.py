@@ -1046,6 +1046,43 @@ def test_scan_through_replica_is_a_scan_error(schemas, monkeypatch):
     assert collector.status()["pending"] == 0
 
 
+def test_scan_that_cannot_read_every_schema_keeps_files(schemas, backend, db_creds_by_backend):
+    """
+    On MySQL, a collector that cannot read every schema reports a scan error and deletes nothing.
+
+    MySQL's catalog lists only the columns the session can read, so a scan
+    limited to schema A would miss the reference that a row of schema B holds.
+    """
+    if backend != "mysql":
+        pytest.skip("PostgreSQL lists every column and reports the unreadable table as a scan error")
+    source, target = schemas
+    Gc2Blob.insert1(dict(rid=1, payload=np.arange(77)))
+    path = _stored(Gc2Blob, "payload", 1)["path"]
+    Gc2BlobCopy.insert(Gc2Blob)  # schema B now references the file in schema A's section
+    (Gc2Blob & {"rid": 1}).delete_quick()
+
+    root = source.connection
+    user = "djgc_one_schema"
+    root.query(f"CREATE USER IF NOT EXISTS '{user}'@'%%' IDENTIFIED BY '{user}'")
+    root.query(f"GRANT ALL PRIVILEGES ON `{source.database}`.* TO '{user}'@'%%'")
+    limited = dj.Connection(host=db_creds_by_backend["host"], user=user, password=user, backend="mysql")
+    try:
+        collector = _collector(dj.Schema(source.database, connection=limited, create_tables=False))
+        report = collector.collect()
+        assert any("cannot read every schema" in e for e in report["scan_errors"])
+        for _ in range(2):  # the first run would label the file, the second delete it
+            with pytest.raises(DataJointError, match="cannot read every schema"):
+                collector.collect(dry_run=False, grace_seconds=0)
+        assert _exists(path)
+        assert collector.status()["pending"] == 0
+    finally:
+        limited.close()
+        root.query(f"DROP USER '{user}'@'%%'")
+    report = _collector(source).collect(dry_run=False, grace_seconds=0)
+    assert report["scan_errors"] == [] and report["deleted"] == 0
+    assert _exists(path)
+
+
 def test_phase_inside_transaction_raises(schemas):
     source, _ = schemas
     collector = _collector(source)
