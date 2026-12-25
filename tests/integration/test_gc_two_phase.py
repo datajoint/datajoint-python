@@ -588,6 +588,57 @@ def test_write_against_mark_then_long_transaction(schemas, settle, other):
     assert _exists(path)
 
 
+def test_purge_skips_a_unit_labeled_again_after_it_read_the_labels(schemas, settle, other):
+    """
+    Purge has read an old label; then a write in an open transaction clears it
+    and a new mark labels the unit again. Purge re-reads the label under the
+    unit lock, finds the newer label, and leaves the unit to the write.
+    """
+    source, _ = schemas
+    conn = source.connection
+    payload = np.arange(63)
+    path = _orphan_blob(payload)
+    _collector(source).mark(dry_run=False)
+    table = gc_lock.gc_mark_table_name(conn.adapter, source.database)
+    conn.query(f"UPDATE {table} SET marked_at = marked_at - 100")
+    old_mark = _labels(conn, source.database)[path][1]
+    writer = dj.FreeTable(other, Gc2Blob.full_table_name)
+    inserted = threading.Event()
+    commit = threading.Event()
+
+    def write():
+        other.start_transaction()
+        try:
+            writer.insert1(dict(rid=2, payload=payload))
+            inserted.set()
+            assert commit.wait(30)
+        except BaseException:
+            other.cancel_transaction()
+            raise
+        other.commit_transaction()
+
+    thread = _Thread(write)
+
+    def hook(c, **info):
+        if info["path"] == path and thread.ident is None:
+            thread.start()
+            assert inserted.wait(30)
+            assert path not in _labels(conn, source.database)  # the write cleared the label
+            _collector(source).mark(dry_run=False)  # the open transaction's row is not seen
+            assert _labels(conn, source.database)[path][1] > old_mark
+
+    collector = _collector(source)
+    collector._hooks["before_lock"] = hook
+    report = collector.purge(dry_run=False, grace_seconds=50)  # the old label is due, the new one is not
+    assert thread.ident is not None
+    assert report["deleted"] == 0
+    assert _exists(path)
+    commit.set()
+    thread.join(30)
+    assert thread.error is None, thread.error
+    np.testing.assert_array_equal((Gc2Blob & "rid=2").fetch1("payload"), payload)
+
+
 # --------------------------------------------------------------------------- #
 # interrupted purges
 # --------------------------------------------------------------------------- #
