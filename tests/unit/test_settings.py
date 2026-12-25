@@ -343,6 +343,7 @@ ENV_PRECEDENCE_CASES = {
     "jobs.allow_new_pk_fields_in_computed_tables": ("DJ_JOBS_ALLOW_NEW_PK_FIELDS_IN_COMPUTED_TABLES", "true", False),
     "jobs.add_job_metadata": ("DJ_JOBS_ADD_JOB_METADATA", "true", False),
     "blob.max_decompressed_size": ("DJ_BLOB_MAX_DECOMPRESSED_SIZE", "1000", 2000),
+    "gc.grace_seconds": ("DJ_GC_GRACE_SECONDS", "60", 120),
     "provenance.capture": ("DJ_PROVENANCE_CAPTURE", "true", False),
     "provenance.source": ("DJ_PROVENANCE_SOURCE", '{"system": "env"}', {"system": "file"}),
     "loglevel": ("DJ_LOG_LEVEL", "DEBUG", "ERROR"),

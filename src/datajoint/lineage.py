@@ -31,6 +31,9 @@ def ensure_lineage_table(connection, database):
     """
     Create the ~lineage table in the schema if it doesn't exist.
 
+    Also creates the ``~gc_mark`` table that garbage collection keeps its
+    labels in.
+
     Parameters
     ----------
     connection : Connection
@@ -61,6 +64,11 @@ def ensure_lineage_table(connection, database):
     )
 
     connection.query(sql)
+
+    # The garbage collection label table is created with ~lineage.
+    from .gc_lock import ensure_gc_mark_table
+
+    ensure_gc_mark_table(connection, database)
 
 
 def lineage_table_exists(connection, database):
