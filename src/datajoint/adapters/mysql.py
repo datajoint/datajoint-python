@@ -748,7 +748,7 @@ class MySQLAdapter(DatabaseAdapter):
         columns : list[str]
             Column names.
         on_duplicate : str, optional
-            'ignore', 'replace', or 'update'.
+            'ignore' or 'update'.
 
         Returns
         -------
@@ -760,8 +760,6 @@ class MySQLAdapter(DatabaseAdapter):
 
         if on_duplicate == "ignore":
             return f"INSERT IGNORE INTO {table_name} ({cols}) VALUES ({placeholders})"
-        elif on_duplicate == "replace":
-            return f"REPLACE INTO {table_name} ({cols}) VALUES ({placeholders})"
         elif on_duplicate == "update":
             # ON DUPLICATE KEY UPDATE col=VALUES(col)
             updates = ", ".join(f"{self.quote_identifier(col)}=VALUES({self.quote_identifier(col)})" for col in columns)
@@ -832,14 +830,6 @@ class MySQLAdapter(DatabaseAdapter):
         """
         quoted_pk = self.quote_identifier(primary_key[0])
         return f" ON DUPLICATE KEY UPDATE {quoted_pk}={full_table_name}.{quoted_pk}"
-
-    @property
-    def copies_replace_source(self) -> bool:
-        """
-        No: creating a temporary table needs the ``CREATE TEMPORARY TABLES``
-        privilege, which accounts granted only data manipulation lack.
-        """
-        return False
 
     # =========================================================================
     # Introspection

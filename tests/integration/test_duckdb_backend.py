@@ -517,55 +517,6 @@ def test_alter_is_refused(conn, safemode_off):
     assert Note.heading.attributes["text"].type == "varchar(8)"
 
 
-def test_replace_overwrites_a_row(lab):
-    Subject, *_ = lab
-    Subject.insert1(dict(subject_id=1, species="mouse"))
-    Subject.insert1(dict(subject_id=1, species="rat"), replace=True)
-    assert Subject.fetch1("species") == "rat"
-
-
-def test_replace_refuses_a_referenced_row(lab):
-    Subject, Session, *_ = lab
-    Subject.insert([dict(subject_id=1, species="mouse"), dict(subject_id=2, species="rat")])
-    Session.insert1(dict(subject_id=1, session=1, partner=2))
-    # Referenced by Session's primary key, and by its renamed secondary foreign key
-    for subject_id in (1, 2):
-        with pytest.raises(IntegrityError, match="delete or update a parent row"):
-            Subject.insert1(dict(subject_id=subject_id, species="vole"), replace=True)
-    with pytest.raises(IntegrityError, match="delete or update a parent row"):
-        Subject.insert(Subject.proj(species="'vole'"), replace=True)
-    assert sorted(Subject.to_arrays("species").tolist()) == ["mouse", "rat"]
-    # A row that nothing refers to is replaced, from rows or from a query
-    Subject.insert1(dict(subject_id=3, species="mouse"))
-    Subject.insert1(dict(subject_id=3, species="vole"), replace=True)
-    Subject.insert((Subject & "subject_id = 3").proj(species="'shrew'"), replace=True)
-    assert (Subject & "subject_id = 3").fetch1("species") == "shrew"
-    # A row of the child table is replaced: only rows referring to it matter
-    Session.insert1(dict(subject_id=1, session=1, partner=None), replace=True)
-    assert Session.fetch1("partner") is None
-
-
-def test_replace_on_a_table_with_a_unique_index(conn, safemode_off):
-    schema = dj.Schema("probes", connection=conn)
-
-    @schema
-    class Probe(dj.Entry):
-        definition = """
-        probe_id : int32
-        ---
-        label : varchar(8)
-        unique index(label)
-        """
-
-    Probe.insert([dict(probe_id=1, label="a"), dict(probe_id=2, label="b")])
-    Probe.insert1(dict(probe_id=1, label="c"), replace=True)
-    assert (Probe & "probe_id = 1").fetch1("label") == "c"
-    # A new row that matches another row on the unique index is refused; that row is kept
-    with pytest.raises(DuplicateError):
-        Probe.insert1(dict(probe_id=1, label="b"), replace=True)
-    assert sorted(Probe.to_arrays("label").tolist()) == ["b", "c"]
-
-
 def test_percent_signs_in_declared_text_are_kept(conn, safemode_off):
     schema = dj.Schema("percent", connection=conn)
 

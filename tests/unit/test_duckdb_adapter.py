@@ -167,12 +167,3 @@ def test_errors_are_translated(adapter, exception, message, error_class, says):
     error = adapter.translate_error(getattr(duckdb, exception)(message), "SELECT 1")
     assert type(error) is getattr(errors, error_class)
     assert says in str(error)
-
-
-def test_replace_source_table(adapter):
-    """A replacing insert from a query copies the rows to a connection-private table, without savepoints."""
-    name = adapter.replace_source_table("lab")
-    assert name == 'temp.main."_dj_replace_source"'
-    assert adapter.create_temporary_table_sql(name, "SELECT 1") == f"CREATE TEMPORARY TABLE {name} AS SELECT 1"
-    assert adapter.drop_temporary_table_sql(name) == f"DROP TABLE IF EXISTS {name}"
-    assert not adapter.supports_savepoints

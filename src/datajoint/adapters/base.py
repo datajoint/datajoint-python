@@ -780,7 +780,7 @@ class DatabaseAdapter(ABC):
         columns : list[str]
             Column names to insert.
         on_duplicate : str, optional
-            Duplicate handling: 'ignore', 'replace', 'update', or None.
+            Duplicate handling: 'ignore', 'update', or None.
 
         Returns
         -------
@@ -897,50 +897,6 @@ class DatabaseAdapter(ABC):
             SQL clause to append to INSERT statement.
         """
         ...
-
-    @property
-    def supports_savepoints(self) -> bool:
-        """
-        Whether the backend has ``SAVEPOINT``, used to undo a refused replacing insert inside a transaction.
-
-        Without savepoints, a refused statement must abort the open transaction,
-        as DuckDB's does, so that nothing of it can be committed.
-        """
-        return True
-
-    @property
-    def copies_replace_source(self) -> bool:
-        """
-        Whether ``insert(query, replace=True)`` copies the query's rows to a session-private table.
-
-        Otherwise the rows are fetched to the client and written back, which
-        needs no privilege beyond reading and writing the table.
-        """
-        return True
-
-    def replace_source_table(self, schema_name: str) -> str:
-        """
-        Quoted name of the session-private table holding the rows of ``insert(query, replace=True)``.
-
-        A replacing insert deletes the rows it replaces before inserting, so rows
-        taken from a query are first copied here: the query may read the very
-        rows that are deleted. This default names a table in PostgreSQL's
-        session schema ``pg_temp``.
-
-        Parameters
-        ----------
-        schema_name : str
-            Schema of the table inserted into.
-        """
-        return f"pg_temp.{self.quote_identifier('_dj_replace_source')}"
-
-    def create_temporary_table_sql(self, name: str, select_sql: str) -> str:
-        """SQL creating the session-private table ``name`` from the rows of ``select_sql``."""
-        return f"CREATE TEMPORARY TABLE {name} AS {select_sql}"
-
-    def drop_temporary_table_sql(self, name: str) -> str:
-        """SQL dropping the session-private table ``name`` if it exists."""
-        return f"DROP TABLE IF EXISTS {name}"
 
     @property
     def supports_inline_indexes(self) -> bool:

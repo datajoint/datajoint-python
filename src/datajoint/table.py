@@ -893,43 +893,8 @@ class Table(QueryExpression):
             (b) a pathlib.Path object specifying a path relative to the current
             directory with a CSV file, the contents of which will be inserted.
         replace : bool, optional
-            If True, a row whose primary key is already in the table is
-            overwritten; a row with a new primary key is inserted. Like
-            ``update1``, this is an exception for correcting a row, not part of
-            normal operation: rows are normally inserted once and corrected by
-            deleting them with their dependents and inserting again. The
-            existing row is deleted and the new row inserted in its place, so
-            every attribute the insert leaves out takes its default, including
-            the hidden ``_job_*`` attributes. No other row is changed or
-            deleted. The insert is refused, and nothing is written, when
-
-            - a row to be overwritten is referenced by rows in other tables
-              (IntegrityError);
-            - the same primary key appears more than once in ``rows``
-              (DuplicateError);
-            - a primary-key attribute is left out (DataJointError), including
-              an ``auto_increment`` attribute;
-            - a new row matches a different existing row on a unique index
-              (DuplicateError).
-
-            The behavior is the same on MySQL, PostgreSQL and the in-memory
-            backend, except for a primary-key value given more precisely than
-            its attribute stores, such as a ``datetime(n)`` with more than n
-            fractional digits or ``1.234`` for a ``decimal(5,2)``. (A bare
-            ``datetime`` is ``datetime(0)`` on MySQL but keeps microseconds on
-            PostgreSQL and the in-memory backend.) On MySQL and PostgreSQL,
-            the existing row is looked up by the value as given, which matches
-            no stored row, and the new row then collides with the existing one
-            once its value is rounded, so the insert raises DuplicateError.
-            The in-memory backend overwrites the row. Give such keys as
-            stored.
-            Inside a transaction on the in-memory backend, a refused insert
-            leaves the transaction to be rolled back.
-
-            Before DataJoint 2.4, MySQL overwrote rows with its ``REPLACE``
-            statement, which differs in two ways: a missing ``auto_increment``
-            key was generated, inserting a new row, and a key given more
-            precisely than stored overwrote the row it rounds to.
+            Removed in DataJoint 2.4. Passing True raises ``DataJointError``
+            and writes nothing. To correct rows, delete them, then insert them.
         skip_duplicates : bool, optional
             If True, silently skip rows with duplicate primary key values.
             On **PostgreSQL**, secondary unique constraint violations still
@@ -957,6 +922,8 @@ class Table(QueryExpression):
 
         >>> Table.insert(large_dataset, chunk_size=10000)
         """
+        if replace:
+            raise DataJointError("insert(replace=True) was removed in DataJoint 2.4. Delete the rows, then insert them.")
         if isinstance(rows, pandas.DataFrame):
             # drop 'extra' synthetic index for 1-field index case -
             # frames with more advanced indices should be prepared by user.
@@ -1005,13 +972,15 @@ class Table(QueryExpression):
                 fields.append(provenance.PROV_ATTRIBUTE)
             quoted_fields = ",".join(self.adapter.quote_identifier(f) for f in fields)
 
+            # Duplicate handling (backend-agnostic)
+            if skip_duplicates:
+                duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self._declared_primary_key)
+            else:
+                duplicate = ""
+
             select_sql = rows.make_sql(fields)
-            command, duplicate = self._insert_command(skip_duplicates)
-            query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {select_sql}{duplicate}"
+            query = f"INSERT INTO {self.full_table_name} ({quoted_fields}) {select_sql}{duplicate}"
             try:
-                if replace:
-                    self._replace_from_query(fields, select_sql)
-                    return
                 if self.adapter.records_foreign_keys:
                     foreign_key_catalog.check_insert_query(self, fields, select_sql)
                 self.connection.query(query)
@@ -1026,13 +995,13 @@ class Table(QueryExpression):
                 chunk = list(itertools.islice(rows_iter, chunk_size))
                 if not chunk:
                     break
-                self._insert_rows(chunk, replace, skip_duplicates, ignore_extra_fields)
+                self._insert_rows(chunk, skip_duplicates, ignore_extra_fields)
             return
 
         # Single batch insert (original behavior)
-        self._insert_rows(rows, replace, skip_duplicates, ignore_extra_fields)
+        self._insert_rows(rows, skip_duplicates, ignore_extra_fields)
 
-    def _insert_rows(self, rows, replace, skip_duplicates, ignore_extra_fields):
+    def _insert_rows(self, rows, skip_duplicates, ignore_extra_fields):
         """
         Internal helper to insert a batch of rows.
 
@@ -1040,8 +1009,6 @@ class Table(QueryExpression):
         ----------
         rows : iterable
             Iterable of rows to insert.
-        replace : bool
-            If True, overwrite rows with the same primary key (see ``insert``).
         skip_duplicates : bool
             If True, use ON DUPLICATE KEY UPDATE.
         ignore_extra_fields : bool
@@ -1051,218 +1018,40 @@ class Table(QueryExpression):
         field_list = []
         rows = list(self.__make_row_to_insert(row, field_list, ignore_extra_fields) for row in rows)
         self._attach_provenance(rows, field_list)
-        if not rows:
-            return
-        keys = self._replaced_keys(rows, field_list) if replace else None
-        try:
-            if self.adapter.records_foreign_keys:
-                foreign_key_catalog.check_insert_rows(self, rows)
-                if replace:
-                    foreign_key_catalog.check_replace_rows(self, rows)
-            # Handle empty field_list (all-defaults insert)
-            if field_list:
-                fields_clause = f"({','.join(self.adapter.quote_identifier(f) for f in field_list)})"
-            else:
-                fields_clause = "()"
-
-            command, duplicate = self._insert_command(skip_duplicates and not replace)
-            if field_list or self.adapter.backend == "mysql":
-                placeholders = ",".join("(" + ",".join(row["placeholders"]) + ")" for row in rows)
-                query = f"{command} INTO {self.from_clause()}{fields_clause} VALUES {placeholders}{duplicate}"
-                args = list(itertools.chain.from_iterable((v for v in r["values"] if v is not None) for r in rows))
-                statements = [(query, args)]
-            else:
-                # PostgreSQL and DuckDB have no empty column list; a row of defaults is
-                # inserted with DEFAULT VALUES, one statement per row.
-                statements = [(f"{command} INTO {self.from_clause()} DEFAULT VALUES{duplicate}", ())] * len(rows)
-            if not replace:
-                for query, args in statements:
-                    self.connection.query(query, args=args)
-                return
-            with self._replacing():
-                self._delete_keys(keys)
-                for query, args in statements:
-                    self.connection.query(query, args=args)
-        except UnknownAttributeError as err:
-            raise err.suggest("To ignore extra fields in insert, set ignore_extra_fields=True")
-        except DuplicateError as err:
-            if replace:
-                raise err.suggest("insert(replace=True) overwrites only the row with the same primary key")
-            raise err.suggest("To ignore duplicate entries in insert, set skip_duplicates=True")
-        except IntegrityError as err:
-            raise self._explain_missing_singleton_row(err)
-
-    def _replace_key(self, fields):
-        """
-        Primary-key attributes that identify the rows a replacing insert overwrites.
-
-        Every primary-key attribute must be inserted. A table that declares no
-        primary key is keyed on the hidden ``_singleton`` column, which holds its
-        default in every row; it is left out, so the key is empty and the
-        table's one row is overwritten.
-        """
-        missing = [name for name in self.primary_key if name not in fields]
-        if missing:
-            raise DataJointError(
-                f"insert(replace=True) overwrites the row with the same primary key, "
-                f"so every primary-key attribute must be given; missing: {', '.join(missing)}"
-            )
-        return list(self.primary_key)
-
-    def _replaced_keys(self, rows, field_list):
-        """
-        Primary-key values of the rows of a replacing insert, refusing any given twice.
-
-        Returns
-        -------
-        tuple[list[str], list[tuple]]
-            The key attributes and one tuple of encoded values per row.
-        """
-        key = self._replace_key(field_list)
-        positions = [field_list.index(name) for name in key]
-        values = []
-        for row in rows:
-            if any(row["placeholders"][i] != "%s" for i in positions):
-                raise DataJointError("insert(replace=True) cannot insert a primary-key attribute as NULL or default")
-            values.append(tuple(row["values"][i] for i in positions))
-        values = self._stored_keys(key, values)
-        seen = set()
-        for value in values:
-            if value in seen:
-                given = dict(zip(key, value)) if key else "of the table's one row"
-                raise DuplicateError(
-                    f"insert(replace=True) received the primary key {given} more than once; nothing was inserted"
-                )
-            seen.add(value)
-        return key, values
-
-    def _stored_keys(self, key, values):
-        """
-        Primary-key values as the table stores them, so that the delete of a replacing insert finds them.
-
-        A single-precision attribute stores the nearest single-precision value,
-        which MySQL compares to the given value as a double: ``0.1`` would not
-        match the stored ``0.1``. Such values are given as the stored value,
-        written out in full.
-        """
-        single = [self.heading[name].type.lower() in ("float", "real") for name in key]
-        if not any(single):
-            return values
-        return [
-            tuple(repr(float(np.float32(float(v)))) if is_single else v for v, is_single in zip(value, single))
-            for value in values
-        ]
-
-    def _delete_keys(self, keys):
-        """Delete the existing rows with the given primary-key values, as a replacing insert does first."""
-        key, values = keys
-        if not key:
-            self.connection.query(f"DELETE FROM {self.full_table_name}")
-            return
-        columns = ", ".join(self.adapter.quote_identifier(name) for name in key)
-        row = "(" + ", ".join(["%s"] * len(key)) + ")"
-        batch_size = 1000
-        for start in range(0, len(values), batch_size):
-            batch = values[start : start + batch_size]
-            self.connection.query(
-                f"DELETE FROM {self.full_table_name} WHERE ({columns}) IN ({', '.join([row] * len(batch))})",
-                args=list(itertools.chain.from_iterable(batch)),
-            )
-
-    def _replace_from_query(self, fields, select_sql):
-        """
-        Overwrite rows with the same primary key from the rows of a query (see ``insert``).
-
-        The query's rows are first copied to a session-private table, since the
-        query may read the rows that are deleted. A primary key given twice is
-        refused by the insert itself, with DuplicateError.
-        """
-        key = self._replace_key(fields)
-        adapter = self.adapter
-        if not adapter.copies_replace_source:
-            self._replace_from_fetched_rows(key, fields, select_sql)
-            return
-        source = adapter.replace_source_table(self.database)
-        quoted_fields = ",".join(adapter.quote_identifier(f) for f in fields)
-        source_sql = f"SELECT {quoted_fields} FROM {source}"
-        try:
-            with self._replacing():
-                self.connection.query(adapter.drop_temporary_table_sql(source))
-                self.connection.query(adapter.create_temporary_table_sql(source, select_sql))
-                if adapter.records_foreign_keys:
-                    foreign_key_catalog.check_insert_query(self, fields, source_sql)
-                    foreign_key_catalog.check_replace_query(self, fields, source_sql)
-                if key:
-                    columns = ", ".join(adapter.quote_identifier(name) for name in key)
-                    self.connection.query(
-                        f"DELETE FROM {self.full_table_name} WHERE ({columns}) IN (SELECT {columns} FROM {source})"
-                    )
-                else:
-                    self.connection.query(f"DELETE FROM {self.full_table_name}")
-                self.connection.query(f"INSERT INTO {self.full_table_name} ({quoted_fields}) {source_sql}")
-                self.connection.query(adapter.drop_temporary_table_sql(source))
-        except DuplicateError as err:
-            raise err.suggest("insert(replace=True) overwrites only the row with the same primary key")
-
-    def _replace_from_fetched_rows(self, key, fields, select_sql):
-        """
-        Overwrite rows from the rows of a query fetched to the client, for a backend that does not copy them.
-
-        The rows are read inside the same transaction as the delete and insert,
-        and written back unchanged. A primary key given twice is refused by the
-        insert itself, with DuplicateError.
-        """
-        quoted_fields = ",".join(self.adapter.quote_identifier(f) for f in fields)
-        positions = [fields.index(name) for name in key]
-        try:
-            with self._replacing():
-                rows = self.connection.query(select_sql).fetchall()
-                if not rows:
-                    return
-                self._delete_keys((key, self._stored_keys(key, [tuple(row[i] for i in positions) for row in rows])))
-                row_sql = "(" + ",".join(["%s"] * len(fields)) + ")"
-                self.connection.query(
-                    f"INSERT INTO {self.full_table_name} ({quoted_fields}) VALUES {','.join([row_sql] * len(rows))}",
-                    args=list(itertools.chain.from_iterable(rows)),
-                )
-        except DuplicateError as err:
-            raise err.suggest("insert(replace=True) overwrites only the row with the same primary key")
-
-    @contextlib.contextmanager
-    def _replacing(self):
-        """
-        Make the delete and insert of a replacing insert one change: both are kept, or neither.
-
-        Outside a transaction, both run in one. Inside one, a savepoint undoes
-        both when either fails; a backend without savepoints aborts the
-        transaction instead, so that it can only be rolled back.
-        """
-        connection = self.connection
-        if not connection.in_transaction:
-            with connection.transaction:
-                yield
-        elif self.adapter.supports_savepoints:
-            connection.query("SAVEPOINT dj_replace")
+        if rows:
             try:
-                yield
-            except BaseException:
-                connection.query("ROLLBACK TO SAVEPOINT dj_replace")
-                raise
-            connection.query("RELEASE SAVEPOINT dj_replace")
-        else:
-            yield
+                if self.adapter.records_foreign_keys:
+                    foreign_key_catalog.check_insert_rows(self, rows)
+                # Handle empty field_list (all-defaults insert)
+                if field_list:
+                    fields_clause = f"({','.join(self.adapter.quote_identifier(f) for f in field_list)})"
+                else:
+                    fields_clause = "()"
 
-    def _insert_command(self, skip_duplicates):
-        """
-        Command and trailing clause of an insert.
+                # Build duplicate clause (backend-agnostic)
+                if skip_duplicates:
+                    duplicate = self.adapter.skip_duplicates_clause(self.full_table_name, self._declared_primary_key)
+                else:
+                    duplicate = ""
 
-        The skip clause names the table's declared key columns, hidden ones
-        included: a table that declares no primary key is keyed on the hidden
-        ``_singleton`` column, and ``self.primary_key`` leaves it out.
-        """
-        if not skip_duplicates:
-            return "INSERT", ""
-        return "INSERT", self.adapter.skip_duplicates_clause(self.full_table_name, self._declared_primary_key)
+                if not field_list and self.adapter.backend != "mysql":
+                    # PostgreSQL and DuckDB have no empty column list; a row of defaults is
+                    # inserted with DEFAULT VALUES, one statement per row.
+                    for _ in rows:
+                        self.connection.query(f"INSERT INTO {self.from_clause()} DEFAULT VALUES{duplicate}")
+                    return
+                placeholders = ",".join("(" + ",".join(row["placeholders"]) + ")" for row in rows)
+                query = f"INSERT INTO {self.from_clause()}{fields_clause} VALUES {placeholders}{duplicate}"
+                self.connection.query(
+                    query,
+                    args=list(itertools.chain.from_iterable((v for v in r["values"] if v is not None) for r in rows)),
+                )
+            except UnknownAttributeError as err:
+                raise err.suggest("To ignore extra fields in insert, set ignore_extra_fields=True")
+            except DuplicateError as err:
+                raise err.suggest("To ignore duplicate entries in insert, set skip_duplicates=True")
+            except IntegrityError as err:
+                raise self._explain_missing_singleton_row(err)
 
     def _explain_missing_singleton_row(self, err):
         """
@@ -1356,7 +1145,7 @@ class Table(QueryExpression):
               match table primary key.
             - False: Ignore index entirely (drop it).
         **insert_kwargs
-            Passed to insert() - replace, skip_duplicates, ignore_extra_fields,
+            Passed to insert() - skip_duplicates, ignore_extra_fields,
             allow_direct_insert, chunk_size.
 
         Examples
