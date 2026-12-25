@@ -565,6 +565,8 @@ def test_collector_bounds_its_gcs_and_azure_clients(spec, check):
         (["GRANT ALL PRIVILEGES ON *.* TO `u`@`%` WITH GRANT OPTION"], True),
         # SHOW GRANTS of the current user lists the privileges of its active roles.
         (["GRANT SELECT ON *.* TO `u`@`%`", "GRANT `reader`@`%` TO `u`@`%`"], True),
+        # A role that is granted but not active adds nothing to SHOW GRANTS.
+        (["GRANT USAGE ON *.* TO `u`@`%`", "GRANT `reader`@`%` TO `u`@`%`"], False),
         # A partial revoke hides a schema, unless it is a system schema.
         (["GRANT SELECT ON *.* TO `u`@`%`", "REVOKE SELECT ON `lab`.* FROM `u`@`%`"], False),
         (["GRANT SELECT ON *.* TO `u`@`%`", "REVOKE SELECT ON `mysql`.* FROM `u`@`%`"], True),
