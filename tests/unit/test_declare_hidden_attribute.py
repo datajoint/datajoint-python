@@ -16,11 +16,15 @@ Keeping the two separate is what lets platform columns go through one path while
 `heading`'s visible/hidden split keeps meaning what it says.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from datajoint.adapters.mysql import MySQLAdapter
 from datajoint.declare import attribute_parser, compile_attribute, prepare_declare
 from datajoint.errors import DataJointError
+from datajoint.heading import Heading, default_attribute_properties
+from datajoint.table import FreeTable
 
 
 def parse(definition, table_name=None, config=None):
@@ -144,3 +148,32 @@ def test_platform_attributes_are_secondary():
 def test_no_tier_means_no_secondary_attributes():
     """`alter` passes no table name, and compares two definitions that declare none."""
     assert attribute_names("id : int32\n---\nvalue : int32") == ["id", "value"]
+
+
+@pytest.fixture
+def parent():
+    """The table ``lab.parent`` keyed by ``pid``, with a hidden attribute of its own, read without a database."""
+    table = FreeTable(SimpleNamespace(adapter=MySQLAdapter()), "`lab`.`parent`")
+    table._heading = Heading(
+        [
+            dict(default_attribute_properties, name="pid", type="int", in_key=True, comment=""),
+            dict(default_attribute_properties, name="_prov", type="json", nullable=True, comment="", is_hidden=True),
+        ]
+    )
+    return table
+
+
+@pytest.mark.parametrize("section", ["{line}", "cid : int32\n---\n{line}"])
+def test_reference_renamed_to_hidden_name_is_refused(parent, section):
+    """A renamed foreign key attribute is hidden by the same underscore (#1816)."""
+    line = "-> Parent.proj(_x='pid')"
+    with pytest.raises(DataJointError, match="reserved for platform-managed") as exc:
+        prepare_declare(section.format(line=line), {"Parent": parent}, MySQLAdapter())
+    assert line in str(exc.value) and '"_x"' in str(exc.value)
+
+
+@pytest.mark.parametrize("line, name", [("-> Parent", "pid"), ("-> Parent.proj(parent_x='pid')", "parent_x")])
+def test_ordinary_references_pass(parent, line, name):
+    """The parent's own hidden attributes do not matter: a reference does not copy them."""
+    _comment, primary_key, *_rest = prepare_declare(line, {"Parent": parent}, MySQLAdapter())
+    assert primary_key == [name]
