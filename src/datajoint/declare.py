@@ -655,6 +655,17 @@ def compile_foreign_key(
     if is_nullable and primary_key is not None:
         raise DataJointError('Primary dependencies cannot be nullable in line "{line}"'.format(line=line))
 
+    # As for a declared attribute, a leading underscore is reserved for the hidden
+    # attributes DataJoint declares itself. Only a projection can bring one here,
+    # since a table's own hidden attributes are not in ref.primary_key.
+    for attr in ref.primary_key:
+        if attr.startswith("_"):
+            raise DataJointError(
+                f'The reference in line "{line.strip()}" renames an attribute to "{attr}", which starts with '
+                "an underscore. Names with leading underscore are reserved for platform-managed columns "
+                "(e.g. _job_start_time, _singleton). Rename it to a regular attribute name."
+            )
+
     # The parent's schema and table name, from its full table name: ref may be a
     # projection, which is a query expression, not a table, and has no `database`.
     # ref.support[0] may carry another backend's quoting.
