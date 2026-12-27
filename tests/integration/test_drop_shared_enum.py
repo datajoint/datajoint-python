@@ -119,3 +119,55 @@ def test_dropping_a_jobs_table_keeps_other_jobs_tables_whole(schema_by_backend):
     First.jobs.drop_quick()
     assert "status" in _columns(schema_by_backend, "~~second")
     assert sorted(Second.jobs.to_arrays("status").tolist()) == ["error", "error"]
+
+
+def test_enum_order_is_kept_per_attribute(schema_by_backend):
+    """The same enum values in a different order sort by each attribute's own order."""
+
+    @schema_by_backend
+    class First(dj.Lookup):
+        definition = """
+        id : int32
+        ---
+        level : enum('low', 'high')
+        """
+
+    @schema_by_backend
+    class Second(dj.Lookup):
+        definition = """
+        id : int32
+        ---
+        level : enum('high', 'low')
+        """
+
+    Second.insert([(1, "high"), (2, "low")])
+    assert list(Second.to_arrays("level", order_by="level")) == ["high", "low"]
+    assert list((Second & "level < 'low'").to_arrays("level")) == ["high"]
+
+    First.insert([(1, "high"), (2, "low")])
+    assert list(First.to_arrays("level", order_by="level")) == ["low", "high"]
+
+
+def test_enum_values_with_underscores_do_not_share_a_type(schema_by_backend):
+    """enum('a_b', 'c') and enum('a', 'b_c') are different value sets."""
+
+    @schema_by_backend
+    class Joined(dj.Lookup):
+        definition = """
+        id : int32
+        ---
+        v : enum('a_b', 'c')
+        """
+
+    @schema_by_backend
+    class Split(dj.Lookup):
+        definition = """
+        id : int32
+        ---
+        v : enum('a', 'b_c')
+        """
+
+    Joined.insert1((1, "a_b"))
+    Split.insert1((1, "a"))
+    assert Joined.fetch1("v") == "a_b"
+    assert Split.fetch1("v") == "a"

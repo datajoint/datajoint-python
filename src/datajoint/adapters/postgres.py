@@ -539,11 +539,15 @@ class PostgreSQLAdapter(DatabaseAdapter):
                 values_str = enum_match.group(1)
                 # Split by comma, handling quoted values
                 values = [v.strip().strip("'\"") for v in values_str.split(",")]
-                # Generate a deterministic type name based on values
-                # Use a hash to keep name reasonable length
+                # Name the type from the values in declared order. PostgreSQL
+                # orders enum labels by that order, so the same values in a
+                # different order must not share a type. JSON keeps the
+                # boundaries between values, so enum('a_b', 'c') and
+                # enum('a', 'b_c') do not collide either.
                 import hashlib
+                import json
 
-                value_hash = hashlib.md5("_".join(sorted(values)).encode()).hexdigest()[:8]
+                value_hash = hashlib.md5(json.dumps(values, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()[:8]
                 type_name = f"enum_{value_hash}"
                 # Track this enum type for CREATE TYPE DDL
                 if not hasattr(self, "_pending_enum_types"):
