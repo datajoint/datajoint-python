@@ -862,7 +862,11 @@ class Heading:
                 + [other.attributes[name].todict() for name in other.secondary_attributes if name not in self_pk_set]
             )
 
-        return Heading(attrs, lineage_available=self._lineage_available and other._lineage_available)
+        return Heading(
+            attrs,
+            table_info=self.table_info or other.table_info,  # keep the adapter, so a later rename quotes for the backend
+            lineage_available=self._lineage_available and other._lineage_available,
+        )
 
     def set_primary_key(self, primary_key):
         """
