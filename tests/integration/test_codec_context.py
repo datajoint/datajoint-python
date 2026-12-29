@@ -125,7 +125,7 @@ def test_key_holds_the_primary_key_only(schema):
     assert calls == [("encode", key, context)]
 
     ContextSample.update1({**key, "data": [2]})
-    assert calls[-1][2] == context
+    assert calls[-1] == ("encode", key, context)
 
     calls.clear()
     fetch_context = {"config": schema.connection._config}
@@ -149,11 +149,15 @@ def two_stores(schema, tmp_path, monkeypatch):
 
 
 def test_store_comes_from_the_connection_config(schema, two_stores):
-    """The connection's store is used on insert and fetch; the path holds the primary key."""
+    """The connection's store is used on insert, update, and fetch; the path holds the primary key."""
     folder = f"connection/_schema/{schema.database}/{ContextFile.table_name}/sample=1/"
     ContextFile.insert1({"sample": 1, "data": b"payload"})
     assert ContextFile.fetch1("data") == b"payload"
     assert [path.startswith(folder) for path in two_stores()] == [True]
+
+    ContextFile.update1({"sample": 1, "data": b"changed"})
+    assert ContextFile.fetch1("data") == b"changed"
+    assert [path.startswith(folder) for path in two_stores()] == [True, True]
 
 
 def test_context_not_passed_on_fails(schema, two_stores):
