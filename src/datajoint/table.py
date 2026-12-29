@@ -923,7 +923,10 @@ class Table(QueryExpression):
         >>> Table.insert(large_dataset, chunk_size=10000)
         """
         if replace:
-            raise DataJointError("insert(replace=True) was removed in DataJoint 2.4. Delete the rows, then insert them.")
+            raise DataJointError(
+                "insert(replace=True) was removed in DataJoint 2.4. "
+                "Delete the rows with delete_quick(), then insert them, in one transaction."
+            )
         if isinstance(rows, pandas.DataFrame):
             # drop 'extra' synthetic index for 1-field index case -
             # frames with more advanced indices should be prepared by user.

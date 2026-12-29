@@ -12,6 +12,7 @@ To run these tests:
     pytest -m "postgresql" tests/integration/test_multi_backend.py  # PostgreSQL only
 """
 
+import pandas
 import pytest
 import datajoint as dj
 
@@ -331,9 +332,10 @@ def test_insert_replace(connection_by_backend, backend, prefix):
             lambda: Probe.insert1(dict(probe_id=1, label="c"), replace=True),
             lambda: Probe.insert([dict(probe_id=3, label="d")], replace=True),
             lambda: Probe.insert(Probe.proj(label="concat(label, 'x')", gain="gain + 1"), replace=True),
+            lambda: Probe.insert_dataframe(pandas.DataFrame(dict(probe_id=[1], label=["c"])), replace=True),
         ]
         for insert in removed:
-            with pytest.raises(dj.DataJointError, match="removed in DataJoint 2.4. Delete the rows, then insert them"):
+            with pytest.raises(dj.DataJointError, match="removed in DataJoint 2.4. Delete the rows .* in one transaction"):
                 insert()
         assert Probe.to_dicts(order_by="probe_id") == [
             dict(probe_id=1, label="a", gain=1),
