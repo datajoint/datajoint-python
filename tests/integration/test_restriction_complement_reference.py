@@ -254,7 +254,7 @@ def _statuses(jobs, attr):
 
 
 def test_populate_reserved_aggregation_key_source(schema_by_backend):
-    """Jobs refresh removes jobs whose key left an aggregated key_source."""
+    """Jobs refresh removes jobs whose key left a key_source restricted by an aggregation."""
     schema = schema_by_backend
 
     @schema
@@ -278,9 +278,7 @@ def test_populate_reserved_aggregation_key_source(schema_by_backend):
         n : int32
         """
 
-        @property
-        def key_source(self):
-            return Raw.aggr(Sample, n="count(*)", exclude_nonmatching=True) & "n > 1"
+        key_scope = Raw.aggr(Sample, n="count(*)", exclude_nonmatching=True) & "n > 1"
 
         def make(self, key):
             self.insert1(dict(key, n=len(Sample & key)))
@@ -337,10 +335,8 @@ def test_populate_reserved_nullable_key_source(schema_by_backend):
         -> Raw
         """
 
-        @property
-        def key_source(self):
-            # raws whose tag has no color, by a complement matched on the nullable tag
-            return Raw - (Tag & "color IS NULL")
+        # raws whose tag has no color, by a complement matched on the nullable tag
+        key_scope = Raw - (Tag & "color IS NULL")
 
         def make(self, key):
             self.insert1(key)

@@ -78,10 +78,8 @@ def pipeline(schema_by_backend):
         n : int32
         """
 
-        @property
-        def key_source(self):
-            # both masters must carry parts, not just keys
-            return Profile * Grouping & Profile.Item & Grouping.Item
+        # both masters must carry parts, not just keys
+        key_scope = dj.AndList([Profile.Item, Grouping.Item])
 
         def make(self, key):
             self.insert1(dict(key, n=len(Profile.Item & key)))
@@ -188,9 +186,7 @@ def one_master(schema_by_backend):
         n : int32
         """
 
-        @property
-        def key_source(self):
-            return Master & Master.PartA & Master.PartB
+        key_scope = dj.AndList([Master.PartA, Master.PartB])
 
         def make(self, key):
             if key["master_id"] >= 4:
