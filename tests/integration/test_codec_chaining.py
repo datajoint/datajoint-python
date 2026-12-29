@@ -36,10 +36,10 @@ class TestCodecChainResolution:
             def get_dtype(self, is_external: bool) -> str:
                 return "varchar(100)"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return str(value)
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         final_dtype, chain, store = resolve_dtype("<test_single>")
@@ -58,10 +58,10 @@ class TestCodecChainResolution:
             def get_dtype(self, is_external: bool) -> str:
                 return "bytes"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         class TestOuter(Codec):
@@ -70,10 +70,10 @@ class TestCodecChainResolution:
             def get_dtype(self, is_external: bool) -> str:
                 return "<test_inner>"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         final_dtype, chain, store = resolve_dtype("<test_outer>")
@@ -92,10 +92,10 @@ class TestCodecChainResolution:
             def get_dtype(self, is_external: bool) -> str:
                 return "json"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         class TestMiddle(Codec):
@@ -104,10 +104,10 @@ class TestCodecChainResolution:
             def get_dtype(self, is_external: bool) -> str:
                 return "<test_base>"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         class TestTop(Codec):
@@ -116,10 +116,10 @@ class TestCodecChainResolution:
             def get_dtype(self, is_external: bool) -> str:
                 return "<test_middle>"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         final_dtype, chain, store = resolve_dtype("<test_top>")
@@ -156,11 +156,11 @@ class TestCodecChainEncodeDecode:
             def get_dtype(self, is_external: bool) -> str:
                 return "bytes"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 encode_order.append("inner")
                 return value + b"_inner"
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         class TestOuterEnc(Codec):
@@ -169,11 +169,11 @@ class TestCodecChainEncodeDecode:
             def get_dtype(self, is_external: bool) -> str:
                 return "<test_inner_enc>"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 encode_order.append("outer")
                 return value + b"_outer"
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         _, chain, _ = resolve_dtype("<test_outer_enc>")
@@ -196,10 +196,10 @@ class TestCodecChainEncodeDecode:
             def get_dtype(self, is_external: bool) -> str:
                 return "bytes"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 decode_order.append("inner")
                 return stored.replace(b"_inner", b"")
 
@@ -209,10 +209,10 @@ class TestCodecChainEncodeDecode:
             def get_dtype(self, is_external: bool) -> str:
                 return "<test_inner_dec>"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 decode_order.append("outer")
                 return stored.replace(b"_outer", b"")
 
@@ -235,11 +235,11 @@ class TestCodecChainEncodeDecode:
             def get_dtype(self, is_external: bool) -> str:
                 return "bytes"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 # Compress (just add prefix for testing)
                 return b"COMPRESSED:" + value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 # Decompress
                 return stored.replace(b"COMPRESSED:", b"")
 
@@ -249,11 +249,11 @@ class TestCodecChainEncodeDecode:
             def get_dtype(self, is_external: bool) -> str:
                 return "<test_inner_rt>"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 # Serialize (just encode string for testing)
                 return str(value).encode("utf-8")
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 # Deserialize
                 return stored.decode("utf-8")
 

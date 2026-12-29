@@ -27,10 +27,10 @@ class _OpaqueCodec:
 
     name = "fake_opaque"
 
-    def encode(self, value, *, key=None, store_name=None):
+    def encode(self, value, *, key=None, context=None, store_name=None):
         return bytes(value)
 
-    def decode(self, stored, *, key=None):
+    def decode(self, stored, *, key=None, context=None):
         return stored
 
 
@@ -94,7 +94,7 @@ def test_subclass_adding_to_spark_becomes_adapter():
     class _OpaqueBase:
         name = "base"
 
-        def encode(self, value, *, key=None, store_name=None):
+        def encode(self, value, *, key=None, context=None, store_name=None):
             return b""
 
     class _TypedSubclass(_OpaqueBase):

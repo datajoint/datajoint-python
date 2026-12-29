@@ -92,8 +92,10 @@ class ObjectCodec(SchemaCodec):
         value : bytes, str, or Path
             Content to store: bytes (raw data), or str/Path (file/folder to upload).
         key : dict, optional
-            Context for path construction with keys ``_schema``, ``_table``,
-            ``_field``, plus primary key values.
+            Primary key values for path construction.
+        context : dict, optional
+            ``schema``, ``table``, and ``field`` for path construction, and
+            ``config`` to resolve the store.
         store_name : str, optional
             Store to use. If None, uses default store.
 
@@ -189,6 +191,8 @@ class ObjectCodec(SchemaCodec):
             Metadata dict from database.
         key : dict, optional
             Primary key values (unused).
+        context : dict, optional
+            Connection context. ``config`` resolves the store.
 
         Returns
         -------

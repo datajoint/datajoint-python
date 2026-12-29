@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..codecs import Codec
+from ..codecs import Codec, _require_config
 from ..errors import DataJointError
 
 
@@ -95,6 +95,8 @@ class FilepathCodec(Codec):
             hash/schema sections.
         key : dict, optional
             Primary key values (unused).
+        context : dict, optional
+            Connection context. ``config`` resolves the store.
         store_name : str, optional
             Store where the file exists.
 
@@ -118,10 +120,7 @@ class FilepathCodec(Codec):
 
         from ..storage import path_in_location
 
-        config = self._codec_config(key, context)
-        if config is None:
-            from ..settings import config  # type: ignore[assignment]
-        assert config is not None
+        config = _require_config(self._codec_config(key, context))
 
         path = str(value)
 
@@ -133,7 +132,7 @@ class FilepathCodec(Codec):
 
         # Reject paths outside the store before any prefix checks. An absolute
         # path inside a file store's location is recorded relative to it.
-        backend = self._get_backend(store_name, config)
+        backend = self._get_backend(store_name, config=config)
         backend._full_path(path)
         if spec.get("protocol") == "file":
             path = path_in_location(spec["location"], path) or path
@@ -202,6 +201,8 @@ class FilepathCodec(Codec):
             Metadata dict with path and store.
         key : dict, optional
             Primary key values (unused).
+        context : dict, optional
+            Connection context. ``config`` resolves the store.
 
         Returns
         -------
@@ -211,20 +212,18 @@ class FilepathCodec(Codec):
         from ..objectref import ObjectRef
 
         config = self._codec_config(key, context)
-        backend = self._get_backend(stored.get("store"), config)
+        backend = self._get_backend(stored.get("store"), config=config)
         return ObjectRef.from_json(stored, backend=backend)
 
     @staticmethod
-    def _get_backend(store_name: str | None, config):
+    def _get_backend(store_name: str | None = None, *, config):
         """
         Get the store backend, confined to the store location unless
         ``allow_filepath_outside_store`` is set.
         """
         from ..hash_registry import get_store_backend
 
-        if config is None:
-            from ..settings import config  # type: ignore[assignment]
-        backend = get_store_backend(store_name, config=config)
+        backend = get_store_backend(store_name, config=_require_config(config))
         backend.confine_paths = not config.get("allow_filepath_outside_store", False)
         return backend
 
