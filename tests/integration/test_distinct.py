@@ -296,7 +296,8 @@ def test_join_with_union_on_the_right_without_common_attributes(tables):
     """A union on the right of a join with no common attributes is a subquery."""
     Parent, Child, Note = tables
     kinds = dj.U("kind") & Child
-    two_kinds = (kinds & "kind = 'a'") + (kinds & "kind = 'b'")
+    with pytest.warns(FutureWarning, match="do not share a lineage"):  # `kind` has no lineage
+        two_kinds = (kinds & "kind = 'a'") + (kinds & "kind = 'b'")
     assert_rows(Parent * two_kinds, 10)
 
 
