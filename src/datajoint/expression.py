@@ -1758,8 +1758,8 @@ class Aggregation(QueryExpression):
 
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
-        from_ = self.from_clause(fields)
         selected = fields or self.heading.names
+        from_ = self.from_clause(fields)
         fields = _select_list(self.heading, selected, adapter, any_value=self._any_value)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
