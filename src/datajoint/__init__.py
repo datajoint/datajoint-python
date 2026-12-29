@@ -154,6 +154,9 @@ def conn(
     DataJointError
         With the in-memory backend (``database.backend = "duckdb"``), if any of
         ``host``, ``user``, ``password``, or ``use_tls`` is passed.
+        If the port (``database.port``, ``DJ_PORT``, or ``host:port``) is 3306,
+        MySQL's default port, and the backend is not set. Set
+        ``database.backend`` (``DJ_BACKEND``) to ``"mysql"`` for a MySQL server.
 
     Notes
     -----

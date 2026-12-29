@@ -85,6 +85,18 @@ def test_server_settings_in_config_are_ignored():
         connection.close()
 
 
+def test_mysql_port_in_config_is_ignored():
+    """Port 3306 is refused only when no backend is set."""
+    with dj.config.override(database__port=3306):
+        connection = dj.Connection(backend="duckdb")
+        assert connection.query("SELECT 3").fetchone() == (3,)
+        connection.close()
+    with dj.config.override(database__backend="duckdb", database__port=3306):
+        connection = dj.Connection()
+        assert connection.query("SELECT 4").fetchone() == (4,)
+        connection.close()
+
+
 def test_instance_opens_its_own_database():
     first, second = dj.Instance(backend="duckdb"), dj.Instance(backend="duckdb")
     first.Schema("only_here")
