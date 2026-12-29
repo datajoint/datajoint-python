@@ -42,7 +42,7 @@ def tables(connection_by_backend, db_creds_by_backend):
     yield A, B
 
     if connection_by_backend.is_connected:
-        connection_by_backend.query(f"DROP DATABASE IF EXISTS {connection_by_backend.adapter.quote_identifier(schema_name)}")
+        schema.drop(prompt=False)
 
 
 def rows(query, *attrs):

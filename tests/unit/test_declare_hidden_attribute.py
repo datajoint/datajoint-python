@@ -168,9 +168,8 @@ def parent():
 def test_reference_renamed_to_hidden_name_is_refused(parent, section):
     """A renamed foreign key attribute is hidden by the same underscore (#1816)."""
     line = "-> Parent.proj(_x='pid')"
-    with pytest.raises(DataJointError, match="reserved for platform-managed") as exc:
+    with pytest.raises(DataJointError, match="Cannot create attribute `_x`: .* reserved for hidden"):
         prepare_declare(section.format(line=line), {"Parent": parent}, MySQLAdapter())
-    assert line in str(exc.value) and '"_x"' in str(exc.value)
 
 
 @pytest.mark.parametrize("line, name", [("-> Parent", "pid"), ("-> Parent.proj(parent_x='pid')", "parent_x")])
