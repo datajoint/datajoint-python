@@ -78,8 +78,14 @@ def _reference(name: str) -> str:
 
 
 @st.composite
-def schemas(draw, max_tables: int = 5) -> Drawn:
-    """A valid schema with up to ``max_tables`` masters or plain tables, each with up to two parts."""
+def schemas(draw, max_tables: int = 5, declarable: bool = False) -> Drawn:
+    """
+    A valid schema with up to ``max_tables`` masters or plain tables, each with up to two parts.
+
+    A part may reference its master directly and a sibling part that holds the
+    master's key among its secondary attributes, as tables declared before 2.4
+    may. With ``declarable``, no such part is drawn: its declaration is refused.
+    """
     tables, fks, definitions = [], [], {}
     fresh = iter(range(10_000))
     n = draw(st.integers(2, max_tables))
@@ -146,7 +152,8 @@ def schemas(draw, max_tables: int = 5) -> Drawn:
             if chain == "sibling":
                 sib = draw(st.sampled_from(siblings))
                 add_fk(pname, sib, "primary", {}, ppk, psec, plines_pk, plines_sec, pfks)
-                if draw(st.booleans()):  # and its master directly, which is then its anchor
+                same_master = all(a in sib.pk for a in master.pk)  # the sibling's key names the master row
+                if (same_master or not declarable) and draw(st.booleans()):  # and its master directly, then its anchor
                     add_fk(pname, master, "primary", {}, ppk, psec, plines_pk, plines_sec, pfks, master=name)
             else:
                 add_fk(pname, master, chain, {}, ppk, psec, plines_pk, plines_sec, pfks, master=name)
