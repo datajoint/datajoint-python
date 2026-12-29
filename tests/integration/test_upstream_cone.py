@@ -3,9 +3,9 @@
 
 The cone holds every table upstream of the table or of its parts through any
 foreign key, primary or secondary, with the whole group of every master in it.
-``self.upstream[X]`` is ``X`` without restriction; ``self.upstream[X, key]`` is
-``X`` restricted to its rows in the upward expansion from the rows that ``key``
-names through the foreign keys of the table and of its parts. Each keyed read is
+``self.upstream[X, key]`` is ``X`` restricted to its rows in the upward expansion
+from the rows that ``key`` names through the foreign keys of the table and of its
+parts; without a key it raises. Each keyed read is
 compared with a hand-written query on the same data, and with the sum of
 expansions written out.
 """
@@ -186,10 +186,19 @@ def test_cone_holds_secondary_dependencies_and_ancestor_groups(schema_by_backend
     Analysis = t["Analysis"]
     group = {Analysis.full_table_name, Analysis.Trial.full_table_name}
     assert set(upstream.tables) == set(dj.Diagram.expand(dj.Diagram(Analysis), "up").tables) - group
-    # each table is held without restriction
-    for name in ("Animal", "Protocol", "Device"):
-        assert _rows(upstream[t[name]]) == _rows(t[name]())
-    assert len(upstream[t["Protocol"].Step]) == 3
+
+
+def test_key_is_required(schema_by_backend):
+    """self.upstream[X] returned the rows of the current key through 2.3: it raises rather than return every row."""
+    t = _pipeline(schema_by_backend)
+    upstream = t["Analysis"]().upstream
+    for item in (t["Session"], t["Session"](), t["Session"].full_table_name, "session_id"):
+        with pytest.raises(
+            DataJointError, match=r"self\.upstream\[Session\] needs a key: write self\.upstream\[Session, key\]"
+        ):
+            upstream[item]
+    with pytest.raises(DataJointError, match=r"a table X and a key"):
+        upstream[t["Session"], {"session_id": 10}, 1]
 
 
 def test_own_table_parts_and_outside_tables_are_refused(schema_by_backend):
@@ -198,14 +207,14 @@ def test_own_table_parts_and_outside_tables_are_refused(schema_by_backend):
     upstream = Analysis().upstream
     for table in (Analysis, Analysis.Trial, Analysis.full_table_name):
         with pytest.raises(DataJointError, match=r"make\(\) writes them"):
-            upstream[table]
+            upstream[table, {"session_id": 10}]
     with pytest.raises(DataJointError, match=r"make\(\) writes them"):
         upstream[Analysis.Trial, {"session_id": 10}]
     for table in (t["Unrelated"], t["Unrelated"].full_table_name):
         with pytest.raises(DataJointError, match="not upstream"):
-            upstream[table]
+            upstream[table, {"session_id": 10}]
     with pytest.raises(DataJointError, match="without restrictions"):
-        upstream[t["Session"] & {"session_id": 10}]
+        upstream[t["Session"] & {"session_id": 10}, {"session_id": 10}]
     with pytest.raises(DataJointError, match="must be a dict"):
         upstream[t["Session"], 10]
 
@@ -467,21 +476,19 @@ def test_attribute_name_stands_for_its_table(schema_by_backend):
     t = _pipeline(schema_by_backend)
     Species, Animal, Session = t["Species"], t["Animal"], t["Session"]
     upstream = t["Analysis"]().upstream
-    assert upstream["latin"].full_table_name == Species.full_table_name
     # the attribute name returns the user's class, as the table does
-    assert isinstance(upstream["latin"], Species)
     assert isinstance(upstream["latin", {"session_id": 11}], Species)
     # animal_id is declared by Animal; Session only inherits it
     key = {"session_id": 11}
     assert _rows(upstream["animal_id", key]) == _rows(Animal & (Session & key).proj("animal_id"))
     assert upstream["latin", key].fetch1("latin") == "Mus musculus"
     with pytest.raises(DataJointError, match="several tables") as info:
-        upstream["label"]
+        upstream["label", key]
     assert "Device" in str(info.value) and "Stimulus" in str(info.value)
     with pytest.raises(DataJointError, match="no table"):
-        upstream["no_such_attribute"]
+        upstream["no_such_attribute", key]
     with pytest.raises(DataJointError, match="no table"):
-        upstream["result"]  # declared by Analysis itself
+        upstream["result", key]  # declared by Analysis itself
 
 
 def test_empty_result_does_not_raise(schema_by_backend):
@@ -536,12 +543,12 @@ def test_tripartite_phases(schema_by_backend):
         def make_fetch(self, key):
             seen.append(("fetch", id(self.upstream)))
             species = self.upstream[Animal, key].fetch1("species")
-            return species, (self.upstream[Species] & {"species": species}).fetch1("latin")
+            return species, self.upstream[Species, key].fetch1("latin")
 
         def make_compute(self, key, species, latin):
             # make_compute fetches nothing; it may still build a query from self.upstream
             seen.append(("compute", id(self.upstream)))
-            assert len(self.upstream[Species].heading.primary_key) == 1
+            assert len(self.upstream[Species, key].heading.primary_key) == 1
             return (f"{species}:{latin}",)
 
         def make_insert(self, key, text):
