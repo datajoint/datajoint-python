@@ -136,36 +136,47 @@ def _mapping_attributes(condition: Any) -> set[str]:
     return set().union(*map(_mapping_attributes, items))
 
 
-def _selects_parent_rows(condition: Any, parent: Table, keys: QueryExpression, key: set[str]) -> bool:
+def _parents_read(query: Any, parents: list[tuple[Table, QueryExpression]]) -> set[int]:
     """
-    Whether restricting the default key source by a condition only selects rows of one parent.
+    Indices of the primary parents whose rows a query selects and joins, or none if it does anything else.
 
-    True for a query that reads the parent alone, such as ``Session & "quality = 'good'"``,
-    has the parent's key under the names that the foreign key gives it, and shares no
-    other attribute with the key source.
+    A query such as ``(Session & "quality = 'good'") * (Method & "method_id < 3")`` reads
+    ``Session`` and ``Method`` only. Each of its rows then has the key of a row of each of
+    them, under the names that the foreign keys give those keys.
 
     Parameters
     ----------
-    condition : any
+    query : any
         A restriction, as accepted by the ``&`` operator.
-    parent : Table
-        A table referenced from the primary key.
-    keys : QueryExpression
-        The parent's keys, renamed as in the foreign key.
-    key : set[str]
-        The attributes of the default key source.
+    parents : list
+        The primary parents, each with its keys, renamed as in the foreign key.
     """
-    if not (isinstance(condition, Table) or type(condition) is QueryExpression):
-        return False  # not a query, or an aggregation or union
-    return (
-        condition.connection is parent.connection
-        and condition.support == parent.support  # no join and no subquery
-        and condition._top is None
-        and not condition._distinct
-        and condition.primary_key == keys.primary_key
-        and all(condition.heading[a].attribute_expression == keys.heading[a].attribute_expression for a in keys.primary_key)
-        and key.isdisjoint(condition.heading.secondary_attributes)
-    )
+    if (
+        not (isinstance(query, Table) or type(query) is QueryExpression)  # not a query, or an aggregation or union
+        or query._top is not None
+        or query._distinct
+        or any(is_left for is_left, _ in query._joins)
+    ):
+        return set()
+    read = set()
+    for source in query.support:
+        subquery = not isinstance(source, str)
+        found = {
+            i
+            for i, (parent, keys) in enumerate(parents)
+            if subquery or parent.support == [source]
+            if all(
+                name in query.heading.names
+                and query.heading[name].attribute_expression == (None if subquery else keys.heading[name].attribute_expression)
+                for name in keys.primary_key
+            )
+        }
+        if subquery:
+            found &= _parents_read(source, parents)
+        if not found:
+            return set()
+        read |= found
+    return read
 
 
 class AutoPopulate:
@@ -457,30 +468,41 @@ class AutoPopulate:
 
     def _apply_scope(self, scope: Any) -> QueryExpression:
         """
-        Return ``default_key_source & scope``, restricting a parent before the join where possible.
+        Return ``default_key_source & scope``, restricting the parents before the join where possible.
 
         ``(Session.proj() * Method.proj()) & (Session & condition)`` makes the server look
         up each selected session again. ``(Session & condition).proj() * Method.proj()``
-        has the same rows and does not. A condition that selects rows of one parent
-        therefore takes the place of that parent. The others restrict the join.
+        has the same rows and does not. A condition that only selects and joins rows of
+        some of the parents therefore takes their place. The others restrict the join.
         """
         key_source = self._default_key_source()
-        key = set(key_source.heading.names)
-        operands = [keys for _, keys in self._key_source_parents]
+        key = key_source.heading.names
+        operands = {i: keys for i, (_, keys) in enumerate(self._key_source_parents)}
         conditions = scope if isinstance(scope, AndList) else [scope]
         remaining = AndList()
+        replaced = set()
         for condition in conditions:
             query = condition() if inspect.isclass(condition) and issubclass(condition, QueryExpression) else condition
-            for i, (parent, keys) in enumerate(self._key_source_parents):
-                if operands[i] is keys and _selects_parent_rows(query, parent, keys, key):
-                    # A subquery keeps the condition to this parent's columns, hidden ones included
-                    operands[i] = query.proj().make_subquery()
-                    break
+            read = _parents_read(query, self._key_source_parents)
+            if (
+                read
+                and read.isdisjoint(replaced)
+                and query.connection is self.connection
+                and set(query.primary_key) == {name for i in read for name in self._key_source_parents[i][1].primary_key}
+                and not set(key).intersection(query.heading.secondary_attributes)
+            ):
+                for i in read:
+                    del operands[i]
+                # A subquery keeps the condition to the columns of these parents, hidden ones included
+                operands[min(read)] = query.proj().make_subquery()
+                replaced |= read
             else:
                 remaining.append(condition)
-        if len(remaining) == len(conditions):
+        if not replaced:
             return key_source & scope
-        return functools.reduce(operator.mul, operands) & remaining
+        result = functools.reduce(operator.mul, (operands[i] for i in sorted(operands)))
+        result._heading = result.heading.set_primary_key(key)
+        return result & remaining
 
     def make(self, key: dict[str, Any], **kwargs) -> None | Generator[Any, Any, None]:
         """
