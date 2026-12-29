@@ -146,6 +146,22 @@ PUSHED = {
         lambda S, M, R: (S & "quality = 'good'").proj() * M.proj() & "method_id = 1",
     ),
     "table class": (lambda S, M, R: S, lambda S, M, R: S.proj() * M.proj()),
+    "join": (
+        lambda S, M, R: (S & "quality = 'good'") * (M & "method_id = 1"),
+        lambda S, M, R: (S & "quality = 'good'").proj() * (M & "method_id = 1").proj(),
+    ),
+    "join in another order": (
+        lambda S, M, R: (M & "method_id = 1") * (S & "quality = 'good'"),
+        lambda S, M, R: (S & "quality = 'good'").proj() * (M & "method_id = 1").proj(),
+    ),
+    "restricted join": (
+        lambda S, M, R: (S * M) & "quality = 'good' OR method_id = 1",
+        lambda S, M, R: ((S * M) & "quality = 'good' OR method_id = 1").proj(),
+    ),
+    "computed attribute": (
+        lambda S, M, R: S.proj(good="quality = 'good'") & "good",
+        lambda S, M, R: (S & "quality = 'good'").proj() * M.proj(),
+    ),
 }
 
 
@@ -158,6 +174,75 @@ def test_scope_on_a_parent_is_as_direct_as_an_override(schema, parents, name):
     assert_as_direct(source, direct(*parents), *parents[:2])
     general = Result()._default_key_source() & scope(*parents)
     assert rows(source) == rows(general)
+    assert source.primary_key == source.heading.names == general.primary_key
+
+
+def test_scope_that_joins_several_parents(schema):
+    """A join of some of the parents, which share a key attribute and are partly renamed, takes their place."""
+
+    @schema
+    class Subject(dj.Manual):
+        definition = """
+        subject : int32
+        """
+
+    @schema
+    class Session(dj.Manual):
+        definition = """
+        -> Subject
+        session : int32
+        ---
+        good : bool
+        """
+
+    @schema
+    class Probe(dj.Manual):
+        definition = """
+        -> Subject
+        probe : int32
+        ---
+        depth : int32
+        """
+
+    @schema
+    class Method(dj.Manual):
+        definition = """
+        method : int32
+        ---
+        fast : bool
+        """
+
+    @schema
+    class Fit(dj.Computed):
+        definition = """
+        -> Session
+        -> Probe
+        -> Method.proj(sorter="method")
+        -> Method
+        """
+
+    Subject.insert([(i,) for i in range(3)])
+    Session.insert((i, j, j != 1) for i in range(3) for j in range(3))
+    Probe.insert((i, j, 10 * i + j) for i in range(3) for j in range(2))
+    Method.insert([(0, True), (1, False), (2, True)])
+    session, probe = Session & "good", Probe & "depth > 0"
+    method, sorter = Method & "fast", (Method & "method > 0").proj(sorter="method")
+    tables = {Session: 1, Probe: 1, Method: 2}
+    for scope, count in (
+        (session * probe, 10 * 9),
+        (probe * session * method.proj(), 10 * 3 * 2),
+        ((session.proj() * sorter) * (probe * method.proj()), 10 * 2 * 2),
+        (dj.AndList([session * method.proj(), probe * sorter]), 10 * 2 * 2),
+        (dj.AndList([session * probe, session * method.proj(), "sorter = 0"]), 10 * 2),
+    ):
+        Fit.key_scope = scope
+        source, general = Fit().key_source, Fit()._default_key_source() & scope
+        assert len(source) == count
+        assert rows(source) == rows(general)
+        assert source.primary_key == source.heading.names == general.primary_key
+        if not isinstance(scope, dj.AndList) or len(scope) == 2:
+            assert " in (" not in source.make_sql().lower()
+            assert {table: source.make_sql().count(table.full_table_name) for table in tables} == tables
 
 
 def test_scope_on_a_renamed_parent(schema, parents):
@@ -217,8 +302,10 @@ def test_scope_that_shares_another_key_attribute(schema, parents):
         lambda S, M, R: (S & "session_id = 0").proj() + (S & "session_id = 3").proj(),
         lambda S, M, R: dj.U("session_id") & (S & "quality = 'good'"),
         lambda S, M, R: S.proj(q="quality") & "q = 'bad'",
+        lambda S, M, R: (S & dj.Top(2, "session_id")) * M,
+        lambda S, M, R: (S * M * R) & "method_id = 1",
     ],
-    ids=["top", "aggregation", "join", "union", "universal", "computed"],
+    ids=["top", "aggregation", "join", "union", "universal", "computed", "join of a top", "join of another table"],
 )
 def test_other_query_scopes_match_a_plain_restriction(schema, parents, scope):
     """Whatever form the scope takes, the keys are those of ``default_key_source & scope``."""
