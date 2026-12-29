@@ -1242,29 +1242,39 @@ def _make_attribute_alter(
 
     # add or change attributes in order
     changes = []
-    prev = None
+    prev_name = None
+    prev_key = None
     for new_name, old_name in new_names.items():
         column = new[new_name]
+        key = old_name or new_name
         if new_name not in primary_key:
             after = None  # if None, then must include the AFTER clause
-            if prev:
-                try:
-                    idx = old_names.index(old_name or new_name)
-                except ValueError:
-                    after = prev[0]
+            if prev_key is not None:
+                if key not in old_names:
+                    after = prev_name
                 else:
-                    if idx >= 1 and old_names[idx - 1] != (prev[1] or prev[0]):
-                        after = prev[0]
+                    idx = old_names.index(key)
+                    if idx >= 1 and old_names[idx - 1] != prev_key:
+                        after = prev_name
             if not adapter.supports_column_position:
                 # Without an AFTER clause a reorder-only change has nothing to
                 # emit, so drop the position before it can force a statement.
                 after = None
-            source = old[old_name or new_name] if (old_name or new_name) in old_names else None
+            source = old[key] if key in old_names else None
             # The comment is compared on its own because PostgreSQL leaves it
             # out of the column declaration.
             if column["sql"] not in old_sql or after or (source is not None and source["comment"] != column["comment"]):
                 changes.append(dict(new=column, old=source, renamed_from=old_name, after=after))
-        prev = new_name, old_name
+            # Keep old_names in step with the layout the planned changes produce,
+            # so a later column is not given a redundant MODIFY ... AFTER.
+            if key not in old_names:
+                position = old_names.index(prev_key) + 1 if prev_key is not None else len(old_names)
+                old_names.insert(position, key)
+            elif after is not None:
+                old_names.remove(key)
+                old_names.insert(old_names.index(prev_key) + 1, key)
+        prev_name = new_name
+        prev_key = key
 
     return to_drop, changes
 

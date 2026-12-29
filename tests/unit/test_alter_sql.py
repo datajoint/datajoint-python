@@ -141,14 +141,12 @@ MYSQL_BEFORE = {
     ),
     "add": (
         "ALTER TABLE `djtest_alter`.`measurement`\n"
-        '\tADD `extra` smallint DEFAULT NULL COMMENT ":int16:an added attribute" AFTER `value`,\n'
-        '\tMODIFY `label` varchar(16) NOT NULL COMMENT ":varchar(16):a label" AFTER `extra`'
+        '\tADD `extra` smallint DEFAULT NULL COMMENT ":int16:an added attribute" AFTER `value`'
     ),
     "drop": "ALTER TABLE `djtest_alter`.`measurement`\n\tDROP `value`",
     "reorder": (
         "ALTER TABLE `djtest_alter`.`measurement`\n"
-        '\tMODIFY `label` varchar(16) NOT NULL COMMENT ":varchar(16):a label" AFTER `measurement_id`,\n'
-        '\tMODIFY `value` float NOT NULL COMMENT ":float32:the value" AFTER `label`'
+        '\tMODIFY `label` varchar(16) NOT NULL COMMENT ":varchar(16):a label" AFTER `measurement_id`'
     ),
     "table_comment": 'ALTER TABLE `djtest_alter`.`measurement`\n\tCOMMENT="measurements"',
     "enum": (
@@ -201,6 +199,24 @@ def test_mysql_rename_of_core_type_keeps_the_column(mysql):
 
 def test_mysql_nothing_to_alter(mysql):
     assert alter(BASE, BASE, {}, mysql, full_table_name=MYSQL_TABLE)[0] == []
+
+
+def test_mysql_two_adjacent_columns_added(mysql):
+    """Columns added next to each other do not modify the column after them."""
+    new = """
+    measurement_id : int32
+    ---
+    value : float32   # the value
+    first = null : int16   # the first addition
+    second = null : int16   # the second addition
+    label : varchar(16)   # a label
+    """
+    sql, _, _ = alter(new, BASE, {}, mysql, full_table_name=MYSQL_TABLE)
+    assert sql == [
+        "ALTER TABLE `djtest_alter`.`measurement`\n"
+        '\tADD `first` smallint DEFAULT NULL COMMENT ":int16:the first addition" AFTER `value`,\n'
+        '\tADD `second` smallint DEFAULT NULL COMMENT ":int16:the second addition" AFTER `first`'
+    ]
 
 
 def comment(column, text):
