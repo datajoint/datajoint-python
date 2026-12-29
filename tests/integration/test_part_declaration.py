@@ -925,7 +925,7 @@ def _chain_schema(schema):
         """
 
         def make(self, key):
-            labels = self.upstream[Session.Label, key]
+            labels = (Session.Mark & key).trace()[Session.Label]
             self.insert1(dict(key, n_labels=len(labels)))
 
     Session.insert([(1,), (2,)])
@@ -1000,14 +1000,9 @@ def test_chain_without_master_key_cascade_and_part_integrity(schema_by_backend):
     with pytest.raises(DataJointError, match="without all of their part rows"):
         (Session.Tag & {"tag": "a"}).trace(part_integrity="enforce")
 
-    # self.upstream reads the referenced instance along the chain
+    # a make() reads the referenced instance along the chain
     Summary.populate()
     assert sorted(Summary.to_arrays("n_labels").tolist()) == [1, 2, 2]
-    upstream = Summary().upstream
-    key = {"segment_id": 20, "mark_id": 1}
-    assert sorted(r["session_id"] for r in upstream[Session, key].to_dicts()) == [2]
-    assert sorted(r["label_id"] for r in upstream[Session.Label, key].to_dicts()) == [200]
-    assert sorted(r["tag"] for r in upstream[Session.Tag, key].to_dicts()) == ["c"]
 
     # deletes remove what the previews count: from a part, from the master, and with "ignore"
     tables.append(Summary)

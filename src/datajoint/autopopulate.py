@@ -84,6 +84,15 @@ def _query_parameter(value, adapter):
     return value
 
 
+class _KeyVanished(Exception):
+    """
+    A row that the key of a ``make()`` call references through its primary key is gone.
+
+    Another session deleted it after the key was reserved, so the key has left
+    the key source. ``populate()`` skips the key and records no error.
+    """
+
+
 class AutoPopulate:
     """
     Mixin class that adds automated population to Table classes.
@@ -98,10 +107,6 @@ class AutoPopulate:
         Query yielding keys to be populated. Default is join of FK parents.
     jobs : Job
         Job table (``~~table_name``) for distributed processing.
-    upstream : Diagram
-        The tables upstream of this table and of its parts (property), each
-        without restriction, with keyed reads from the upward expansion of the
-        rows a key names. See the property docstring for details.
 
     Notes
     -----
@@ -111,102 +116,15 @@ class AutoPopulate:
     _key_source = None
     _allow_insert = False
     _jobs = None
-    _upstream = None  # the upstream cone, built on first use of self.upstream
 
     @property
     def upstream(self):
-        """
-        The tables upstream of this table and of its parts, for ``make()`` to read from.
-
-        The cone holds every table upstream of this table or of any of its parts
-        through any foreign key, primary or secondary, followed transitively,
-        together with the whole group (master and parts) of every master in it
-        and what is upstream of those. This table and its parts are not in it.
-        The cone does not depend on a key, so ``self.upstream`` works inside and
-        outside ``make()``, in every phase of a tripartite ``make()``.
-
-        ``self.upstream[X, key]`` returns ``X`` restricted to its rows among
-        those that the rows ``key`` names depend on. ``key`` names rows through
-        the foreign keys of this table and of its parts, primary or secondary:
-        each foreign key whose attributes ``key`` gives, with values other than
-        None, names the row it references, and the read is the upward expansion
-        from those rows::
-
-            self.upstream[X, key] == (
-                dj.Diagram.expand(P1 & k1, "up") + dj.Diagram.expand(P2 & k2, "up") + ...
-            )[X]
-
-        where ``Pi`` is a referenced table and ``ki`` is ``key`` mapped onto
-        ``Pi`` through that foreign key, renamed attributes included. ``key`` is
-        a dict, typically the ``make()`` key, optionally extended with values of
-        this table's secondary foreign-key attributes or of a part's attributes.
-        A foreign key that ``key`` does not give in full is left out.
-
-        A plain ``Animal & key`` matches on shared attribute names only: when
-        ``key`` holds the session alone and the session references its animal
-        through a secondary attribute, it returns every animal.
-        ``self.upstream[Animal, key]`` returns the session's animal.
-
-        Two foreign keys to the same table, such as ``pre_session`` and
-        ``post_session`` both referencing ``Session``, give the union of both
-        rows when ``key`` holds both. To read one, pass a key with only the
-        attributes of that reference, as in
-        ``self.upstream[Session, {"pre_session": key["pre_session"]}]``.
-
-        The same happens whenever two references that ``key`` gives reach one
-        table by routes that do not carry the same attribute values: two
-        references to that table; a renamed reference to a table that another
-        reference also reaches, as with ``-> Session`` beside
-        ``-> Subject.proj(control_id="subject_id")``, where the read of
-        ``Subject`` holds the session's subject and the control; and a direct
-        reference beside a route through a secondary reference, as with
-        ``-> Rig`` beside ``-> Session`` when the session references its own
-        rig and ``key`` holds the chosen ``rig_id``. Every row of such a read
-        is in the row's lineage, and a key narrowed to the attributes of one
-        reference reads that one: ``{"control_id": key["control_id"]}`` for the
-        control, ``{"rig_id": key["rig_id"]}`` for the chosen rig. Routes that
-        carry the same attribute values through primary keys, such as a
-        diamond, reach the same rows. When a table above this one references a
-        table twice, no narrowed key separates the two references: restrict
-        the result by a value already read.
-
-        ``X`` is a table class, a table without restriction, or the name of an
-        attribute, which stands for the one table of the cone that declares it
-        itself rather than through a foreign key.
-
-        The key is required. Through DataJoint 2.3, ``self.upstream[X]`` returned
-        the rows of the current ``make()`` key; it now raises.
-
-        The result is a query expression, evaluated lazily: every fetch method
-        and query operator works on it, and an empty result raises nothing.
-
-        Raises
-        ------
-        DataJointError
-            Without a key; for this table and its parts, which ``make()`` writes; for a table
-            outside the cone; for a key that gives no foreign key of this table
-            or of its parts in full; and for a table that no foreign key the key
-            gives leads to.
-
-        Examples
-        --------
-        ::
-
-            # Comparison's primary key: -> Session.proj(pre_session="session_id"),
-            #                          -> Session.proj(post_session="session_id")
-            def make(self, key):
-                both = self.upstream[Session, key].to_dicts()  # the two sessions
-                pre = {"pre_session": key["pre_session"]}
-                date = self.upstream[Session, pre].fetch1("session_date")
-                species = self.upstream[Animal, pre].fetch1("species")  # through Session's reference
-                rig = self.upstream["rig_name", pre].fetch1("rig_name")  # the table that declares rig_name
-                self.insert1({**key, "summary": summarize(both, date, species, rig)})
-        """
-        if self._upstream is None:
-            from .upstream import Upstream
-
-            self._upstream = Upstream(self)
-        return self._upstream
+        """Removed in 2.4: reading it raises, with the two forms that replace it."""
+        raise DataJointError(
+            "self.upstream is removed in DataJoint 2.4. Read a table that has the key's attributes with `X & key`. "
+            "Read a table above it, through foreign keys whose attributes the key does not hold, "
+            "with `(X & key).trace()[Y]`."
+        )
 
     class _JobsDescriptor:
         """Descriptor allowing jobs access on both class and instance."""
@@ -807,7 +725,6 @@ class AutoPopulate:
         # here -- the fan-out ingestion pattern -- record the ingesting table and
         # key, which is what makes such a row traceable without one.
         from .jobs import _get_job_version
-        from .upstream import KeyVanished
 
         prov_token = provenance.set_ingesting(self.full_table_name, key, _get_job_version(self.connection._config))
 
@@ -824,7 +741,7 @@ class AutoPopulate:
                 self.connection.start_transaction()
                 vanished = self._vanished_parent(key)
                 if vanished is not None:
-                    raise KeyVanished(vanished)
+                    raise _KeyVanished(vanished)
                 gen = make(dict(key), **(make_kwargs or {}))  # restart make
                 fetched_data = next(gen)
                 if (
@@ -833,7 +750,7 @@ class AutoPopulate:
                     raise DataJointError("Referential integrity failed! The `make_fetch` data has changed")
                 gen.send(computed_result)  # insert
 
-        except KeyVanished as error:
+        except _KeyVanished as error:
             # Another session deleted a row the key references after the key was
             # reserved: the key has left the key source. Skip it and record no
             # error; jobs.refresh() removes the reservation as a stale job.
