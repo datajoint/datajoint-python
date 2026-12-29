@@ -470,7 +470,8 @@ def test_upstream_reads_the_key_rows_of_an_ancestor(prefix, connection_test):
         """
 
         def make(self, key):
-            assert len(self.upstream[Subject]) == 2  # without a key: the whole table
+            with pytest.raises(DataJointError, match=r"self\.upstream\[Subject\] needs a key: write self.upstream"):
+                self.upstream[Subject]  # through 2.3 it returned the rows of the current key
             name = self.upstream[Subject, key].fetch1("name")
             self.insert1({**key, "greeting": f"Hello, {name}!"})
 
@@ -480,7 +481,7 @@ def test_upstream_reads_the_key_rows_of_an_ancestor(prefix, connection_test):
 
 
 def test_upstream_rejects_non_ancestor(prefix, connection_test):
-    """self.upstream[T] for a table outside the upstream cone raises."""
+    """self.upstream[T, key] for a table outside the upstream cone raises."""
     schema = dj.Schema(f"{prefix}_upstream_non_ancestor", connection=connection_test)
 
     @schema
@@ -510,7 +511,7 @@ def test_upstream_rejects_non_ancestor(prefix, connection_test):
 
     for form in (Unrelated, Unrelated.full_table_name):
         with pytest.raises(DataJointError, match="not upstream"):
-            Bad().upstream[form]
+            Bad().upstream[form, {"subject_id": 1}]
 
 
 def test_upstream_outside_make_is_built_once(prefix, connection_test):
@@ -539,7 +540,6 @@ def test_upstream_outside_make_is_built_once(prefix, connection_test):
             self.insert1({**key, "val": len(self.upstream[Source, key])})
 
     derived = Derived()
-    assert len(derived.upstream[Source]) == 2
     assert derived.upstream[Source, {"source_id": 2}].fetch1("source_id") == 2
     assert derived.upstream is derived.upstream
     derived.populate()

@@ -300,8 +300,6 @@ class AutoPopulate:
         The cone does not depend on a key, so ``self.upstream`` works inside and
         outside ``make()``, in every phase of a tripartite ``make()``.
 
-        ``self.upstream[X]`` returns the table ``X`` without restriction.
-
         ``self.upstream[X, key]`` returns ``X`` restricted to its rows among
         those that the rows ``key`` names depend on. ``key`` names rows through
         the foreign keys of this table and of its parts, primary or secondary:
@@ -351,14 +349,16 @@ class AutoPopulate:
         attribute, which stands for the one table of the cone that declares it
         itself rather than through a foreign key.
 
-        Every form returns a query expression, evaluated lazily: every fetch
-        method and query operator works on it, and an empty result raises
-        nothing.
+        The key is required. Through DataJoint 2.3, ``self.upstream[X]`` returned
+        the rows of the current ``make()`` key; it now raises.
+
+        The result is a query expression, evaluated lazily: every fetch method
+        and query operator works on it, and an empty result raises nothing.
 
         Raises
         ------
         DataJointError
-            For this table and its parts, which ``make()`` writes; for a table
+            Without a key; for this table and its parts, which ``make()`` writes; for a table
             outside the cone; for a key that gives no foreign key of this table
             or of its parts in full; and for a table that no foreign key the key
             gives leads to.

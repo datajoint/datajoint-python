@@ -7,7 +7,6 @@ transitively, together with the whole group (master and parts) of every master
 in it and what is upstream of those: the tables of the upward expansion from
 ``T``'s group, without ``T`` and its parts.
 
-``self.upstream[X]`` is the table ``X`` of the cone, without restriction.
 ``self.upstream[X, key]`` is ``X`` restricted to its rows in the upward
 expansion from the rows that ``key`` names through the foreign keys of ``T`` and
 of its parts::
@@ -19,6 +18,9 @@ of its parts::
 where ``P1, P2, ...`` are the tables those foreign keys reference and ``ki`` is
 ``key`` mapped onto ``Pi`` through the foreign key's attributes. A foreign key
 for which ``key`` lacks a value, or gives None, contributes nothing.
+
+The key is required. Through DataJoint 2.3, ``self.upstream[X]`` returned the
+rows of the current ``make()`` key; it now raises.
 """
 
 from __future__ import annotations
@@ -55,12 +57,11 @@ class Upstream(Diagram):
     The cone does not depend on any key, so ``self.upstream`` works inside and
     outside ``make()`` alike.
 
-    ``self.upstream[X]`` returns ``X`` without restriction.
     ``self.upstream[X, key]`` returns ``X`` restricted to its rows in the upward
     expansion from the rows that ``key`` names through the foreign keys of the
     table and of its parts. ``X`` is a table class, a table without
     restriction, or the name of an attribute, which stands for the one table of
-    the cone that declares it.
+    the cone that declares it. The key is required: ``self.upstream[X]`` raises.
     """
 
     def __init__(self, table) -> None:
@@ -107,7 +108,7 @@ class Upstream(Diagram):
             if isinstance(item, Table) and (item.restriction or item._top is not None):
                 raise DataJointError(
                     "self.upstream takes a table without restrictions: restrict what it returns instead, "
-                    "as in self.upstream[X] & condition."
+                    "as in self.upstream[X, key] & condition."
                 )
             name, table = self._resolve_table(item, self._connection.dependencies.nodes())
         if name in self._own:
@@ -165,11 +166,11 @@ class Upstream(Diagram):
 
     def __getitem__(self, item):
         """
-        Return a table of the cone, or its rows in the upward expansion from the rows a key names.
+        Return the rows of a table of the cone in the upward expansion from the rows a key names.
 
         Parameters
         ----------
-        item : X or (X, key)
+        item : (X, key)
             ``X`` is a table class, a table without restriction, or an
             attribute name, which stands for the one table of the cone that
             declares that attribute itself. ``key`` is a dict, such as the
@@ -179,7 +180,7 @@ class Upstream(Diagram):
         Returns
         -------
         QueryExpression
-            ``X`` without restriction, or restricted to its rows in
+            ``X`` restricted to its rows in
             ``(dj.Diagram.expand(P1 & k1, "up") + dj.Diagram.expand(P2 & k2, "up") + ...)``,
             where ``Pi`` is a table that the table or one of its parts references
             and ``ki`` is ``key`` mapped onto ``Pi`` through that foreign key. A
@@ -190,14 +191,19 @@ class Upstream(Diagram):
         Raises
         ------
         DataJointError
-            For the table and its parts, for a table outside the cone, for a key
-            that gives no foreign key of the table or its parts in full, and for
+            Without a key, for the table and its parts, for a table outside the
+            cone, for a key that gives no foreign key of the table or its parts in full, and for
             a table that no foreign key the key gives leads to.
         """
         if not isinstance(item, tuple):
-            return self._table(item)[1]
+            label = self._label(self._table(item)[0])
+            raise DataJointError(
+                f"self.upstream[{label}] needs a key: write self.upstream[{label}, key]. Through DataJoint 2.3, "
+                f"self.upstream[{label}] returned only the rows of the current make() key. "
+                f"To read all rows of {label}, use the table itself."
+            )
         if len(item) != 2:
-            raise DataJointError("self.upstream takes a table X, self.upstream[X], or X and a key, self.upstream[X, key].")
+            raise DataJointError("self.upstream takes a table X and a key: self.upstream[X, key].")
         return self._read(*item)
 
     def _read(self, item, key):
