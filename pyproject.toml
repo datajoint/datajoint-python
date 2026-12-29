@@ -9,11 +9,6 @@ dependencies = [
   # numpy 1.23.2 is the first release with Python 3.11 wheels, and pandas
   # 2.2.2 requires it on 3.11.
   "numpy>=1.23.2",
-  # pymysql 1.0 adds the ssl_disabled connection option; 1.1.1 fixes
-  # CVE-2024-36039. Without TLS (use_tls=False), MySQL 8 logins with
-  # caching_sha2_password or sha256_password need cryptography, which the rsa
-  # extra installs. 1.2.1 to 1.2.3 fail that login even with cryptography.
-  "pymysql[rsa]>=1.2.4",
   # deepdiff 6.4 adds DeepHash(ignore_iterable_order=...); 6.6 supports numpy 2.
   # CVE-2025-58367 and CVE-2026-33155 (fixed in 8.6.2) affect Delta and
   # pickle_load; datajoint uses only DeepHash.
@@ -113,6 +108,8 @@ test = [
   "ipython",
   "graphviz",
   "testcontainers[mysql,postgres]>=4.0",
+  "pymysql[rsa]>=1.2.4",
+  "psycopg2-binary>=2.9.5",
   "duckdb>=2.0.1",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",
@@ -122,11 +119,17 @@ test = [
 s3 = ["s3fs>=2024.5.0"]
 gcs = ["gcsfs>=2024.5.0"]
 azure = ["adlfs>=2026.2.0"]
+# Database drivers: install the extra for each backend in use.
 # psycopg2-binary 2.9.5 is the first release with Python 3.11 wheels.
 postgres = ["psycopg2-binary>=2.9.5"]
 # In-memory backend. duckdb 2.0 requires Python 3.11, as datajoint does; 2.0.1 is the
 # first release that reads a timestamptz without pytz.
 duckdb = ["duckdb>=2.0.1"]
+# pymysql 1.0 adds the ssl_disabled connection option; 1.1.1 fixes
+# CVE-2024-36039. Without TLS (use_tls=False), MySQL 8 logins with
+# caching_sha2_password or sha256_password need cryptography, which the rsa
+# extra installs. 1.2.1 to 1.2.3 fail that login even with cryptography.
+mysql = ["pymysql[rsa]>=1.2.4"]
 polars = ["polars>=0.20.0"]
 arrow = ["pyarrow>=14.0.0"]
 viz = ["matplotlib", "ipython"]
@@ -140,6 +143,7 @@ test = [
   "ipython",
   "s3fs>=2024.5.0",
   "testcontainers[mysql,postgres]>=4.0",
+  "pymysql[rsa]>=1.2.4",
   "psycopg2-binary>=2.9.5",
   "duckdb>=2.0.1",
   "polars>=0.20.0",
@@ -152,6 +156,8 @@ dev = [
   # including test
   "pytest",
   "pytest-cov",
+  "pymysql[rsa]>=1.2.4",
+  "psycopg2-binary>=2.9.5",
   "hypothesis>=6.0",
   "polars>=0.20.0",
   "pyarrow>=14.0.0",

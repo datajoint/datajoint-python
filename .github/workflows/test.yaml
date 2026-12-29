@@ -184,8 +184,9 @@ jobs:
         run: python -m pytest tests -m "duckdb and not requires_s3" -v
 
   # Minimum versions: run the full suite on the oldest supported Python with
-  # every runtime dependency, plus the arrow, polars, s3 and duckdb extras, at the
-  # minimum pyproject.toml declares, so those minimums stay true.
+  # every runtime dependency ([project].dependencies and the mysql and postgres
+  # extras), plus the arrow, polars, s3 and duckdb extras, at the minimum
+  # pyproject.toml declares, so those minimums stay true.
   # minimum_requirements.py also fails the job when a runtime dependency
   # declares no minimum. Uses pip, not pixi, because pixi resolves the newest
   # versions from the lock file.
@@ -215,7 +216,7 @@ jobs:
           # installs s3fs, which the S3 store tests run on; pin it at its
           # minimum, which pins fsspec at the same release. It installs duckdb
           # too, which the in-memory backend tests run on.
-          python .github/scripts/minimum_requirements.py --python 3.11 --extra arrow --extra polars --extra s3 --extra duckdb > "$RUNNER_TEMP/minimum.txt"
+          python .github/scripts/minimum_requirements.py --python 3.11 --extra mysql --extra postgres --extra arrow --extra polars --extra s3 --extra duckdb > "$RUNNER_TEMP/minimum.txt"
           cat "$RUNNER_TEMP/minimum.txt"
 
       - name: Install package with test extras

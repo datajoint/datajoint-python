@@ -10,7 +10,7 @@ Every applicable dependency must declare a minimum (>=, ==, or ~=). A
 dependency without one is an error: GitHub's dependency graph omits it, and
 its oldest release is untested.
 
-Usage: python minimum_requirements.py [pyproject.toml] [--python 3.11] [--extra arrow ...]
+Usage: python minimum_requirements.py [pyproject.toml] [--python 3.11] [--extra mysql ...]
 """
 
 import argparse
