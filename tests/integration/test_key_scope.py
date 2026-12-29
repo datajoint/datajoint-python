@@ -13,6 +13,7 @@ import pytest
 import datajoint as dj
 
 HINT = "such as key_scope = Session & \"quality = 'good'\""
+RENAME_HINT = "if the foreign key renames an attribute, rename it in the scope too, with .proj(new='old')"
 
 
 @pytest.fixture
@@ -90,6 +91,7 @@ SCOPES = {
     "not query": (lambda S, M, R: dj.Not(S & "quality = 'good'"), {1, 3}),
     "and": (lambda S, M, R: dj.AndList([R, S & "quality = 'good'", "session_id < 3"]), {0}),
     "not and": (lambda S, M, R: dj.Not(dj.AndList([R, {"session_id": 0}])), {1, 2, 3}),
+    "dict values": (lambda S, M, R: {1: {"session_id": 0}, 2: {"session_id": 3}}.values(), {0, 3}),
     "list": (lambda S, M, R: [{"session_id": 0}, {"session_id": 3}], {0, 3}),
     "none": (lambda S, M, R: None, {0, 1, 2, 3}),
 }
@@ -206,8 +208,9 @@ def test_scope_with_renamed_key(schema, parents):
         dj.Not({"quality": "good"}),
         dj.AndList(["session_id = 0", {"quality": "good"}]),
         [{"session_id": 0}, {"quality": "good"}],
+        {1: {"quality": "good"}}.values(),
     ],
-    ids=["mapping", "partly in the key", "not", "and", "list"],
+    ids=["mapping", "partly in the key", "not", "and", "list", "dict values"],
 )
 def test_mapping_on_missing_attribute_raises(schema, parents, scope):
     """A mapping in a scope does not ignore an attribute that is missing from the key source."""
@@ -221,6 +224,46 @@ def test_mapping_on_missing_attribute_raises(schema, parents, scope):
 
     # restriction elsewhere still ignores the missing attribute
     assert len(Session.proj() & {"quality": "good"}) == 4
+
+
+@pytest.mark.parametrize("as_property", [False, True], ids=["attribute", "property"])
+@pytest.mark.parametrize("wrap", [lambda scope: scope, dj.Not, lambda scope: [scope]], ids=["bare", "not", "in a list"])
+def test_iterator_scope_raises(schema, parents, wrap, as_property):
+    """An iterator can be read only once, but the scope is read for every key source."""
+
+    def scope():
+        return wrap({"session_id": i} for i in (0, 3))
+
+    Result = declare(schema, parents, key_scope=property(lambda self: scope()) if as_property else scope())
+    for _ in range(2):
+        with pytest.raises(dj.DataJointError, match="cannot contain a generator.*Use a list"):
+            Result.populate()
+    assert len(Result()) == 0
+
+
+def test_mapping_on_renamed_attribute_raises(schema, parents):
+    """The error for a renamed key says to rename the scope, and doing so selects the keys."""
+    Session, _, _ = parents
+
+    @schema
+    class Renamed(dj.Computed):
+        definition = """
+        -> Session.proj(source_id="session_id")
+        """
+
+        key_scope = {"session_id": 0}
+
+        def make(self, key):
+            self.insert1(key)
+
+    with pytest.raises(dj.DataJointError, match="names `session_id`.*key attributes: source_id") as error:
+        Renamed.populate()
+    assert HINT in str(error.value)
+    assert RENAME_HINT in str(error.value)
+
+    Renamed.key_scope = (Session & "quality = 'good'").proj(source_id="session_id")
+    Renamed.populate()
+    assert Renamed.keys(order_by="source_id") == [{"source_id": 0}, {"source_id": 2}]
 
 
 def test_string_on_missing_attribute_raises(schema, parents):
@@ -271,6 +314,7 @@ def test_overridden_key_source_warns_once(schema, parents, first_use):
     assert message.startswith("Result overrides `key_source`")
     assert "will become an error in a later release" in message
     assert HINT in message
+    assert RENAME_HINT in message
     assert "primary key" not in message  # the key is unchanged
 
     def use_again():
@@ -301,6 +345,48 @@ def test_override_that_changes_the_key(schema, parents):
 
     (warning,) = override_warnings(progress)
     assert "it lacks `method_id`, `session_id` and adds `other_id`." in str(warning.message)
+
+
+def test_override_without_default_key_source(schema, parents):
+    """A primary key that references no table: the warning advises a redesign, not key_scope."""
+    Session, _, _ = parents
+    config = schema.connection._config
+
+    with config.override(jobs__allow_new_pk_fields_in_computed_tables=True):
+
+        @schema
+        class Native(dj.Computed):
+            definition = """
+            native_id : int32
+            ---
+            -> Session
+            """
+
+            key_source = Session
+
+            def make(self, key):
+                self.insert1(dict(key, native_id=key["session_id"]))
+
+        (warning,) = override_warnings(Native.progress)
+
+    message = str(warning.message)
+    assert "the primary key of Native references no table. Redesign the table" in message
+    assert "Declare `key_scope`" not in message
+    assert "default key source" not in message
+
+
+@pytest.mark.parametrize("assigned", ["key_scope", "key_source"])
+def test_scope_and_override_assigned_later_raise(schema, parents, assigned):
+    """A scope or an override assigned after the class is defined does not ignore the other."""
+    Session, Method, _ = parents
+    attributes = dict(key_scope="session_id < 2", key_source=property(lambda self: Session * Method))
+    later = attributes.pop(assigned)
+    Result = declare(schema, parents, **attributes)
+    setattr(Result, assigned, later)
+    for use in (Result.progress, Result.populate, Result.jobs.refresh, lambda: Result.populate(reserve_jobs=True)):
+        with pytest.raises(dj.DataJointError, match="Result defines both `key_scope` and `key_source`"):
+            use()
+    assert len(Result()) == 0
 
 
 def test_override_that_calls_the_default(schema, parents):

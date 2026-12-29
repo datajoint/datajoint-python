@@ -39,7 +39,10 @@ _MP_START_METHOD = "fork" if "fork" in mp.get_all_start_methods() else None
 
 
 # Shown in messages. Single quotes: PostgreSQL reads "good" in double quotes as a column name.
-_KEY_SCOPE_EXAMPLE = "key_scope = Session & \"quality = 'good'\""
+_KEY_SCOPE_HINT = (
+    "such as key_scope = Session & \"quality = 'good'\". The scope matches the key source by attribute name: "
+    "if the foreign key renames an attribute, rename it in the scope too, with .proj(new='old')."
+)
 
 
 # --- helper functions for multiprocessing --
@@ -90,8 +93,9 @@ def _mapping_attributes(condition: Any) -> set[str]:
     """
     Names of the attributes that the mappings in a restriction refer to.
 
-    Looks inside ``dj.Not``, ``dj.AndList``, and lists of conditions. Strings and
-    query expressions contribute no names: restriction checks strings itself.
+    Looks inside ``dj.Not`` and every collection of conditions that restriction
+    accepts. Strings and query expressions contribute no names: restriction checks
+    strings itself.
 
     Parameters
     ----------
@@ -102,6 +106,11 @@ def _mapping_attributes(condition: Any) -> set[str]:
     -------
     set[str]
         Attribute names, without JSON paths.
+
+    Raises
+    ------
+    DataJointError
+        If the condition is or contains an iterator, such as a generator.
     """
     if isinstance(condition, Not):
         return _mapping_attributes(condition.restriction)
@@ -111,9 +120,18 @@ def _mapping_attributes(condition: Any) -> set[str]:
         return set(condition.dtype.names or ())
     if isinstance(condition, pandas.DataFrame):
         return {name for name in (*condition.columns, *condition.index.names) if name is not None}
-    if isinstance(condition, (list, tuple, set, frozenset, numpy.ndarray)):
-        return set().union(*map(_mapping_attributes, condition))
-    return set()
+    if isinstance(condition, (str, QueryExpression)) or inspect.isclass(condition):
+        return set()
+    try:
+        items = iter(condition)
+    except TypeError:
+        return set()  # not a collection
+    if items is condition:
+        raise DataJointError(
+            f"A key_scope cannot contain a {type(condition).__name__}: it can be read only once, "
+            "but the scope is read each time the key source is built. Use a list instead."
+        )
+    return set().union(*map(_mapping_attributes, items))
 
 
 class AutoPopulate:
@@ -201,6 +219,11 @@ class AutoPopulate:
             If both are defined, in the class itself or in its bases.
         """
         super().__init_subclass__(**kwargs)
+        cls._check_scope_or_override()
+
+    @classmethod
+    def _check_scope_or_override(cls) -> None:
+        """Raise an error if the class has both ``key_scope`` and an overridden ``key_source``."""
         if cls._overrides_key_source() and inspect.getattr_static(cls, "key_scope") is not None:
             raise DataJointError(
                 f"{cls.__name__} defines both `key_scope` and `key_source`. "
@@ -351,8 +374,9 @@ class AutoPopulate:
         Raises
         ------
         DataJointError
-            If the primary key references no tables, or if a mapping in
-            ``key_scope`` names an attribute that is not in the key.
+            If the primary key references no tables, if a mapping in ``key_scope``
+            names an attribute that is not in the key, or if ``key_scope`` contains
+            an iterator, such as a generator.
 
         Notes
         -----
@@ -370,8 +394,7 @@ class AutoPopulate:
             raise DataJointError(
                 f"The key_scope of {type(self).__name__} names {', '.join(f'`{name}`' for name in missing)}, "
                 f"not found in the key source, which has only the key attributes: {', '.join(key_source.heading.names)}. "
-                "To select keys by another attribute, use a restricted table as the scope, "
-                f"such as {_KEY_SCOPE_EXAMPLE}."
+                "To select keys by another attribute, use a restricted table as the scope, " + _KEY_SCOPE_HINT
             )
         return key_source & scope
 
@@ -466,7 +489,15 @@ class AutoPopulate:
 
         An overridden ``key_source`` is checked to be a query, and the first use of the
         class gives a ``DeprecationWarning``.
+
+        Raises
+        ------
+        DataJointError
+            If the class has both ``key_scope`` and an overridden ``key_source``, or if
+            the override is not a query.
         """
+        # Checked when the class is defined, and again here: either one may be assigned later.
+        self._check_scope_or_override()
         key_source = self.key_source
 
         # key_source is a QueryExpression subclass -- trigger instantiation
@@ -485,26 +516,30 @@ class AutoPopulate:
 
     def _warn_key_source_override(self, key_source: QueryExpression) -> None:
         """Warn that the class overrides ``key_source``, naming any change to the key."""
-        message = (
-            f"{type(self).__name__} overrides `key_source`. This is deprecated and will become an error in a later "
-            "release. Declare `key_scope` instead: a restriction applied to the default key source, "
-            f"such as {_KEY_SCOPE_EXAMPLE}."
-        )
-        # The key of the default key source, also for a table whose primary key has no
-        # foreign keys: that table has no default key source, and its key here is empty.
+        name = type(self).__name__
+        message = f"{name} overrides `key_source`. This is deprecated and will become an error in a later release. "
         parents = self.parents(primary=True, foreign_key_info=True)
-        default_key = {attr for _, props in parents for attr in props["attr_map"]}
-        override_key = set(key_source.primary_key)
-        changes = [
-            f"{verb} {', '.join(f'`{name}`' for name in sorted(names))}"
-            for verb, names in (("lacks", default_key - override_key), ("adds", override_key - default_key))
-            if names
-        ]
-        if changes:
+        if not parents:
+            # No default key source, so nothing for a key_scope to restrict
             message += (
-                f" The primary key of this override differs from that of the default key source: "
-                f"it {' and '.join(changes)}. A `key_scope` never changes the key."
+                f"A `key_scope` cannot replace this override, because the primary key of {name} references no table. "
+                "Redesign the table: form its primary key from foreign keys, "
+                "and store multiple rows computed for one key in a part table."
             )
+        else:
+            message += f"Declare `key_scope` instead: a restriction applied to the default key source, {_KEY_SCOPE_HINT}"
+            default_key = {attr for _, props in parents for attr in props["attr_map"]}
+            override_key = set(key_source.primary_key)
+            changes = [
+                f"{verb} {', '.join(f'`{attr}`' for attr in sorted(attrs))}"
+                for verb, attrs in (("lacks", default_key - override_key), ("adds", override_key - default_key))
+                if attrs
+            ]
+            if changes:
+                message += (
+                    " The primary key of this override differs from that of the default key source: "
+                    f"it {' and '.join(changes)}. A `key_scope` never changes the key."
+                )
         # Attribute the warning to the first caller outside the library: by default,
         # Python shows a DeprecationWarning only if it comes from the user's own script.
         stacklevel = 1

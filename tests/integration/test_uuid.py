@@ -71,6 +71,6 @@ def test_uuid_dependencies(schema_uuid, monkeypatch):
     # Item keeps an overridden key_source: a table class, not instantiated.
     # Other tests populate Item too, and the warning is given once per class.
     monkeypatch.setattr(Item, "_key_source_override_warned", False)
-    with pytest.warns(DeprecationWarning, match="Item overrides `key_source`.*it adds `topic_id`"):
+    with pytest.warns(DeprecationWarning, match="Item overrides `key_source`.*primary key of Item references no table"):
         Item.populate()
     assert Item().progress() == (0, len(Topic()))
