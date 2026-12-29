@@ -436,7 +436,7 @@ class Job(Table):
         result = {"added": 0, "removed": 0, "orphaned": 0, "re_pended": 0}
 
         # 1. Add new jobs
-        key_source = self._target.key_source
+        key_source = self._target._checked_key_source()
         if restrictions:
             key_source = key_source & AndList(restrictions)
         # Restrict the jobs table by primary key only: a secondary attribute of a custom
@@ -541,7 +541,7 @@ class Job(Table):
             ``SELECT pk FROM (SELECT DISTINCT pk FROM (key_source))``, for any kind
             of key_source expression.
         """
-        distinct_keys = self._target.key_source.proj().make_subquery()
+        distinct_keys = self._target._checked_key_source().proj().make_subquery()
         distinct_keys._distinct = True
         return distinct_keys.make_subquery()
 
