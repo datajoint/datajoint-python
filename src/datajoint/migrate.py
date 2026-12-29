@@ -755,7 +755,7 @@ def add_job_metadata_columns(target, dry_run: bool = True) -> dict:
 
         qualified = f"{adapter.quote_identifier(database)}.{adapter.quote_identifier(table_name)}"
         for col_name, column_sql, comment in columns_to_add:
-            statements = [f"ALTER TABLE {qualified} ADD COLUMN {column_sql}"]
+            statements = [f"ALTER TABLE {qualified} {adapter.add_column_clause(column_sql)}"]
             # PostgreSQL keeps comments out of the column definition, so without
             # this the retrofitted column reads back with no original_type.
             comment_ddl = adapter.column_comment_ddl(qualified, col_name, comment)

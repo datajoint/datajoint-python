@@ -26,6 +26,7 @@ import logging
 import re
 import uuid
 
+from . import foreign_key_catalog
 from .errors import DataJointError, IntegrityError
 from .expand import And, Keys, Passed, and_, compile_term
 from .utils import user_choice
@@ -135,20 +136,25 @@ class KeyLists:
         """Delete the rows of ``table`` that ``restriction`` selects; the number of rows deleted."""
         if restriction is False:
             return 0
+        if self.adapter.records_foreign_keys:
+            # The engine does not enforce these foreign keys; DataJoint checks them
+            for violation, head, tail in foreign_key_catalog.referring_rows(self.connection, table):
+                if any(cursor.fetchone() for cursor in self._statements(head, restriction, tail)):
+                    raise violation
         return sum(cursor.rowcount for cursor in self._statements(f"DELETE FROM {table}", restriction))
 
     def run(self, sql: str, args=()):
         """Run one statement."""
         return self.connection.query(sql, args=tuple(args))
 
-    def _statements(self, head: str, restriction):
-        """Run ``head`` restricted by ``restriction``, once for each batch of keys; yield each cursor."""
+    def _statements(self, head: str, restriction, tail: str = ""):
+        """Run ``head`` restricted by ``restriction``, then ``tail``, once for each batch of keys; yield each cursor."""
         if restriction is True:
-            yield self.run(head)
+            yield self.run(head + tail)
             return
         batched, rest = self._batched(restriction)
         if batched is None:
-            yield self.run(*self._bind(f"{head} WHERE {compile_term(restriction, self.adapter)}"))
+            yield self.run(*self._bind(f"{head} WHERE {compile_term(restriction, self.adapter)}{tail}"))
             return
         match = self._marker.fullmatch(compile_term(batched, self.adapter))
         assert match is not None, "a key list compiles to its marker"
@@ -163,7 +169,7 @@ class KeyLists:
         size = KEY_BATCH_SIZE
         for start in range(0, len(keys), size):
             batch = keys[start : start + size]
-            yield self.run(sql + self._in_list(targets, batch), args + [v for key in batch for v in key])
+            yield self.run(sql + self._in_list(targets, batch) + tail, args + [v for key in batch for v in key])
 
     def _batched(self, restriction):
         """
@@ -371,7 +377,8 @@ def run_delete(connection, build, transaction: bool, prompt: bool | None, expect
         # committed, and the connection may be out of step with it
         logger.warning(
             f"Committing the deletes failed or was interrupted ({error!r}); "
-            "the server may or may not have committed them. Closing the connection."
+            "the server may or may not have committed them. "
+            + ("Closing the connection." if connection.adapter.connects_to_server else "Rolling back.")
         )
         _discard_transaction(connection)
         raise

@@ -554,6 +554,7 @@ def test_tripartite_phases(schema_by_backend):
     assert len({uid for _, uid in seen}) == 1
 
 
+@pytest.mark.requires_server(reason="the test opens a second session on the same database")
 def test_tripartite_referenced_row_deleted_between_runs(schema_by_backend, db_creds_by_backend):
     """A row read in the first make_fetch and deleted before the second makes the job fail."""
     schema = schema_by_backend
@@ -619,6 +620,7 @@ def _other_session(db_creds_by_backend):
     )
 
 
+@pytest.mark.requires_server(reason="the test opens a second session on the same database")
 @pytest.mark.parametrize("reads_upstream", [True, False])
 def test_vanished_parent_skips_the_key(schema_by_backend, db_creds_by_backend, reads_upstream):
     """A key whose parent row another session deletes while make() runs is skipped, with no error job."""

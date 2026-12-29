@@ -175,13 +175,14 @@ def _render(seed, cfg, tmp_path):
 
 
 def test_render_is_independent_of_hash_seed(schema_name_by_backend, db_creds_by_backend, tmp_path):
-    host, port = db_creds_by_backend["host"].rsplit(":", 1)
+    # The in-memory backend ignores the server settings: each subprocess opens its own database
+    host, port = db_creds_by_backend.get("host", "localhost:0").rsplit(":", 1)
     cfg = dict(
         backend=db_creds_by_backend["backend"],
         host=host,
         port=int(port),
-        user=db_creds_by_backend["user"],
-        password=db_creds_by_backend["password"],
+        user=db_creds_by_backend.get("user", ""),
+        password=db_creds_by_backend.get("password", ""),
         schema=schema_name_by_backend,
     )
     reference, *others = (_render(seed, cfg, tmp_path) for seed in _SEEDS)

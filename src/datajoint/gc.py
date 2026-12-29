@@ -378,6 +378,11 @@ class GarbageCollector:
         connection = schemas[0].connection
         if any(s.connection is not connection for s in schemas[1:]):
             raise DataJointError("All schemas given to a garbage collector must share one connection.")
+        if not connection.adapter.connects_to_server:
+            raise DataJointError(
+                "Garbage collection does not run on an in-memory database: it would delete files that "
+                "schemas on a database server still reference."
+            )
         self.schemas = schemas
         self.connection = connection
         # An empty name (the bare ``@`` form) means the default store, as None does.

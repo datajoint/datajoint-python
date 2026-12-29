@@ -280,15 +280,14 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
     backend = db_creds_by_backend["backend"]
     test_id = str(int(time.time() * 1000))[-8:]
     schema_name = f"djtest_job_metadata_{backend}_{test_id}"[:64]
-    quoted = connection_by_backend.adapter.quote_identifier(schema_name)
     original_setting = dj.config.jobs.add_job_metadata
     dj.config.jobs.add_job_metadata = True
-    connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
+    connection_by_backend.query(connection_by_backend.adapter.drop_schema_sql(schema_name))
     schema = dj.Schema(schema_name, connection=connection_by_backend)
     yield schema
     dj.config.jobs.add_job_metadata = original_setting
     if connection_by_backend.is_connected:
-        connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
+        connection_by_backend.query(connection_by_backend.adapter.drop_schema_sql(schema_name))
 
 
 @pytest.fixture
@@ -333,6 +332,8 @@ def test_job_start_time_uses_server_clock(schema_by_backend, host_time_zone):
             self.insert1(dict(key, result=1.0))
 
     connection = schema_by_backend.connection
+    if connection.adapter.backend == "duckdb":
+        pytest.skip("The in-memory database has no server clock: its clock is this process's local clock")
     tolerance = datetime.timedelta(seconds=1)
 
     def server_now():

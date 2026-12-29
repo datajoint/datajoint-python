@@ -144,7 +144,7 @@ For `DJ_USE_EXTERNAL_CONTAINERS=1`:
 Use **NumPy-style** docstrings for all public APIs:
 
 ```python
-def insert(self, rows, *, replace=False):
+def insert(self, rows, *, skip_duplicates=False):
     """
     Insert rows into the table.
 
@@ -152,8 +152,8 @@ def insert(self, rows, *, replace=False):
     ----------
     rows : iterable
         Rows to insert. Each row can be a dict, numpy record, or sequence.
-    replace : bool, optional
-        If True, replace existing rows with matching keys. Default is False.
+    skip_duplicates : bool, optional
+        If True, skip rows whose keys are already present. Default is False.
 
     Returns
     -------
@@ -162,7 +162,7 @@ def insert(self, rows, *, replace=False):
     Raises
     ------
     DuplicateError
-        When inserting a duplicate key without ``replace=True``.
+        When inserting a duplicate key without ``skip_duplicates=True``.
 
     Examples
     --------

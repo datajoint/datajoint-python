@@ -1,5 +1,5 @@
 """
-schema.rebuild_lineage() on MySQL and PostgreSQL (#1641).
+schema.rebuild_lineage() on MySQL, PostgreSQL and DuckDB (#1641).
 
 The rebuild reads primary and foreign keys through the backend adapter, derives every
 lineage entry before it writes, and replaces the old entries in one transaction.
@@ -144,7 +144,7 @@ def test_failed_write_rolls_back(connection_by_backend, two_schemas, monkeypatch
 
 
 def test_migrate_rebuild_lineage(connection_by_backend, two_schemas):
-    """dj.migrate.rebuild_lineage previews, then writes, on both backends."""
+    """dj.migrate.rebuild_lineage previews, then writes, on every backend."""
     up, down, _ = two_schemas
     declared = down.lineage
     connection_by_backend.query(f"DELETE FROM {_lineage_table(connection_by_backend, down.database)}")
@@ -183,6 +183,7 @@ def _rename_schema(connection, old, new):
         connection.query(f"ALTER SCHEMA {adapter.quote_identifier(old)} RENAME TO {adapter.quote_identifier(new)}")
 
 
+@pytest.mark.requires_server(reason="DuckDB cannot rename a schema, and an in-memory database has no prefixed schemas")
 def test_migration_from_prefixed_schema_names(db_creds_by_backend, connection_by_backend, prefix):
     """
     Moving schemas to plain names: the lineage strings still name the old schemas until

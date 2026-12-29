@@ -12,6 +12,8 @@ import datajoint as dj
 from datajoint.adapters import postgres
 from datajoint.errors import DataJointError
 
+pytestmark = pytest.mark.requires_server(reason="TLS options apply to a server connection")
+
 
 def _connect(creds, use_tls):
     return dj.Connection(creds["host"], creds["user"], creds["password"], use_tls=use_tls, backend=creds["backend"])

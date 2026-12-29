@@ -559,6 +559,7 @@ def _metadata_paths(query, *attrs):
     return paths
 
 
+@pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
 class TestCustomCodecChains:
     """#1700: the objects of custom codecs that store through ``<hash@>``
     (directly or through ``<blob@>``) or through ``<npy@>`` are referenced, so
@@ -1156,6 +1157,7 @@ class TestScanErrorGuard:
         assert any("could not size" in e for e in stats["scan_errors"])
 
 
+@pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
 class TestReferenceScanErrorGuard:
     """#1478: a table or attribute whose references cannot be read leaves the
     reference set partial, so files referenced only from it look orphaned.
