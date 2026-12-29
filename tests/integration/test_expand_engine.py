@@ -55,7 +55,7 @@ def _expected(schema, rows, nodes):
 )
 @given(data=st.data())
 def test_engine_agrees_with_the_model(connection_by_backend, db_creds_by_backend, data):
-    drawn = data.draw(schemas(max_tables=4))
+    drawn = data.draw(schemas(max_tables=4, declarable=True))
     schema = drawn.schema
     # "enforce" and "ignore" follow foreign keys alone, whatever master rows a part row names
     consistent = data.draw(st.booleans())
