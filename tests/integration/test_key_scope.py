@@ -228,6 +228,144 @@ def test_other_query_scopes_match_a_plain_restriction(schema, parents, scope):
     assert rows(Result().key_source) == rows(general)
 
 
+def test_top_as_a_scope(schema, parents):
+    """A bare ``dj.Top`` limits the keys; it cannot be one of several conditions."""
+    Result = declare(schema, parents, key_scope=dj.Top(3, "KEY DESC"))
+    general = Result()._default_key_source() & dj.Top(3, "KEY DESC")
+    assert rows(Result().key_source) == rows(general)
+    assert len(rows(general)) == 3
+    assert Result.progress() == (3, 3)
+
+
+def test_scope_keeps_the_order_of_the_key(schema):
+    """A scope with the parent's key in another order does not reorder the key."""
+
+    @schema
+    class Session(dj.Manual):
+        definition = """
+        animal : int32
+        session_id : int32
+        """
+
+    @schema
+    class Analysis(dj.Computed):
+        definition = """
+        -> Session
+        """
+
+        key_scope = dj.U("session_id", "animal") & (Session & "animal = 0")
+
+    Session.insert([(0, 1), (1, 1)])
+    assert Analysis().key_source.primary_key == ["animal", "session_id"]
+    assert Analysis().key_source.to_dicts() == [dict(animal=0, session_id=1)]
+
+
+def test_scope_on_a_hidden_attribute(schema, parents, monkeypatch):
+    """A condition on a parent's hidden attribute works when another parent has the same one."""
+    Session, Method, _ = parents
+    monkeypatch.setattr(schema.connection._config.jobs, "add_job_metadata", True)
+
+    def make(self, key):
+        self.insert1(key)
+
+    @schema
+    class Filtered(dj.Computed):
+        definition = "-> Session"
+
+    @schema
+    class Design(dj.Computed):
+        definition = "-> Method"
+
+    Filtered.make = Design.make = make
+    Filtered.populate()
+    Design.populate()
+
+    @schema
+    class Fit(dj.Computed):
+        definition = """
+        -> Filtered
+        -> Design
+        """
+
+        key_scope = Filtered & "_job_start_time > '2020-01-01'" & "session_id < 3"
+
+    assert Fit.progress() == (6, 6)
+    assert Fit.jobs.refresh()["added"] == 6
+
+
+def test_scope_reads_its_own_parent(schema, db_creds_by_backend):
+    """A condition reads the column of the table that it restricts, not the other parent's."""
+    if db_creds_by_backend["backend"] != "mysql":
+        pytest.skip("only MySQL compares names without regard to case by default")
+
+    @schema
+    class Animal(dj.Manual):
+        definition = """
+        name : varchar(8)
+        """
+
+    @schema
+    class Weight(dj.Manual):
+        definition = """
+        -> Animal
+        """
+
+    @schema
+    class Diet(dj.Manual):
+        definition = """
+        -> Animal
+        """
+
+    @schema
+    class Growth(dj.Computed):
+        definition = """
+        -> Weight
+        -> Diet
+        """
+
+    Animal.insert1(["Ann"])
+    Weight.insert1(["Ann"])
+    Diet.insert1(["ANN"])
+    for name, count in (("ANN", 1), ("Ann", 0)):
+        Growth.key_scope = Diet & f"BINARY name = '{name}'"
+        assert len(Growth().key_source) == count
+
+
+@pytest.mark.parametrize("both_parents", [True, False])
+def test_scope_is_not_modified(schema, parents, both_parents):
+    """Restricting the key source leaves the scope as it was declared."""
+    Session, _, _ = parents
+    scope = (Session & "quality = 'good'").proj()
+    if both_parents:
+        Result = declare(schema, parents, key_scope=scope)
+    else:
+
+        @schema
+        class Result(dj.Computed):
+            definition = """
+            -> Session
+            """
+
+            key_scope = scope
+
+    sql, attributes = scope.make_sql(), set(scope.restriction_attributes)
+    Result.progress("session_id > 0")
+    Result.jobs.refresh("session_id > 0")
+    assert (scope.make_sql(), scope.restriction_attributes) == (sql, attributes)
+
+
+@pytest.mark.parametrize(
+    "scope", [lambda S, M, R: S & "quality = 'good'", lambda S, M, R: "method_id = 0"], ids=["query", "string"]
+)
+def test_scope_reads_the_parents_once(schema, parents, scope):
+    """After the first access, building the key source of a table sends no queries."""
+    result = declare(schema, parents, key_scope=scope(*parents))()
+    result.key_source
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(schema.connection, "query", lambda *args, **kwargs: pytest.fail("queried the server"))
+        result.key_source
+
+
 def test_scope_with_reserved_jobs(schema, parents):
     """jobs.refresh() and populate(reserve_jobs=True) take only the keys in the scope."""
     Session, _, _ = parents
