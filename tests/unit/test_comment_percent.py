@@ -39,6 +39,13 @@ def test_postgres_comment_keeps_the_percent(postgres, comment):
     assert literal % () == f"'{comment}'"
 
 
+@pytest.mark.parametrize("comment", PERCENT_COMMENTS)
+def test_duckdb_comment_keeps_the_percent(comment):
+    """The formatted statement holds the comment as declared."""
+    pytest.importorskip("duckdb")
+    assert get_adapter("duckdb").quote_comment(comment) % () == f"'{comment}'"
+
+
 def test_mysql_create_table_sql_keeps_the_percent(mysql):
     """Column and table comments of a created table survive the formatting."""
     sql = mysql.create_table_sql(

@@ -476,8 +476,8 @@ class DuckDBAdapter(DatabaseAdapter):
     get_master_table_name = PostgreSQLAdapter.get_master_table_name
 
     def quote_comment(self, comment: str) -> str:
-        """DuckDB reads a backslash as an ordinary character, so the comment is quoted as a string."""
-        return self.quote_string(comment)
+        """DuckDB reads a backslash as an ordinary character, so the comment is quoted as a string, with ``%`` doubled."""
+        return self.quote_string(comment).replace("%", "%%")
 
     @property
     def parameter_placeholder(self) -> str:
