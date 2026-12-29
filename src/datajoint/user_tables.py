@@ -6,6 +6,7 @@ import re
 
 from .autopopulate import AutoPopulate
 from .errors import DataJointError
+from .expression import Union
 from .table import Table
 from .utils import from_camel_case
 
@@ -83,7 +84,7 @@ class TableMeta(type):
         return cls() @ arg
 
     def __add__(cls, arg):
-        return cls() + arg
+        return Union.create(cls(), arg)  # not cls() + arg, so that a warning points at the caller
 
     def __iter__(cls):
         return iter(cls())

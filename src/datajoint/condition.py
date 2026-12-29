@@ -275,6 +275,41 @@ class _RestrictionAttributes(set):
         self.correlated = set()
 
 
+def nonhomologous_namesakes(expr1: QueryExpression, expr2: QueryExpression) -> list[tuple[str, str | None, str | None]]:
+    """
+    List the namesake attributes of two expressions that do not share a lineage.
+
+    Lineage comes from foreign keys: an attribute that no foreign key brings in (a
+    native secondary attribute, one computed in a projection, or a key that dj.U
+    promotes) has none, and two such namesakes are unrelated, whether or not they
+    are in a key.
+
+    Parameters
+    ----------
+    expr1 : QueryExpression
+        First expression.
+    expr2 : QueryExpression
+        Second expression.
+
+    Returns
+    -------
+    list[tuple[str, str | None, str | None]]
+        The name and its lineage in each expression, sorted by name. Empty if
+        either expression has no ~lineage table to check against, in which case a
+        warning is logged.
+    """
+    if not expr1.heading.lineage_available or not expr2.heading.lineage_available:
+        logger.warning(
+            "Semantic check disabled: ~lineage table not found. "
+            "To enable semantic matching, rebuild lineage with: "
+            "schema.rebuild_lineage()"
+        )
+        return []
+    namesakes = set(expr1.heading.names) & set(expr2.heading.names)
+    lineages = ((name, expr1.heading[name].lineage, expr2.heading[name].lineage) for name in sorted(namesakes))
+    return [(name, lineage1, lineage2) for name, lineage1, lineage2 in lineages if lineage1 is None or lineage1 != lineage2]
+
+
 def assert_join_compatibility(
     expr1: QueryExpression,
     expr2: QueryExpression,
@@ -323,25 +358,7 @@ def assert_join_compatibility(
         )
 
     if semantic_check:
-        # Check if lineage tracking is available for both expressions
-        if not expr1.heading.lineage_available or not expr2.heading.lineage_available:
-            logger.warning(
-                "Semantic check disabled: ~lineage table not found. "
-                "To enable semantic matching, rebuild lineage with: "
-                "schema.rebuild_lineage()"
-            )
-            return
-
-        # Error on non-homologous namesakes. Lineage comes from foreign keys: an
-        # attribute that no foreign key brings in (a native secondary attribute,
-        # one computed in a projection, or a key that dj.U promotes) has none, and
-        # two such namesakes are unrelated, whether or not they are in a key.
-        namesakes = set(expr1.heading.names) & set(expr2.heading.names)
-        for name in sorted(namesakes):
-            lineage1 = expr1.heading[name].lineage
-            lineage2 = expr2.heading[name].lineage
-            if lineage1 is not None and lineage1 == lineage2:
-                continue
+        for name, lineage1, lineage2 in nonhomologous_namesakes(expr1, expr2):
             if lineage1 is None and lineage2 is None:
                 raise DataJointError(
                     f"Cannot join on attribute `{name}`: neither side inherits it through a foreign key, "

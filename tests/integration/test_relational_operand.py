@@ -201,9 +201,12 @@ def test_union(schema_simp_pop):
     y = set(zip(*JI.to_arrays("i", "j")))
     # IJ and JI have attributes i,j from different origins, so use semantic_check=False
     assert len(x) > 0 and len(y) > 0 and len(IJ().join(JI(), semantic_check=False)) < len(x)
-    z = set(zip(*(IJ + JI).to_arrays("i", "j")))  # union
+    # for the same reason the union warns, and returns its result
+    with pytest.warns(FutureWarning, match="do not share a lineage"):
+        union = IJ + JI
+    z = set(zip(*union.to_arrays("i", "j")))
     assert x.union(y) == z
-    assert len(IJ + JI) == len(z)
+    assert len(union) == len(z)
 
 
 def test_outer_union_fail_1(schema_simp_pop):
