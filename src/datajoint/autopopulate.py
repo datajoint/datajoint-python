@@ -294,7 +294,7 @@ class AutoPopulate:
 
     @property
     def upstream(self):
-        """Removed in 2.4: reading it raises, with the two forms that replace it."""
+        # Removed in 2.4. No docstring, so that the API reference leaves it out.
         raise DataJointError(
             "self.upstream is removed in DataJoint 2.4. Read a table that has the key's attributes with `X & key`. "
             "Read a table above it, through foreign keys whose attributes the key does not hold, "
