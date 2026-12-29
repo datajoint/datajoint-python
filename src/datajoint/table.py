@@ -1163,7 +1163,10 @@ class Table(QueryExpression):
         an unhidden table carries the source rows' ``_prov`` when both tables have it.
         """
         if replace:
-            raise DataJointError("insert(replace=True) was removed in DataJoint 2.4. Delete the rows, then insert them.")
+            raise DataJointError(
+                "insert(replace=True) was removed in DataJoint 2.4. "
+                "Delete the rows with delete_quick(), then insert them, in one transaction."
+            )
         if self._declared_heading is not None:
             # an unhidden table inserts as the table: hidden columns stay unwritable
             return self._plain().insert(
