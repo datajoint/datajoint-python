@@ -443,150 +443,49 @@ def test_make_kwargs_tripartite(prefix, connection_test):
     assert row["result"] == 1000  # 200 * 5
 
 
-# =========================================================================
-# #1424: self.upstream, the upstream cone, read from make()
-# =========================================================================
-
-
-def test_upstream_reads_the_key_rows_of_an_ancestor(prefix, connection_test):
-    """make() reads the rows of an ancestor that its key reaches with self.upstream[Ancestor, key]."""
-    schema = dj.Schema(f"{prefix}_upstream_basic", connection=connection_test)
+def test_reads_in_make_without_self_upstream(prefix, connection_test):
+    """self.upstream is removed: `X & key` and `(X & key).trace()[Y]` read what the key determines."""
+    schema = dj.Schema(f"{prefix}_make_reads", connection=connection_test)
 
     @schema
-    class Subject(dj.Lookup):
+    class Animal(dj.Lookup):
         definition = """
-        subject_id : int32
+        animal_id : int32
         ---
-        name : varchar(64)
+        species : varchar(16)
         """
-        contents = [(1, "alice"), (2, "bob")]
+        contents = [(1, "rat"), (2, "mouse")]
 
     @schema
-    class Greeting(dj.Computed):
+    class Session(dj.Lookup):
         definition = """
-        -> Subject
+        session_id : int32
         ---
-        greeting : varchar(128)
+        -> Animal
+        """
+        contents = [(10, 1), (11, 2)]
+
+    @schema
+    class Pair(dj.Computed):
+        definition = """
+        -> Session.proj(pre="session_id")
+        -> Session.proj(post="session_id")
+        ---
+        summary : varchar(64)
         """
 
         def make(self, key):
-            with pytest.raises(DataJointError, match=r"self\.upstream\[Subject\] needs a key: write self.upstream"):
-                self.upstream[Subject]  # through 2.3 it returned the rows of the current key
-            name = self.upstream[Subject, key].fetch1("name")
-            self.insert1({**key, "greeting": f"Hello, {name}!"})
+            with pytest.raises(DataJointError, match=r"removed in DataJoint 2\.4.*X & key.*\.trace\(\)\[Y\]"):
+                self.upstream
+            pre = Session & {"session_id": key["pre"]}
+            post = Session & {"session_id": key["post"]}
+            species = [session.trace()[Animal].fetch1("species") for session in (pre, post)]
+            self.insert1({**key, "summary": f"{pre.fetch1('animal_id')}:{'-'.join(species)}"})
 
-    Greeting.populate()
-    assert (Greeting & {"subject_id": 1}).fetch1("greeting") == "Hello, alice!"
-    assert (Greeting & {"subject_id": 2}).fetch1("greeting") == "Hello, bob!"
-
-
-def test_upstream_rejects_non_ancestor(prefix, connection_test):
-    """self.upstream[T, key] for a table outside the upstream cone raises."""
-    schema = dj.Schema(f"{prefix}_upstream_non_ancestor", connection=connection_test)
-
-    @schema
-    class Subject(dj.Lookup):
-        definition = """
-        subject_id : int32
-        """
-        contents = [(1,)]
-
-    @schema
-    class Unrelated(dj.Lookup):
-        definition = """
-        u_id : int32
-        """
-        contents = [(99,)]
-
-    @schema
-    class Bad(dj.Computed):
-        definition = """
-        -> Subject
-        ---
-        ok : tinyint
-        """
-
-        def make(self, key):
-            self.insert1({**key, "ok": 1})
-
-    for form in (Unrelated, Unrelated.full_table_name):
-        with pytest.raises(DataJointError, match="not upstream"):
-            Bad().upstream[form, {"subject_id": 1}]
-
-
-def test_upstream_outside_make_is_built_once(prefix, connection_test):
-    """self.upstream does not depend on a make() key: it works outside make() and is built once per instance."""
-    schema = dj.Schema(f"{prefix}_upstream_outside_make", connection=connection_test)
-
-    @schema
-    class Source(dj.Lookup):
-        definition = """
-        source_id : int32
-        """
-        contents = [(1,), (2,)]
-
-    captured = []
-
-    @schema
-    class Derived(dj.Computed):
-        definition = """
-        -> Source
-        ---
-        val : int32
-        """
-
-        def make(self, key):
-            captured.append(id(self.upstream))
-            self.insert1({**key, "val": len(self.upstream[Source, key])})
-
-    derived = Derived()
-    assert derived.upstream[Source, {"source_id": 2}].fetch1("source_id") == 2
-    assert derived.upstream is derived.upstream
-    derived.populate()
-    assert set(Derived.to_arrays("val")) == {1}
-    assert len(set(captured)) == 1
-
-
-def test_upstream_seen_across_tripartite_make(prefix, connection_test):
-    """The tripartite make() sees the same self.upstream object in every phase, make_compute included."""
-    schema = dj.Schema(f"{prefix}_upstream_tripartite", connection=connection_test)
-
-    @schema
-    class Source(dj.Lookup):
-        definition = """
-        source_id : int32
-        ---
-        value : int32
-        """
-        contents = [(1, 100), (2, 200)]
-
-    seen = []  # (source_id, phase, id(self.upstream))
-
-    @schema
-    class TriComputed(dj.Computed):
-        definition = """
-        -> Source
-        ---
-        result : int32
-        """
-
-        def make_fetch(self, key):
-            seen.append((key["source_id"], "fetch", id(self.upstream)))
-            return (self.upstream[Source, key].fetch1("value"),)
-
-        def make_compute(self, key, value):
-            seen.append((key["source_id"], "compute", id(self.upstream)))
-            return (value * 2,)
-
-        def make_insert(self, key, doubled):
-            seen.append((key["source_id"], "insert", id(self.upstream)))
-            self.insert1({**key, "result": doubled})
-
-    TriComputed.populate()
-    assert (TriComputed & {"source_id": 1}).fetch1("result") == 200
-    assert (TriComputed & {"source_id": 2}).fetch1("result") == 400
-    assert [phase for sid, phase, _ in seen if sid == 1] == ["fetch", "compute", "fetch", "insert"]
-    assert len({uid for _, _, uid in seen}) == 1
+    Pair.populate(suppress_errors=False)
+    assert len(Pair()) == 4
+    assert (Pair & {"pre": 10, "post": 11}).fetch1("summary") == "1:rat-mouse"
+    assert (Pair & {"pre": 11, "post": 11}).fetch1("summary") == "2:mouse-mouse"
 
 
 def test_populate_reserve_jobs_respects_restrictions(clean_autopopulate, subject, experiment):
