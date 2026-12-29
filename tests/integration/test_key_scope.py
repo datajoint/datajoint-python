@@ -118,6 +118,116 @@ def test_scope_restricts_the_default_key_source(schema, parents, name, as_proper
     assert sessions(Result) == expected
 
 
+def rows(query):
+    """The rows of a query, without their order."""
+    return {frozenset(row.items()) for row in query.to_dicts()}
+
+
+def assert_as_direct(source, direct, *tables):
+    """Both queries give the same rows, and read each table as often, with no subquery in a condition."""
+    assert rows(source) == rows(direct)
+    sql, direct_sql = source.make_sql(), direct.make_sql()
+    assert " in (" not in sql.lower()
+    for table in tables:
+        assert sql.count(table.full_table_name) == direct_sql.count(table.full_table_name) == 1
+
+
+PUSHED = {
+    # scope, and the most direct query for the same keys
+    "query": (lambda S, M, R: S & "quality = 'good'", lambda S, M, R: (S & "quality = 'good'").proj() * M.proj()),
+    "difference": (lambda S, M, R: S - R, lambda S, M, R: (S - R).proj() * M.proj()),
+    "second parent": (lambda S, M, R: M & "method_id = 1", lambda S, M, R: S.proj() * (M & "method_id = 1").proj()),
+    "both parents": (
+        lambda S, M, R: dj.AndList([S & "quality = 'good'", M & "method_id = 1"]),
+        lambda S, M, R: (S & "quality = 'good'").proj() * (M & "method_id = 1").proj(),
+    ),
+    "parent and key": (
+        lambda S, M, R: dj.AndList([S & "quality = 'good'", "method_id = 1"]),
+        lambda S, M, R: (S & "quality = 'good'").proj() * M.proj() & "method_id = 1",
+    ),
+    "table class": (lambda S, M, R: S, lambda S, M, R: S.proj() * M.proj()),
+}
+
+
+@pytest.mark.parametrize("name", PUSHED)
+def test_scope_on_a_parent_is_as_direct_as_an_override(schema, parents, name):
+    """The SQL is that of restricting the parent before the join: no subquery on the parent."""
+    scope, direct = PUSHED[name]
+    Result = declare(schema, parents, key_scope=scope(*parents))
+    source = Result().key_source
+    assert_as_direct(source, direct(*parents), *parents[:2])
+    general = Result()._default_key_source() & scope(*parents)
+    assert rows(source) == rows(general)
+
+
+def test_scope_on_a_renamed_parent(schema, parents):
+    """One of two references to a parent, renamed in the scope as in the foreign key."""
+    Session, _, _ = parents
+
+    @schema
+    class Pair(dj.Computed):
+        definition = """
+        -> Session.proj(first_id="session_id")
+        -> Session.proj(second_id="session_id")
+        """
+
+        key_scope = (Session & "quality = 'good'").proj(second_id="session_id")
+
+    source = Pair().key_source
+    direct = Session.proj(first_id="session_id") * (Session & "quality = 'good'").proj(second_id="session_id")
+    assert " in (" not in source.make_sql().lower()
+    assert source.make_sql().count(Session.full_table_name) == direct.make_sql().count(Session.full_table_name) == 2
+    assert rows(source) == rows(direct)
+    assert {(row["first_id"], row["second_id"]) for row in source.to_dicts()} == {(i, j) for i in range(4) for j in (0, 2)}
+
+
+def test_scope_that_shares_another_key_attribute(schema, parents):
+    """A session that names its own method is matched on the method too, as in any restriction."""
+    _, Method, _ = parents
+
+    @schema
+    class Recording(dj.Manual):
+        definition = """
+        recording_id : int32
+        ---
+        -> Method
+        quality : varchar(8)
+        """
+
+    @schema
+    class Score(dj.Computed):
+        definition = """
+        -> Recording
+        -> Method
+        """
+
+        key_scope = Recording & "quality = 'good'"
+
+    Recording.insert([(0, 1, "good"), (1, 0, "bad"), (2, 0, "good")])
+    keys = {(row["recording_id"], row["method_id"]) for row in Score().key_source.to_dicts()}
+    assert keys == {(0, 1), (2, 0)}
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        lambda S, M, R: S & dj.Top(2, "session_id"),
+        lambda S, M, R: S.aggr(R, n="count(*)") & "n > 0 AND session_id < 2",
+        lambda S, M, R: (S * R) & "quality = 'good'",
+        lambda S, M, R: (S & "session_id = 0").proj() + (S & "session_id = 3").proj(),
+        lambda S, M, R: dj.U("session_id") & (S & "quality = 'good'"),
+        lambda S, M, R: S.proj(q="quality") & "q = 'bad'",
+    ],
+    ids=["top", "aggregation", "join", "union", "universal", "computed"],
+)
+def test_other_query_scopes_match_a_plain_restriction(schema, parents, scope):
+    """Whatever form the scope takes, the keys are those of ``default_key_source & scope``."""
+    Result = declare(schema, parents, key_scope=scope(*parents))
+    general = Result()._default_key_source() & scope(*parents)
+    assert 0 < len(general) < 8
+    assert rows(Result().key_source) == rows(general)
+
+
 def test_scope_with_reserved_jobs(schema, parents):
     """jobs.refresh() and populate(reserve_jobs=True) take only the keys in the scope."""
     Session, _, _ = parents

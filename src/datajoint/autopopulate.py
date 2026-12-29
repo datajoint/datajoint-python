@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import functools
 import inspect
 import logging
 import multiprocessing as mp
+import operator
 import signal
 import traceback
 import warnings
@@ -20,10 +22,11 @@ from . import provenance
 from .condition import Not
 from .errors import DataJointError, LostConnectionError
 from .expression import AndList, QueryExpression
+from .heading import _source_attribute
+from .table import Table
 
 if TYPE_CHECKING:
     from .jobs import Job
-    from .table import Table
 
 # noinspection PyExceptionInherit,PyCallingNonCallable
 
@@ -132,6 +135,38 @@ def _mapping_attributes(condition: Any) -> set[str]:
             "but the scope is read each time the key source is built. Use a list instead."
         )
     return set().union(*map(_mapping_attributes, items))
+
+
+def _selects_parent_rows(condition: Any, parent: Table, attr_map: Mapping[str, str], key: set[str]) -> bool:
+    """
+    Whether restricting the default key source by a condition only selects rows of one parent.
+
+    True for a query that reads the parent alone, such as ``Session & "quality = 'good'"``,
+    has the parent's key under the names that the foreign key gives it, and shares no
+    other attribute with the key source.
+
+    Parameters
+    ----------
+    condition : any
+        A restriction, as accepted by the ``&`` operator.
+    parent : Table
+        A table referenced from the primary key.
+    attr_map : Mapping[str, str]
+        The foreign key's mapping from its attributes to the parent's.
+    key : set[str]
+        The attributes of the default key source.
+    """
+    if not (isinstance(condition, Table) or type(condition) is QueryExpression):
+        return False  # not a query, or an aggregation or union
+    return (
+        condition.connection is parent.connection
+        and condition.support == parent.support  # no join and no subquery
+        and condition._top is None
+        and not condition._distinct
+        and dict(attr_map)
+        == {a: _source_attribute(condition.heading[a].attribute_expression, a) for a in condition.primary_key}
+        and key.isdisjoint(condition.heading.secondary_attributes)
+    )
 
 
 class AutoPopulate:
@@ -396,7 +431,7 @@ class AutoPopulate:
                 f"not found in the key source, which has only the key attributes: {', '.join(key_source.heading.names)}. "
                 "To select keys by another attribute, use a restricted table as the scope, " + _KEY_SCOPE_HINT
             )
-        return key_source & scope
+        return self._apply_scope(scope)
 
     def _default_key_source(self) -> QueryExpression:
         """
@@ -404,22 +439,53 @@ class AutoPopulate:
 
         Each parent contributes its primary key, renamed as in the foreign key.
         """
-
-        def _rename_attributes(table, props):
-            return (
-                table.proj(**{attr: ref for attr, ref in props["attr_map"].items() if attr != ref})
-                if props["aliased"]
-                else table.proj()
-            )
-
         if self._key_source is None:
-            parents = self.parents(primary=True, as_objects=True, foreign_key_info=True)
-            if not parents:
-                raise DataJointError("A table must have dependencies from its primary key for auto-populate to work")
-            self._key_source = _rename_attributes(*parents[0])
-            for q in parents[1:]:
-                self._key_source *= _rename_attributes(*q)
+            self._key_source = functools.reduce(operator.mul, (keys for _, _, keys in self._key_source_parents()))
         return self._key_source
+
+    def _key_source_parents(self) -> list[tuple[Table, dict[str, str], QueryExpression]]:
+        """
+        Return the parents referenced from the primary key.
+
+        Each item has the parent, the foreign key's mapping from the attributes of this
+        table to those of the parent, and the parent's keys, renamed by that mapping.
+
+        Raises
+        ------
+        DataJointError
+            If the primary key references no tables.
+        """
+        parents = self.parents(primary=True, as_objects=True, foreign_key_info=True)
+        if not parents:
+            raise DataJointError("A table must have dependencies from its primary key for auto-populate to work")
+        return [
+            (parent, props["attr_map"], parent.proj(**{a: ref for a, ref in props["attr_map"].items() if a != ref}))
+            for parent, props in parents
+        ]
+
+    def _apply_scope(self, scope: Any) -> QueryExpression:
+        """
+        Return ``default_key_source & scope``, restricting a parent before the join where possible.
+
+        ``(Session.proj() * Method.proj()) & (Session & condition)`` makes the server look
+        up each selected session again. ``(Session & condition).proj() * Method.proj()``
+        has the same rows and does not. A condition that selects rows of one parent
+        therefore takes the place of that parent. The others restrict the join.
+        """
+        parents = self._key_source_parents()
+        operands = [keys for _, _, keys in parents]
+        key = {attr for _, attr_map, _ in parents for attr in attr_map}
+        remaining = AndList()
+        for condition in scope if isinstance(scope, AndList) else [scope]:
+            if inspect.isclass(condition) and issubclass(condition, QueryExpression):
+                condition = condition()
+            for i, (parent, attr_map, keys) in enumerate(parents):
+                if operands[i] is keys and _selects_parent_rows(condition, parent, attr_map, key):
+                    operands[i] = condition.proj()
+                    break
+            else:
+                remaining.append(condition)
+        return functools.reduce(operator.mul, operands) & remaining
 
     def make(self, key: dict[str, Any], **kwargs) -> None | Generator[Any, Any, None]:
         """
