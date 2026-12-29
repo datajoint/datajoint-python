@@ -2,6 +2,7 @@
 
 import inspect
 
+import numpy as np
 import pytest
 
 import datajoint as dj
@@ -10,6 +11,7 @@ from datajoint.builtin_codecs import AttachCodec, BlobCodec, FilepathCodec, Hash
 from datajoint.builtin_codecs.schema import SchemaCodec
 from datajoint.codecs import Codec, _accepts_kwarg
 from datajoint.errors import DataJointError
+from datajoint.hash_registry import compute_hash
 
 BUILTIN_CODECS = [AttachCodec, BlobCodec, FilepathCodec, HashCodec, NpyCodec, ObjectCodec]
 CONTEXT = {"schema": "lab", "table": "subject", "field": "data", "config": "CFG"}
@@ -72,15 +74,33 @@ def test_build_path_requires_config(global_store):
     assert path.startswith("_schema/lab/subject/")
 
 
-def test_store_codecs_do_not_use_the_global_config(global_store):
+@pytest.mark.parametrize(
+    "codec, value",
+    [(ObjectCodec(), b"x"), (NpyCodec(), np.arange(3)), (FilepathCodec(), "a.txt"), (HashCodec(), b"a")],
+    ids=["object", "npy", "filepath", "hash"],
+)
+def test_store_codecs_do_not_use_the_global_config(codec, value, global_store):
+    """Every codec that reads or writes a store refuses to work without the connection's configuration."""
     (global_store / "a.txt").write_bytes(b"a")
-    stored = {"path": "a.txt", "store": "main"}
-    for codec, value in [(ObjectCodec(), b"x"), (FilepathCodec(), "a.txt")]:
-        with pytest.raises(DataJointError, match="did not receive the configuration"):
-            codec.encode(value, key={"subject_id": 7})
-        with pytest.raises(DataJointError, match="did not receive the configuration"):
-            codec.decode(stored)
+    stored = {"path": "a.txt", "store": "main", "hash": compute_hash(b"a")}
+    with pytest.raises(DataJointError, match="did not receive the configuration"):
+        codec.encode(value, key={"subject_id": 7})
+    with pytest.raises(DataJointError, match="did not receive the configuration"):
+        codec.decode(stored)
     assert [p.name for p in global_store.iterdir()] == ["a.txt"]
+
+
+def test_attach_does_not_use_the_global_download_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings.config, "download_path", str(tmp_path / "global"))
+    with pytest.raises(DataJointError, match="did not receive the configuration"):
+        AttachCodec().decode(b"a.txt\0a", key={"subject_id": 7})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_hash_codec_requires_the_schema(global_store):
+    with pytest.raises(KeyError, match="schema"):
+        HashCodec().encode(b"x", context={"config": dj.config})
+    assert list(global_store.iterdir()) == []
 
 
 @pytest.mark.parametrize("method", ["encode", "decode"])

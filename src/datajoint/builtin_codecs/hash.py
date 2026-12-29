@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..codecs import Codec
+from ..codecs import Codec, _require_config
 from ..errors import DataJointError
 
 
@@ -69,9 +69,9 @@ class HashCodec(Codec):
             Raw bytes to store.
         key : dict, optional
             Primary key values (unused).
-        context : dict, optional
+        context : dict
             Connection context. ``schema`` isolates the stored path and
-            ``config`` resolves the store.
+            ``config`` resolves the store. Both are required.
         store_name : str, optional
             Store to use. If None, uses default store.
 
@@ -79,11 +79,16 @@ class HashCodec(Codec):
         -------
         dict
             Metadata dict: ``{hash, path, schema, store, size}``.
+
+        Raises
+        ------
+        DataJointError
+            If ``context`` does not provide ``config``.
         """
         from ..hash_registry import put_hash
 
-        schema_name = (context or {}).get("schema", "unknown")
-        config = self._codec_config(key, context)
+        config = _require_config(self._codec_config(key, context))
+        schema_name = (context or {})["schema"]
         return put_hash(value, schema_name=schema_name, store_name=store_name, config=config)
 
     def decode(self, stored: dict, *, key: dict | None = None, context: dict | None = None) -> bytes:
@@ -96,17 +101,22 @@ class HashCodec(Codec):
             Metadata dict with ``'path'``, ``'hash'``, and optionally ``'store'``.
         key : dict, optional
             Primary key values (unused - path is in metadata).
-        context : dict, optional
-            Connection context. ``config`` resolves the store.
+        context : dict
+            Connection context. ``config`` resolves the store and is required.
 
         Returns
         -------
         bytes
             Original bytes.
+
+        Raises
+        ------
+        DataJointError
+            If ``context`` does not provide ``config``.
         """
         from ..hash_registry import get_hash
 
-        config = self._codec_config(key, context)
+        config = _require_config(self._codec_config(key, context))
         return get_hash(stored, config=config)
 
     def validate(self, value: Any) -> None:

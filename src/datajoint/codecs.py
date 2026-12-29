@@ -595,13 +595,14 @@ def _require_config(config):
     """
     Return ``config``, or raise if it is None.
 
-    A codec that resolves a store without its connection's config would read or
-    write a different store silently, so there is no global default here.
+    A codec that finds a store or a folder without its connection's config would
+    silently use a different one, so there is no global default here.
     """
     if config is None:
         raise DataJointError(
-            "The codec did not receive the configuration of its connection, which it needs to find the store. "
-            "encode() and decode() must read it from their `context` argument: "
+            "The codec did not receive the configuration of its connection, which it needs to find the store "
+            "or the download path. The configuration arrives in the `context` argument of encode() and decode(): "
+            "pass `context` on when calling these methods of another codec, and read the configuration with "
             "config = self._codec_config(key, context)."
         )
     return config

@@ -6,7 +6,7 @@ import pytest
 
 import datajoint as dj
 from datajoint import settings
-from datajoint.builtin_codecs import SchemaCodec
+from datajoint.builtin_codecs import HashCodec, SchemaCodec
 
 calls = []
 
@@ -59,6 +59,15 @@ class OldSignatureCodec(dj.Codec):
         return stored
 
 
+class ContextDroppedCodec(HashCodec):
+    """A codec that receives ``context`` but does not pass it on."""
+
+    name = "context_dropped"
+
+    def encode(self, value, *, key=None, context=None, store_name=None):
+        return super().encode(value, key=key, store_name=store_name)
+
+
 class ContextSample(dj.Manual):
     definition = """
     subject : varchar(16)
@@ -84,12 +93,20 @@ class OldSignature(dj.Manual):
     """
 
 
+class ContextDropped(dj.Manual):
+    definition = """
+    sample : int32
+    ---
+    data : <context_dropped@>
+    """
+
+
 @pytest.fixture
 def schema(connection_by_backend, prefix):
     schema = dj.Schema(f"{prefix}_codec_context", connection=connection_by_backend)
     schema.drop(prompt=False)
     schema = dj.Schema(f"{prefix}_codec_context", connection=connection_by_backend)
-    for table in (ContextSample, ContextFile, OldSignature):
+    for table in (ContextSample, ContextFile, ContextDropped, OldSignature):
         schema(table, context={})
     calls.clear()
     yield schema
@@ -118,8 +135,9 @@ def test_key_holds_the_primary_key_only(schema):
     assert calls == [("decode", None, fetch_context)] * 3
 
 
-def test_store_comes_from_the_connection_config(schema, tmp_path, monkeypatch):
-    """The connection's store is used on insert and fetch when the global configuration defines another."""
+@pytest.fixture
+def two_stores(schema, tmp_path, monkeypatch):
+    """Give the connection and the global configuration a store of the same name at different locations."""
     stores = {name: {"protocol": "file", "location": str(tmp_path / name)} for name in ("connection", "global")}
     for spec in stores.values():
         (tmp_path / spec["location"]).mkdir()
@@ -127,12 +145,23 @@ def test_store_comes_from_the_connection_config(schema, tmp_path, monkeypatch):
     config.stores = {"default": "main", "main": stores["connection"]}
     monkeypatch.setattr(schema.connection, "_config", config)
     monkeypatch.setattr(settings.config, "stores", {"default": "main", "main": stores["global"]})
+    return lambda: sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file())
 
+
+def test_store_comes_from_the_connection_config(schema, two_stores):
+    """The connection's store is used on insert and fetch; the path holds the primary key."""
+    folder = f"connection/_schema/{schema.database}/{ContextFile.table_name}/sample=1/"
     ContextFile.insert1({"sample": 1, "data": b"payload"})
     assert ContextFile.fetch1("data") == b"payload"
-    files = [p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()]
-    assert len(files) == 1
-    assert files[0].startswith(f"connection/_schema/{schema.database}/{ContextFile.table_name}/")
+    assert [path.startswith(folder) for path in two_stores()] == [True]
+
+
+def test_context_not_passed_on_fails(schema, two_stores):
+    """Without `context`, `<hash@>` refuses the value instead of writing it to the global configuration's store."""
+    with pytest.raises(dj.DataJointError, match="did not receive the configuration"):
+        ContextDropped.insert1({"sample": 1, "data": b"payload"})
+    assert len(ContextDropped()) == 0
+    assert two_stores() == []
 
 
 def test_codec_without_context_fails(schema):
