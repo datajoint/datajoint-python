@@ -14,12 +14,12 @@ class GraphCodec(dj.Codec):
         """Chain to blob for serialization."""
         return "<blob>"
 
-    def encode(self, obj, *, key=None, store_name=None):
+    def encode(self, obj, *, key=None, context=None, store_name=None):
         """Convert graph object into an edge list."""
         assert isinstance(obj, nx.Graph)
         return list(obj.edges)
 
-    def decode(self, stored, *, key=None):
+    def decode(self, stored, *, key=None, context=None):
         """Convert edge list into a graph."""
         return nx.Graph(stored)
 
@@ -33,11 +33,11 @@ class LayoutCodec(dj.Codec):
         """Chain to blob for serialization."""
         return "<blob>"
 
-    def encode(self, layout, *, key=None, store_name=None):
+    def encode(self, layout, *, key=None, context=None, store_name=None):
         """Serialize layout dict."""
         return layout  # blob handles serialization
 
-    def decode(self, stored, *, key=None):
+    def decode(self, stored, *, key=None, context=None):
         """Deserialize layout dict."""
         return stored  # blob handles deserialization
 

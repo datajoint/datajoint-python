@@ -9,7 +9,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from ..codecs import Codec
+from ..codecs import Codec, _require_config
 from ..errors import DataJointError
 from ..utils import is_plain_file_name
 
@@ -135,6 +135,9 @@ class AttachCodec(Codec):
             Blob containing filename + null + contents.
         key : dict, optional
             Primary key values (unused).
+        context : dict
+            Connection context. ``config`` provides the download path and is
+            required.
 
         Returns
         -------
@@ -144,7 +147,8 @@ class AttachCodec(Codec):
         Raises
         ------
         DataJointError
-            If the stored file name is not a plain file name.
+            If the stored file name is not a plain file name, or ``context``
+            does not provide ``config``.
         """
         # Split on first null byte
         null_pos = stored.index(b"\x00")
@@ -153,10 +157,7 @@ class AttachCodec(Codec):
         _check_file_name(filename)
 
         # Write to download path
-        config = self._codec_config(key, context)
-        if config is None:
-            from ..settings import config  # type: ignore[assignment]
-        assert config is not None
+        config = _require_config(self._codec_config(key, context))
         download_path = Path(config.get("download_path", "."))
         download_path.mkdir(parents=True, exist_ok=True)
         local_path = download_path / filename

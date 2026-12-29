@@ -1,180 +1,136 @@
-"""The `context` argument is additive: a codec written before it keeps working.
-
-DataJoint passes `context` only to codecs whose signature declares it, and keeps
-populating the pre-2.3.4 underscore keys in `key`. These tests pin both halves of
-that contract, since breaking either would break every third-party codec.
-"""
+"""Codecs receive the connection context in `context`, and only primary key values in `key`."""
 
 import inspect
-import warnings
 
+import numpy as np
 import pytest
 
+import datajoint as dj
+from datajoint import settings
+from datajoint.builtin_codecs import AttachCodec, BlobCodec, FilepathCodec, HashCodec, NpyCodec, ObjectCodec
 from datajoint.builtin_codecs.schema import SchemaCodec
-from datajoint.codecs import Codec
+from datajoint.codecs import Codec, _accepts_kwarg
+from datajoint.errors import DataJointError
+from datajoint.hash_registry import compute_hash
 
-
-class LegacyCodec(SchemaCodec):
-    """A codec written against the pre-2.3.4 signature. Must not need changing."""
-
-    name = "legacy_ctx_test"
-
-    def encode(self, value, *, key=None, store_name=None):
-        schema, table, field, pk = self._extract_context(key)
-        return {"schema": schema, "table": table, "field": field, "pk": pk, "config": self._codec_config(key)}
-
-    def decode(self, stored, *, key=None):
-        return self._codec_config(key)
-
-    def validate(self, value):
-        pass
-
-
-class ModernCodec(SchemaCodec):
-    """A codec that declares `context`."""
-
-    name = "modern_ctx_test"
-
-    def encode(self, value, *, key=None, context=None, store_name=None):
-        schema, table, field, pk = self._extract_context(key, context)
-        return {"schema": schema, "table": table, "field": field, "pk": pk, "config": self._codec_config(key, context)}
-
-    def decode(self, stored, *, key=None, context=None):
-        return self._codec_config(key, context)
-
-    def validate(self, value):
-        pass
-
-
-LEGACY_KEY = {"_schema": "lab", "_table": "subject", "_field": "data", "_config": "CFG", "subject_id": 7}
+BUILTIN_CODECS = [AttachCodec, BlobCodec, FilepathCodec, HashCodec, NpyCodec, ObjectCodec]
 CONTEXT = {"schema": "lab", "table": "subject", "field": "data", "config": "CFG"}
 
 
-def test_legacy_codec_signature_is_not_asked_for_context():
-    """The framework introspects before passing, so the old signature is safe."""
-    assert "context" not in inspect.signature(LegacyCodec().encode).parameters
-    assert "context" in inspect.signature(ModernCodec().encode).parameters
+class ContextCodec(SchemaCodec, register=False):
+    name = "unit_context"
+
+    def encode(self, value, *, key=None, context=None, store_name=None):
+        raise NotImplementedError
+
+    def decode(self, stored, *, key=None, context=None):
+        raise NotImplementedError
 
 
-def test_legacy_codec_still_resolves_everything_from_key():
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        out = LegacyCodec().encode(b"x", key=dict(LEGACY_KEY))
-    assert out == {"schema": "lab", "table": "subject", "field": "data", "pk": {"subject_id": 7}, "config": "CFG"}
+@pytest.fixture
+def global_store(tmp_path, monkeypatch):
+    """A default store in the global configuration, which no codec may use by itself."""
+    stores = {"default": "main", "main": {"protocol": "file", "location": str(tmp_path)}}
+    monkeypatch.setattr(settings.config, "stores", stores)
+    return tmp_path
 
 
-def test_modern_codec_resolves_everything_from_context():
-    out = ModernCodec().encode(b"x", key={"subject_id": 7}, context=CONTEXT)
-    assert out == {"schema": "lab", "table": "subject", "field": "data", "pk": {"subject_id": 7}, "config": "CFG"}
+def test_extract_context_reads_context():
+    assert ContextCodec()._extract_context({"subject_id": 7}, CONTEXT) == ("lab", "subject", "data", {"subject_id": 7})
 
 
-def test_context_takes_precedence_over_the_legacy_keys():
-    """Both are populated during the deprecation window; context wins."""
-    out = ModernCodec().encode(b"x", key=dict(LEGACY_KEY), context=CONTEXT)
-    assert out["config"] == "CFG"
-    assert out["pk"] == {"subject_id": 7}
+def test_underscore_keys_are_not_context():
+    """`key` means the primary key: nothing in it is read as connection context."""
+    key = {"_schema": "other", "_table": "other", "_field": "other", "_config": "OTHER"}
+    schema, table, field, _ = ContextCodec()._extract_context(key, CONTEXT)
+    assert (schema, table, field) == ("lab", "subject", "data")
+    assert Codec._codec_config(key, None) is None
+    assert Codec._codec_config(key, CONTEXT) == "CFG"
 
 
-def test_reading_context_from_key_warns():
-    """The deprecated path works and says so."""
-    with pytest.warns(DeprecationWarning, match="1550"):
-        LegacyCodec()._extract_context(dict(LEGACY_KEY))
+@pytest.mark.parametrize("helper", ["_extract_context", "_codec_config"])
+def test_helpers_require_context(helper):
+    """Forgetting to pass `context` on fails at the call instead of naming an unknown schema or no config."""
+    with pytest.raises(TypeError, match="context"):
+        getattr(ContextCodec(), helper)({"subject_id": 7})
 
 
-def test_no_warning_when_context_is_supplied():
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        ModernCodec()._extract_context(dict(LEGACY_KEY), CONTEXT)
+@pytest.mark.parametrize("codec", [ContextCodec(), FilepathCodec()], ids=["schema", "filepath"])
+def test_get_backend_requires_config(codec, global_store):
+    with pytest.raises(TypeError, match="config"):
+        codec._get_backend("main")
+    with pytest.raises(DataJointError, match="did not receive the configuration"):
+        codec._get_backend("main", config=None)
+    assert codec._get_backend("main", config=dj.config).protocol == "file"
 
 
-def test_no_warning_for_a_plain_primary_key():
-    """A codec that never needed context must not be nagged."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        assert LegacyCodec()._extract_context({"subject_id": 7}) == ("unknown", "unknown", "data", {"subject_id": 7})
+def test_build_path_requires_config(global_store):
+    args = ("lab", "subject", "data", {"subject_id": 7})
+    with pytest.raises(TypeError, match="config"):
+        ContextCodec()._build_path(*args)
+    with pytest.raises(DataJointError, match="did not receive the configuration"):
+        ContextCodec()._build_path(*args, config=None)
+    path, _ = ContextCodec()._build_path(*args, config=dj.config)
+    assert path.startswith("_schema/lab/subject/")
+
+
+@pytest.mark.parametrize("codec", [ContextCodec(), FilepathCodec()], ids=["schema", "filepath"])
+def test_get_backend_accepts_config_by_position(codec, global_store):
+    assert codec._get_backend("main", dj.config).protocol == "file"
 
 
 @pytest.mark.parametrize(
-    "key, context, expected",
-    [
-        ({"_config": "FROM_KEY"}, None, "FROM_KEY"),
-        (None, {"config": "FROM_CONTEXT"}, "FROM_CONTEXT"),
-        ({"_config": "FROM_KEY"}, {"config": "FROM_CONTEXT"}, "FROM_CONTEXT"),
-        ({"_config": "FROM_KEY"}, {}, "FROM_KEY"),
-        (None, None, None),
-    ],
+    "codec, value",
+    [(ObjectCodec(), b"x"), (NpyCodec(), np.arange(3)), (FilepathCodec(), "a.txt"), (HashCodec(), b"a")],
+    ids=["object", "npy", "filepath", "hash"],
 )
-def test_codec_config_resolution(key, context, expected):
-    assert Codec._codec_config(key, context) == expected
+def test_store_codecs_do_not_use_the_global_config(codec, value, global_store):
+    """Every codec that reads or writes a store refuses to work without the connection's configuration."""
+    (global_store / "a.txt").write_bytes(b"a")
+    stored = {"path": "a.txt", "store": "main", "hash": compute_hash(b"a")}
+    with pytest.raises(DataJointError, match="did not receive the configuration"):
+        codec.encode(value, key={"subject_id": 7})
+    with pytest.raises(DataJointError, match="did not receive the configuration"):
+        codec.decode(stored)
+    assert [p.name for p in global_store.iterdir()] == ["a.txt"]
 
 
-def test_builtin_codecs_declare_context():
-    """Every built-in accepts the new argument, so none falls back silently."""
-    from datajoint.builtin_codecs import attach, filepath, hash as hash_codec, npy, object as object_codec
-
-    for cls in (
-        attach.AttachCodec,
-        filepath.FilepathCodec,
-        hash_codec.HashCodec,
-        npy.NpyCodec,
-        object_codec.ObjectCodec,
-    ):
-        for method in ("encode", "decode"):
-            params = inspect.signature(getattr(cls, method)).parameters
-            assert "context" in params, f"{cls.__name__}.{method} does not accept context"
+def test_attach_does_not_use_the_global_download_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings.config, "download_path", str(tmp_path / "global"))
+    with pytest.raises(DataJointError, match="did not receive the configuration"):
+        AttachCodec().decode(b"a.txt\0a", key={"subject_id": 7})
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_capability_check_is_cached_per_class():
+@pytest.mark.parametrize("method", ["encode", "decode"])
+@pytest.mark.parametrize("cls", [Codec, *BUILTIN_CODECS], ids=lambda cls: cls.__name__)
+def test_codecs_declare_context(cls, method):
+    assert "context" in inspect.signature(getattr(cls, method)).parameters
+
+
+def test_store_name_check_is_cached_per_class():
     """inspect.signature costs more than a small encode; it must not run per row."""
-    from datajoint.codecs import _accepts_kwarg
-
     _accepts_kwarg.cache_clear()
-    assert _accepts_kwarg(ModernCodec.encode, "context") is True
-    assert _accepts_kwarg(LegacyCodec.encode, "context") is False
+    assert _accepts_kwarg(ContextCodec.encode, "store_name") is True
+    assert _accepts_kwarg(ContextCodec.decode, "store_name") is False
     before = _accepts_kwarg.cache_info()
-    for _ in range(1000):
-        _accepts_kwarg(ModernCodec.encode, "context")
-        _accepts_kwarg(LegacyCodec.encode, "context")
+    for _ in range(10):
+        _accepts_kwarg(ContextCodec.encode, "store_name")
     after = _accepts_kwarg.cache_info()
-    assert after.misses == before.misses, "signature was re-inspected after caching"
-    assert after.hits - before.hits == 2000
+    assert after.misses == before.misses and after.hits == before.hits + 10
 
 
-def test_builtin_codecs_read_the_schema_from_context():
-    """A built-in must not reach past `context` for something `context` carries.
-
-    `HashCodec.encode` read the schema from `key["_schema"]` while reading the
-    config from `context`. A caller that passes `context` with a key holding only
-    primary-key values stored its content under `unknown/`, silently and in the
-    wrong place. From 2.4 the schema and the connection come from `context` only,
-    and `<hash>` raises when either is missing.
-    """
-    from datajoint.builtin_codecs.hash import HashCodec
-    from datajoint.errors import DataJointError
-
+def test_hash_codec_reads_the_schema_and_connection_from_context(monkeypatch):
+    """Both come from `context` only: a key that names a schema is not read, and `<hash>` raises without either."""
     stored = {}
+    monkeypatch.setattr("datajoint.hash_registry.put_hash", lambda value, **kwargs: stored.update(kwargs))
     connection = object()
+    HashCodec().encode(b"x", key={"subject_id": 1}, context=dict(CONTEXT, connection=connection))
+    assert stored == {"schema_name": "lab", "store_name": None, "config": "CFG", "connection": connection}
 
-    def fake_put_hash(value, *, schema_name, store_name=None, config=None, connection=None):
-        stored["schema_name"] = schema_name
-        stored["connection"] = connection
-        return {"hash": "h", "path": f"{schema_name}/h", "schema": schema_name, "store": store_name, "size": 0}
-
-    import datajoint.hash_registry as hash_registry
-
-    original = hash_registry.put_hash
-    hash_registry.put_hash = fake_put_hash
-    try:
-        HashCodec().encode(b"x", key={"subject_id": 1}, context={"schema": "lab", "config": None, "connection": connection})
-        assert stored["schema_name"] == "lab", "context['schema'] must win over the key"
-        assert stored["connection"] is connection
-
-        # The pre-2.3.4 key form no longer names the schema, and no connection is passed
-        stored.clear()
-        with pytest.raises(DataJointError, match="schema"):
-            HashCodec().encode(b"x", key={"_schema": "legacy_lab", "subject_id": 1})
-        with pytest.raises(DataJointError, match="connection"):
-            HashCodec().encode(b"x", context={"schema": "lab", "config": None})
-        assert not stored
-    finally:
-        hash_registry.put_hash = original
+    stored.clear()
+    with pytest.raises(DataJointError, match="schema"):
+        HashCodec().encode(b"x", key={"_schema": "legacy_lab"}, context={"config": "CFG", "connection": connection})
+    with pytest.raises(DataJointError, match="connection"):
+        HashCodec().encode(b"x", context=CONTEXT)
+    assert not stored

@@ -392,8 +392,10 @@ class NpyCodec(SchemaCodec):
         value : numpy.ndarray
             Array to store.
         key : dict, optional
-            Context dict with ``_schema``, ``_table``, ``_field``,
-            and primary key values for path construction.
+            Primary key values for path construction.
+        context : dict, optional
+            ``schema``, ``table``, and ``field`` for path construction, and
+            ``config`` to resolve the store.
         store_name : str, optional
             Target store. If None, uses default store.
 
@@ -440,6 +442,8 @@ class NpyCodec(SchemaCodec):
             JSON metadata from database.
         key : dict, optional
             Primary key values (unused).
+        context : dict, optional
+            Connection context. ``config`` resolves the store.
 
         Returns
         -------

@@ -868,7 +868,7 @@ class Table(QueryExpression):
         if len(self & key) != 1:
             raise DataJointError("Update can only be applied to one existing entry.")
         # UPDATE query
-        row = [self.__make_placeholder(k, v) for k, v in row.items() if k not in self.primary_key]
+        row = [self.__make_placeholder(k, v, row=row) for k, v in row.items() if k not in self.primary_key]
         assignments = ",".join(f"{self.adapter.quote_identifier(r[0])}={r[1]}" for r in row)
         where = make_condition(self, key, set())
         if self.adapter.records_foreign_keys:
@@ -2013,7 +2013,7 @@ class Table(QueryExpression):
         ignore_extra_fields : bool, optional
             If True, return None for unknown fields.
         row : dict, optional
-            The full row dict (used for context in codec encoding).
+            The full row dict (gives codecs the primary key values).
 
         Returns
         -------
@@ -2027,7 +2027,7 @@ class Table(QueryExpression):
 
         # Apply adapter encoding with type chain support
         if attr.codec:
-            from .codecs import resolve_dtype
+            from .codecs import _accepts_kwarg, resolve_dtype
 
             # Skip validation and encoding for None values (nullable columns)
             if value is None:
@@ -2038,18 +2038,7 @@ class Table(QueryExpression):
             # Resolve full type chain
             _, type_chain, resolved_store = resolve_dtype(f"<{attr.codec.name}>", store_name=attr.store)
 
-            # Build context dict for schema-addressed codecs
-            # Include _schema, _table, _field, and primary key values
             context = {
-                "_schema": self.database,
-                "_table": self.table_name,
-                "_field": name,
-                "_config": self.connection._config,
-            }
-            # The same four facts, named without underscores, for codecs that
-            # declare `context`. The underscore keys above stay in `key` so that
-            # codecs written against them keep working -- see #1550.
-            codec_context = {
                 "schema": self.database,
                 "table": self.table_name,
                 "field": name,
@@ -2058,26 +2047,17 @@ class Table(QueryExpression):
                 # labels on this connection's clearing session.
                 "connection": self.connection,
             }
-            # Add primary key values from row if available
-            if row is not None:
-                for pk_name in self.primary_key:
-                    if pk_name in row:
-                        context[pk_name] = row[pk_name]
+            # Primary key values from the row, if available
+            key = {pk_name: row[pk_name] for pk_name in self.primary_key if pk_name in row} if row is not None else {}
 
             # Apply encoders from outermost to innermost
             for attr_type in type_chain:
-                # Offer store_name and context only to encoders that declare
-                # them, so a codec written before either existed is called
-                # exactly as it was. The check is cached per codec class.
-                from .codecs import _accepts_kwarg
-
-                encode_fn = type(attr_type).encode
+                # store_name is optional: offer it only to encoders that declare
+                # it. The check is cached per codec class.
                 kwargs = {}
-                if _accepts_kwarg(encode_fn, "store_name"):
+                if _accepts_kwarg(type(attr_type).encode, "store_name"):
                     kwargs["store_name"] = resolved_store
-                if _accepts_kwarg(encode_fn, "context"):
-                    kwargs["context"] = codec_context
-                value = attr_type.encode(value, key=context, **kwargs)
+                value = attr_type.encode(value, key=key, context=context, **kwargs)
 
         # Handle NULL values
         if value is None or (attr.numeric and (value == "" or np.isnan(float(value)))):
