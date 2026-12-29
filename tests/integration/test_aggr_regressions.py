@@ -149,6 +149,12 @@ def test_left_join_valid(schema_uuid):
     assert len(q) == len(Item())
 
 
+def test_left_join_cannot_bypass_primary_key_check(schema_uuid):
+    """join() has no public way to put NULL into a primary key (#1749)."""
+    with pytest.raises(TypeError, match="allow_nullable_pk"):
+        Topic.join(Item, left=True, allow_nullable_pk=True)
+
+
 def test_extend_valid(schema_uuid):
     """extend() is an alias for join(left=True) when A → B."""
     # Clean up from previous tests
