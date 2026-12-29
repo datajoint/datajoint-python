@@ -9,9 +9,15 @@ import logging
 import multiprocessing as mp
 import signal
 import traceback
+import warnings
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Generator
 
+import numpy
+import pandas
+
 from . import provenance
+from .condition import Not
 from .errors import DataJointError, LostConnectionError
 from .expression import AndList, QueryExpression
 
@@ -30,6 +36,10 @@ logger = logging.getLogger(__name__.split(".")[0])
 # state, and it deadlocks. Pin to `fork` where available (all POSIX platforms);
 # fall back to the platform default elsewhere.
 _MP_START_METHOD = "fork" if "fork" in mp.get_all_start_methods() else None
+
+
+# Shown in messages. Single quotes: PostgreSQL reads "good" in double quotes as a column name.
+_KEY_SCOPE_EXAMPLE = "key_scope = Session & \"quality = 'good'\""
 
 
 # --- helper functions for multiprocessing --
@@ -76,6 +86,36 @@ def _call_populate1(key: dict[str, Any]) -> bool | tuple[dict[str, Any], Any]:
     return process.table._populate1(key, process.jobs, **process.populate_kwargs)
 
 
+def _mapping_attributes(condition: Any) -> set[str]:
+    """
+    Names of the attributes that the mappings in a restriction refer to.
+
+    Looks inside ``dj.Not``, ``dj.AndList``, and lists of conditions. Strings and
+    query expressions contribute no names: restriction checks strings itself.
+
+    Parameters
+    ----------
+    condition : any
+        A restriction, as accepted by the ``&`` operator.
+
+    Returns
+    -------
+    set[str]
+        Attribute names, without JSON paths.
+    """
+    if isinstance(condition, Not):
+        return _mapping_attributes(condition.restriction)
+    if isinstance(condition, Mapping):
+        return {name.split(".", 1)[0] for name in condition}
+    if isinstance(condition, numpy.void):
+        return set(condition.dtype.names or ())
+    if isinstance(condition, pandas.DataFrame):
+        return {name for name in (*condition.columns, *condition.index.names) if name is not None}
+    if isinstance(condition, (list, tuple, set, frozenset, numpy.ndarray)):
+        return set().union(*map(_mapping_attributes, condition))
+    return set()
+
+
 class AutoPopulate:
     """
     Mixin class that adds automated population to Table classes.
@@ -86,8 +126,13 @@ class AutoPopulate:
 
     Attributes
     ----------
+    key_scope : restriction or None
+        Restriction that narrows the keys to be populated, declared by the
+        subclass as a class attribute or a property. Default None: no
+        restriction. See Notes.
     key_source : QueryExpression
-        Query yielding keys to be populated. Default is join of FK parents.
+        Query yielding keys to be populated: the join of the parents referenced
+        from the primary key, restricted by ``key_scope``. Do not override.
     jobs : Job
         Job table (``~~table_name``) for distributed processing.
     upstream : Diagram
@@ -98,14 +143,75 @@ class AutoPopulate:
 
     Notes
     -----
-    Subclasses may override ``key_source`` to customize population scope.
+    To populate a subset of the default keys, declare ``key_scope``. The key
+    source is then ``default_key_source & key_scope``. ``key_scope`` may be
+    anything the ``&`` operator accepts: a condition on key attributes (a string
+    or a mapping), a table or query, ``dj.Not`` of these, or ``dj.AndList`` of
+    these. It never adds, drops, or renames key attributes.
+
+    The default key source has only the key attributes. To select keys by a
+    secondary attribute of a parent, restrict the parent and use it as the scope.
+    Tables match on attributes of the same name, so if the foreign key renames
+    attributes, rename them in the scope too, with ``proj()``.
+
+    A scope declared as a class attribute is evaluated when the class is defined;
+    a property is evaluated each time the key source is built.
+
+    Overriding ``key_source`` is deprecated: it gives a ``DeprecationWarning``
+    when the table is populated, and will become an error in a later release.
+    A class cannot have both ``key_scope`` and an overridden ``key_source``.
+
+    Examples
+    --------
+    ::
+
+        @schema
+        class SessionStats(dj.Computed):
+            definition = '''
+            -> Session
+            ---
+            n_trials : int32
+            '''
+
+            key_scope = Session & "quality = 'good'"
+
+    A batch with at least one member, and no member that lacks its result::
+
+        key_scope = dj.AndList([
+            Batch.Member,
+            dj.Not(Batch.Member - MemberResult),
+        ])
     """
 
-    _key_source = None
+    key_scope: Any = None
+    _key_source = None  # cached default key source, without key_scope
+    _key_source_override_warned = False  # set on each class that has been warned about
     _allow_insert = False
     _jobs = None
     _upstream = None  # memoized upstream trace for the current make(); built lazily on first use
     _upstream_key = None  # current make() key; not None iff executing inside make()
+
+    def __init_subclass__(cls, **kwargs):
+        """
+        Reject a class that has both ``key_scope`` and an overridden ``key_source``.
+
+        Raises
+        ------
+        DataJointError
+            If both are defined, in the class itself or in its bases.
+        """
+        super().__init_subclass__(**kwargs)
+        if cls._overrides_key_source() and inspect.getattr_static(cls, "key_scope") is not None:
+            raise DataJointError(
+                f"{cls.__name__} defines both `key_scope` and `key_source`. "
+                "An overridden `key_source` would ignore `key_scope`: remove the `key_source` override."
+            )
+
+    @classmethod
+    def _overrides_key_source(cls) -> bool:
+        """Whether the class replaces the ``key_source`` defined here."""
+        # getattr_static: accessing key_source on a table class would instantiate it
+        return inspect.getattr_static(cls, "key_source") is not AutoPopulate.__dict__["key_source"]
 
     @property
     def upstream(self):
@@ -234,17 +340,46 @@ class AutoPopulate:
         Query expression yielding keys to be populated.
 
         Returns the primary key values to be passed sequentially to ``make()``
-        when ``populate()`` is called. The default is the join of parent tables
-        referenced from the primary key.
+        when ``populate()`` is called: the join of the parent tables referenced
+        from the primary key, restricted by ``key_scope`` if the table declares it.
 
         Returns
         -------
         QueryExpression
             Expression yielding keys for population.
 
+        Raises
+        ------
+        DataJointError
+            If the primary key references no tables, or if a mapping in
+            ``key_scope`` names an attribute that is not in the key.
+
         Notes
         -----
-        Subclasses may override to change the scope or granularity of make calls.
+        Do not override this property. To populate a subset of the keys, declare
+        ``key_scope``.
+        """
+        key_source = self._default_key_source()
+        scope = self.key_scope
+        if scope is None:
+            return key_source
+        # A mapping restricts only by the attributes it shares with the query. In a scope,
+        # that would silently leave out part of the declared condition.
+        missing = sorted(_mapping_attributes(scope).difference(key_source.heading.names))
+        if missing:
+            raise DataJointError(
+                f"The key_scope of {type(self).__name__} names {', '.join(f'`{name}`' for name in missing)}, "
+                f"not found in the key source, which has only the key attributes: {', '.join(key_source.heading.names)}. "
+                "To select keys by another attribute, use a restricted table as the scope, "
+                f"such as {_KEY_SCOPE_EXAMPLE}."
+            )
+        return key_source & scope
+
+    def _default_key_source(self) -> QueryExpression:
+        """
+        Return the join of the parents referenced from the primary key.
+
+        Each parent contributes its primary key, renamed as in the foreign key.
         """
 
         def _rename_attributes(table, props):
@@ -325,6 +460,60 @@ class AutoPopulate:
         self.make_insert(key, *computed_result)
         yield
 
+    def _checked_key_source(self) -> QueryExpression:
+        """
+        Return ``key_source`` for use by ``populate()``, ``progress()``, and ``jobs.refresh()``.
+
+        An overridden ``key_source`` is checked to be a query, and the first use of the
+        class gives a ``DeprecationWarning``.
+        """
+        key_source = self.key_source
+
+        # key_source is a QueryExpression subclass -- trigger instantiation
+        if inspect.isclass(key_source) and issubclass(key_source, QueryExpression):
+            key_source = key_source()
+
+        if not isinstance(key_source, QueryExpression):
+            raise DataJointError("Invalid key_source value")
+
+        cls = type(self)
+        # vars(cls): a subclass of a class that was warned about gets its own warning
+        if cls._overrides_key_source() and not vars(cls).get("_key_source_override_warned"):
+            self._warn_key_source_override(key_source)
+            cls._key_source_override_warned = True
+        return key_source
+
+    def _warn_key_source_override(self, key_source: QueryExpression) -> None:
+        """Warn that the class overrides ``key_source``, naming any change to the key."""
+        message = (
+            f"{type(self).__name__} overrides `key_source`. This is deprecated and will become an error in a later "
+            "release. Declare `key_scope` instead: a restriction applied to the default key source, "
+            f"such as {_KEY_SCOPE_EXAMPLE}."
+        )
+        # The key of the default key source, also for a table whose primary key has no
+        # foreign keys: that table has no default key source, and its key here is empty.
+        parents = self.parents(primary=True, foreign_key_info=True)
+        default_key = {attr for _, props in parents for attr in props["attr_map"]}
+        override_key = set(key_source.primary_key)
+        changes = [
+            f"{verb} {', '.join(f'`{name}`' for name in sorted(names))}"
+            for verb, names in (("lacks", default_key - override_key), ("adds", override_key - default_key))
+            if names
+        ]
+        if changes:
+            message += (
+                f" The primary key of this override differs from that of the default key source: "
+                f"it {' and '.join(changes)}. A `key_scope` never changes the key."
+            )
+        # Attribute the warning to the first caller outside the library: by default,
+        # Python shows a DeprecationWarning only if it comes from the user's own script.
+        stacklevel = 1
+        frame = inspect.currentframe()
+        while frame is not None and frame.f_globals.get("__name__", "").split(".")[0] == __name__.split(".")[0]:
+            frame = frame.f_back
+            stacklevel += 1
+        warnings.warn(message, DeprecationWarning, stacklevel=stacklevel)
+
     def _jobs_to_do(self, restrictions: tuple) -> QueryExpression:
         """
         Return the query yielding keys to be computed.
@@ -343,14 +532,7 @@ class AutoPopulate:
             raise DataJointError(
                 "Cannot call populate on a restricted table. Instead, pass conditions to populate() as arguments."
             )
-        todo = self.key_source
-
-        # key_source is a QueryExpression subclass -- trigger instantiation
-        if inspect.isclass(todo) and issubclass(todo, QueryExpression):
-            todo = todo()
-
-        if not isinstance(todo, QueryExpression):
-            raise DataJointError("Invalid key_source value")
+        todo = self._checked_key_source()
 
         try:
             # check if target lacks any attributes from the primary key of key_source
