@@ -74,6 +74,11 @@ def test_build_path_requires_config(global_store):
     assert path.startswith("_schema/lab/subject/")
 
 
+@pytest.mark.parametrize("codec", [ContextCodec(), FilepathCodec()], ids=["schema", "filepath"])
+def test_get_backend_accepts_config_by_position(codec, global_store):
+    assert codec._get_backend("main", dj.config).protocol == "file"
+
+
 @pytest.mark.parametrize(
     "codec, value",
     [(ObjectCodec(), b"x"), (NpyCodec(), np.arange(3)), (FilepathCodec(), "a.txt"), (HashCodec(), b"a")],

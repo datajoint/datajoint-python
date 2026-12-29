@@ -216,7 +216,7 @@ class FilepathCodec(Codec):
         return ObjectRef.from_json(stored, backend=backend)
 
     @staticmethod
-    def _get_backend(store_name: str | None = None, *, config):
+    def _get_backend(store_name: str | None, config):
         """
         Get the store backend, confined to the store location unless
         ``allow_filepath_outside_store`` is set.

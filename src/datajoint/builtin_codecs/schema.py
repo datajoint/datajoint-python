@@ -183,13 +183,13 @@ class SchemaCodec(Codec, register=False):
             schema_prefix=schema_prefix,
         )
 
-    def _get_backend(self, store_name: str | None = None, *, config):
+    def _get_backend(self, store_name: str | None, config):
         """
         Get storage backend by name.
 
         Parameters
         ----------
-        store_name : str, optional
+        store_name : str or None
             Store name. If None, returns default store.
         config : Config
             The calling connection's config, from ``_codec_config()``.
