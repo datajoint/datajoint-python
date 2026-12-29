@@ -75,6 +75,18 @@ _TABLES = (Gc2Blob, Gc2Object, Gc2BlobOther, Gc2ObjectCopy, Gc2BlobCopy)
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
+def _share_files(target, source):
+    """
+    Copy rows with their references on the server, so that both tables use the same files.
+
+    Earlier versions did this for ``insert(query_expression)``, which now raises: such rows exist.
+    """
+    target, source = target(), source if isinstance(source, dj.expression.QueryExpression) else source()
+    fields = target.heading.names
+    columns = ", ".join(target.adapter.quote_identifier(name) for name in fields)
+    target.connection.query(f"INSERT INTO {target.full_table_name} ({columns}) {source.make_sql(fields)}")
+
+
 def _stored(table, attr, rid):
     """The raw stored metadata of one row's attribute."""
     conn = table.connection
@@ -265,7 +277,7 @@ def test_reference_model_of_orphans_and_units(schemas, tmp_path):
     assert len(folder_files) == 2
 
     # A row copied into another schema keeps its file alive after the source row goes.
-    Gc2ObjectCopy.insert(Gc2Object & {"rid": 3})
+    _share_files(Gc2ObjectCopy, Gc2Object & {"rid": 3})
     (Gc2Blob & "rid in (1, 2)").delete_quick()
     Gc2Object.delete_quick()
 
@@ -920,63 +932,6 @@ def test_clear_then_rollback_is_labeled_again(schemas, settle):
 
 
 # --------------------------------------------------------------------------- #
-# copies inside a long transaction
-# --------------------------------------------------------------------------- #
-def test_copy_in_long_transaction_against_purge(schemas, settle, other, backend):
-    """
-    A source row whose file was labeled while it was being written is copied by
-    a long transaction; the source row is deleted and a purge runs before the
-    copy commits. The file survives.
-    """
-    source, target = schemas
-    conn = source.connection
-    payload = np.arange(81)
-    Gc2Blob.insert1(dict(rid=1, payload=payload))
-    path = _stored(Gc2Blob, "payload", 1)["path"]
-    _set_label(conn, source.database, path)  # labeled while the row was being written
-
-    copier = dj.FreeTable(other, Gc2BlobCopy.full_table_name)
-    other.start_transaction()
-    try:
-        copier.insert(dj.FreeTable(other, Gc2Blob.full_table_name))
-        if backend == "postgresql":
-            # The copy cleared the label in the source schema's ~gc_mark.
-            assert path not in _labels(conn, source.database)
-            (Gc2Blob & "rid=1").delete_quick()
-            report = _collector(source).purge(dry_run=False, grace_seconds=0)
-            assert report["deleted"] == 0
-        else:
-            # InnoDB holds shared locks on the copied source row: the delete waits.
-            deleter = _Thread(lambda: (Gc2Blob & "rid=1").delete_quick())
-            deleter.start()
-            time.sleep(0.5)
-            assert deleter.is_alive()
-            report = _collector(source).purge(dry_run=False, grace_seconds=0)
-            assert report["deleted"] == 0 and report["unmarked"] == 1
-    except BaseException:
-        other.cancel_transaction()
-        raise
-    other.commit_transaction()
-    if backend != "postgresql":
-        deleter.join(30)
-        assert deleter.error is None
-    assert len(Gc2Blob()) == 0
-    assert _exists(path)
-    np.testing.assert_array_equal((Gc2BlobCopy & "rid=1").fetch1("payload"), payload)
-    assert _collector(source).collect(dry_run=False, grace_seconds=0)["deleted"] == 0
-    assert _exists(path)
-
-
-def test_copy_from_outer_join_succeeds_on_postgresql(schemas, backend):
-    source, _ = schemas
-    if backend != "postgresql":
-        pytest.skip("RETURNING applies to PostgreSQL")
-    Gc2Object.insert([dict(rid=1, results=b"one"), dict(rid=2, results=b"two")])
-    Gc2ObjectCopy.insert(Gc2Object.join(Gc2Object.proj(other="results") & "rid=1", left=True).proj("results"))
-    assert len(Gc2ObjectCopy()) == 2
-
-
-# --------------------------------------------------------------------------- #
 # restore
 # --------------------------------------------------------------------------- #
 def test_restore_waiting_for_purge_finds_label_gone(schemas, settle, other):
@@ -1141,7 +1096,7 @@ def test_scan_that_cannot_read_every_schema_keeps_files(schemas, backend, db_cre
     source, target = schemas
     Gc2Blob.insert1(dict(rid=1, payload=np.arange(77)))
     path = _stored(Gc2Blob, "payload", 1)["path"]
-    Gc2BlobCopy.insert(Gc2Blob)  # schema B now references the file in schema A's section
+    _share_files(Gc2BlobCopy, Gc2Blob)  # schema B now references the file in schema A's section
     (Gc2Blob & {"rid": 1}).delete_quick()
 
     root = source.connection

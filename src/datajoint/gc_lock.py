@@ -463,8 +463,7 @@ def check_unit(connection, path: str, store_name: str | None, config) -> None:
     """
     Clear the label of a unit that a write references without uploading, then check it exists.
 
-    Used for ``<object>`` values given as metadata with a ``path``, and for
-    the store-backed values copied by ``insert(query_expression)``. The label
+    Used for ``<object>`` values given as metadata with a ``path``. The label
     cleared is that of the unit the path belongs to (the object root of a path
     inside a folder object).
 
