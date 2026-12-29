@@ -240,7 +240,8 @@ class Blob:
         if isinstance(obj, np.ma.MaskedArray) and np.ma.flatten_mask(np.ma.getmaskarray(obj)).any():
             raise DataJointError(
                 "Cannot pack a masked array with masked elements: blobs do not store the mask. "
-                "Fill the masked elements first, for example with array.filled(np.nan)."
+                "Fill the masked elements first, for example with array.filled(np.nan) for floats. "
+                "NaN does not fit in an integer or date array, so choose another value for those."
             )
         # original mYm-based serialization from datajoint-matlab
         if isinstance(obj, MatCell):
