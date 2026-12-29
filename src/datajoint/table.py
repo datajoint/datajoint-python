@@ -855,6 +855,30 @@ class Table(QueryExpression):
         """
         return _staged_insert1(self)
 
+    def _refuse_shared_files(self, fields: list[str]) -> None:
+        """
+        Refuse an insert from a query that fills attributes kept in object storage.
+
+        The server would copy the stored references, not the files. The new rows
+        would then depend on files that belong to the source rows, and that garbage
+        collection may delete with them.
+
+        Raises
+        ------
+        DataJointError
+            If any of the fields is hash-addressed or schema-addressed in this table.
+        """
+        stored = {*self.heading.hash_objects, *self.heading.schema_objects}
+        shared = [name for name in fields if name in stored]
+        if shared:
+            raise DataJointError(
+                f"Cannot insert into {self.full_table_name} from a query: the values of "
+                f"{', '.join(f'`{name}`' for name in shared)} are files in object storage, and the new rows would "
+                "share the files of the source rows. Fetch the rows and insert them instead, so that they get files "
+                "of their own. First load the values that are fetched as references, "
+                "such as `.load()` for <npy@> and `.read()` or `.download()` for <object@>."
+            )
+
     def insert(
         self,
         rows,
@@ -875,6 +899,8 @@ class Table(QueryExpression):
             sequence, or a query expression with the same heading as self, or
             (b) a pathlib.Path object specifying a path relative to the current
             directory with a CSV file, the contents of which will be inserted.
+            A query expression is inserted on the server and cannot fill an attribute
+            that keeps its values in object storage, such as ``<blob@>`` or ``<npy@>``.
         replace : bool, optional
             If True, replaces the existing tuple.
         skip_duplicates : bool, optional
@@ -944,6 +970,7 @@ class Table(QueryExpression):
                 except StopIteration:
                     pass
             fields = list(name for name in rows.heading if name in self.heading)
+            self._refuse_shared_files(fields)
             # Carry provenance across rather than leaving the copies NULL. A row
             # copied from another table did not originate here, so the source's
             # record is the true one; re-stamping it with this moment would claim
