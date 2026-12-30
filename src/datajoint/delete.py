@@ -28,11 +28,11 @@ import decimal
 import logging
 import re
 import uuid
-from contextlib import contextmanager
 from typing import Any
 
 from .errors import DataJointError, IntegrityError
 from .expand import And, Keys, Passed, and_, compile_term
+from .table import _cancel_interrupted_transaction, _discard_transaction
 from .utils import user_choice
 
 logger = logging.getLogger(__name__.split(".")[0])
@@ -280,8 +280,8 @@ class Deletion:
     It is a context manager and an iterator. Entering the ``with`` block opens
     the transaction, builds the diagram, and reads the keys the delete needs.
     Each ``next()`` deletes from one table, leaves first, and returns the full
-    table name and the number of rows deleted. Leaving the block commits if every
-    table was deleted from, and otherwise rolls back. The locks that the deletes
+    table name and the number of rows deleted. Leaving the block commits if the
+    iteration ran to its end, and otherwise rolls back. The locks that the deletes
     take are held until then.
 
     Parameters
@@ -312,7 +312,8 @@ class Deletion:
         self._keys = KeyLists(connection)
         self._diagram: Any = None  # the Diagram, once built
         self._steps: list = []  # the DELETEs still to run, in order
-        # "new", then "open" inside the block, "stopped" if it failed or was cancelled there, and "closed" after it
+        # "new", then "open" inside the block, "finished" once the iteration ended with the counts verified,
+        # "stopped" if the delete failed or was cancelled there, and "closed" after the block
         self._state = "new"
 
     def __enter__(self) -> Deletion:
@@ -324,12 +325,16 @@ class Deletion:
                     "delete_iter() cannot open a transaction within an ongoing transaction. "
                     "Set transaction=False to delete within the ongoing transaction."
                 )
-            self._connection.start_transaction()
         self._state = "open"
-        with self._roll_back_on_error():
+        try:
+            if self._transaction:
+                self._connection.start_transaction()
             self._diagram = self._build()
             self._steps = self._diagram._delete_steps(self._keys)
-        return self
+            return self
+        except BaseException as error:
+            self._fail(error)
+            raise
 
     def __iter__(self) -> Deletion:
         return self
@@ -341,30 +346,33 @@ class Deletion:
                 "with table.delete_iter() as deletion: for table, rows in deletion: ..."
             )
         if self._state == "open":
-            with self._roll_back_on_error():
+            try:
                 self._check_transaction()
                 if self._steps:
                     name, restriction = self._steps[0]
                     self.rows[name] = 0 if restriction is None else self._keys.delete(name, restriction)
                     del self._steps[0]
                     return name, self.rows[name]
-                self._verify()
+                if self._expected is not None:
+                    _check_counts(self.rows, self._expected, self._transaction)
+            except BaseException as error:
+                self._fail(error)
+                raise
+            self._state = "finished"
         raise StopIteration
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         try:
-            if self._state != "open":
-                return
-            if exc_type is not None:
+            if exc_type is not None and self._state in ("open", "finished"):
                 self._roll_back(interrupted=True)
-            elif self._steps:
+            elif self._state == "open":  # the block ended before the iteration did
                 self._roll_back()
-            else:
-                with self._roll_back_on_error():
-                    self._check_transaction()
-                    self._verify()  # the loop may have ended with a break after the last table
-                if self._transaction:
-                    self._commit()
+            elif self._state == "finished" and self._transaction:
+                self._commit()
+        except BaseException:
+            if self._transaction and self._connection._in_transaction:  # interrupted before the commit began
+                _cancel_interrupted_transaction(self._connection)
+            raise
         finally:
             self._state = "closed"
             self._keys = KeyLists(self._connection)  # frees the keys, if the caller keeps this object for its rows
@@ -389,12 +397,8 @@ class Deletion:
             )
         if self._state in ("new", "closed"):
             raise DataJointError("A delete can be cancelled only inside its with block.")
-        if self._state == "open":
+        if self._state in ("open", "finished"):
             self._roll_back()
-
-    def _verify(self) -> None:
-        if self._expected is not None:
-            _check_counts(self.rows, self._expected, self._transaction)
 
     def _check_transaction(self) -> None:
         """Raise if the delete's own transaction ended inside the block: later deletes would commit one by one."""
@@ -412,27 +416,30 @@ class Deletion:
         the transaction. ``interrupted`` means that an exception is on its way to
         the caller; the failure is then logged instead of raised.
         """
-        from .table import _cancel_interrupted_transaction, _discard_transaction
-
-        self._state = "stopped"
-        if not self._transaction:
-            return
-        self.rows = dict.fromkeys(self.rows, 0)
-        if interrupted:
-            _cancel_interrupted_transaction(self._connection)
-            return
         try:
-            self._connection.cancel_transaction()
-        except BaseException:
-            _discard_transaction(self._connection)
-            raise
+            if self._transaction and self._connection._in_transaction:
+                if interrupted:
+                    _cancel_interrupted_transaction(self._connection)
+                else:
+                    try:
+                        self._connection.cancel_transaction()
+                    except BaseException:
+                        _discard_transaction(self._connection)
+                        raise
+        finally:
+            self._state = "stopped"
+            if self._transaction:
+                self.rows = dict.fromkeys(self.rows, 0)
 
     def _commit(self) -> None:
-        from .table import _discard_transaction
-
         try:
+            self._check_transaction()
             self._connection.commit_transaction()
         except BaseException as error:
+            if not self._connection._in_transaction:  # it ended in the block, or the server rolled it back
+                if isinstance(error, DataJointError):
+                    self.rows = dict.fromkeys(self.rows, 0)
+                raise
             # Ctrl-C or an error during COMMIT: the server may or may not have
             # committed, and the connection may be out of step with it
             logger.warning(
@@ -442,13 +449,11 @@ class Deletion:
             _discard_transaction(self._connection)
             raise
 
-    @contextmanager
-    def _roll_back_on_error(self):
-        """Roll back if a step of the delete fails or is interrupted, and explain a foreign key that blocks it."""
-        try:
-            yield
-        except IntegrityError as error:
-            self._roll_back()
+    def _fail(self, error: BaseException) -> None:
+        """Roll back after a step of the delete failed or was interrupted, and explain a foreign key that blocked it."""
+        # KeyboardInterrupt (Ctrl-C) and SystemExit are not Exceptions
+        self._roll_back(interrupted=not isinstance(error, Exception))
+        if isinstance(error, IntegrityError):
             match = self._connection.adapter.parse_foreign_key_error(error.args[0]) if error.args else None
             child = f" from {match['child']}" if match else ""
             raise DataJointError(
@@ -458,13 +463,6 @@ class Deletion:
                 "that references these rows in a schema that is not loaded or that this connection cannot "
                 "see. Activate every dependent schema before deleting." + _off_route_note(self._connection, self._diagram)
             ) from None
-        except Exception:
-            self._roll_back()
-            raise
-        except BaseException:
-            # KeyboardInterrupt (Ctrl-C) or SystemExit while deleting
-            self._roll_back(interrupted=True)
-            raise
 
 
 def run_delete(connection, build, transaction: bool, prompt: bool | None, expected: dict | None) -> dict:

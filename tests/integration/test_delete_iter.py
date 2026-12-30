@@ -12,7 +12,7 @@ import pytest
 
 import datajoint as dj
 from datajoint.delete import KeyLists
-from datajoint.errors import DataJointError, LostConnectionError
+from datajoint.errors import DataJointError, DuplicateError, LostConnectionError
 
 
 @pytest.fixture
@@ -175,15 +175,40 @@ def test_leaving_without_iterating_rolls_back(tables):
     assert_rolled_back_and_usable(tables)
 
 
-def test_break_after_the_last_table_commits(tables):
-    """Every table was deleted from, so leaving the loop there is not leaving early."""
+def test_break_on_the_last_table_rolls_back(tables):
+    """The loop did not end: a caller that stops at the counts of the last table keeps every row."""
     Subject = tables[0]
-    with (Subject & {"subject_id": 1}).delete_iter() as deletion:
-        for table, _ in deletion:
-            if table == Subject.full_table_name:
+    with Subject.delete_iter() as deletion:
+        for table, count in deletion:
+            if table == Subject.full_table_name and count > 1:
                 break
-    assert deletion.rows[Subject.full_table_name] == 1
-    assert rows(tables) == WITHOUT_ONE_SUBJECT
+    assert not any(deletion.rows.values())
+    assert_rolled_back_and_usable(tables)
+
+
+def test_caught_error_in_the_block(tables):
+    """On PostgreSQL, a failed statement ends the transaction: leaving the block raises instead of reporting a delete."""
+    Subject = tables[0]
+    (Subject & {"subject_id": 3}).delete(prompt=False)
+    connection = Subject.connection
+
+    def delete():
+        with (Subject & {"subject_id": 1}).delete_iter() as deletion:
+            for _ in deletion:
+                pass
+            with pytest.raises(DuplicateError):
+                Subject.insert1({"subject_id": 2})
+        return deletion
+
+    if connection.adapter.backend == "postgresql":
+        with pytest.raises(DataJointError, match="not committed"):
+            delete()
+        assert rows(tables) == WITHOUT_ONE_SUBJECT
+    else:
+        assert delete().rows[Subject.full_table_name] == 1
+        assert rows(tables) == [1, 2, 2, 4]
+    assert not connection.in_transaction
+    Subject.insert1({"subject_id": 4})  # the connection still works
 
 
 @pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
@@ -332,9 +357,8 @@ def test_verify_match_commits(tables):
     assert rows(tables) == WITHOUT_ONE_SUBJECT
 
 
-@pytest.mark.parametrize("last_step", ["end the loop", "break"])
-def test_verify_mismatch_rolls_back(tables, last_step):
-    """The counts are compared after the last table, also when the caller breaks there."""
+def test_verify_mismatch_rolls_back(tables):
+    """The counts are compared after the last table."""
     Subject, Session, Scan = tables
     preview = Subject.cascade()
     preview.counts()
@@ -344,8 +368,6 @@ def test_verify_mismatch_rolls_back(tables, last_step):
         with preview.delete_iter(verify=True) as deletion:
             for table, _ in deletion:
                 seen.append(table)
-                if last_step == "break" and len(seen) == 4:
-                    break
     assert seen == leaves_first(tables)
     assert not Subject.connection.in_transaction
     assert rows(tables) == [3, 7, 6, 12]

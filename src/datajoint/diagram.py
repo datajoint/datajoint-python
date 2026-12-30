@@ -1116,11 +1116,12 @@ class Diagram:  # noqa: C901
         It deletes the same rows as ``delete()``, in the same order, without a
         prompt. The caller runs the delete in a ``with`` block, sees the number of
         rows deleted from each table as it goes, and decides whether to keep the
-        result: leaving the block commits if every table was deleted from.
-        Leaving it earlier, with ``break`` or an exception, or calling
-        ``cancel()`` on the result rolls everything back. The locks that the
-        deletes take are held until the block ends, so other sessions that write
-        to the same rows wait until then.
+        result: leaving the block commits if the loop ran to its end. Leaving the
+        loop with ``break``, an exception, or ``cancel()`` on the result rolls
+        everything back. The locks that the deletes take are held until the block
+        ends, so other sessions that write to the same rows wait until then. Do not
+        declare, alter, or drop tables or schemas in the block: MySQL commits the
+        deletes when it runs such a statement.
 
         Parameters
         ----------
@@ -1128,7 +1129,9 @@ class Diagram:  # noqa: C901
             If True (default), delete in a transaction of its own, opened on
             entering the block; raises if a transaction is already open. With
             False, the delete runs in the caller's transaction, if any, and
-            neither commits nor rolls back.
+            neither commits nor rolls back: ``cancel()`` raises, and leaving the
+            loop early keeps the rows deleted so far as part of the caller's
+            transaction, or deleted for good if there is none.
         verify : bool or dict, optional
             As for ``delete()``: ``True`` compares the number of rows deleted from
             each table with the diagram's last ``counts()``; a ``dict`` gives the
