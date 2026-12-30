@@ -97,11 +97,11 @@ def _add(master, key, n_items):
 def _backdate(jobs):
     """Make every job older than the default stale_timeout."""
     for key in jobs.keys():
-        jobs.update1({**key, "created_time": datetime(2000, 1, 1)})
+        jobs.update1({**key, "_created_time": datetime(2000, 1, 1)})
 
 
 def _statuses(jobs):
-    return {row["profile_id"]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row["profile_id"]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 def test_refresh_removes_jobs_of_vanished_keys(pipeline):
@@ -207,7 +207,7 @@ def _add_master(Master, master_id, n_parts=3):
 
 
 def _master_statuses(jobs):
-    return {row["master_id"]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row["master_id"]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 def _populate_and_vanish(Master, Summary):

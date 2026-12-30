@@ -11,15 +11,37 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import re
 import subprocess
 
 from .condition import AndList, Not, make_condition
 from .errors import DataJointError, DuplicateError
 from .heading import Heading
-from .table import Table
+from .table import FreeTable, Table, _jobs_table_namesake
 
 ERROR_MESSAGE_LENGTH = 2047
 TRUNCATION_APPENDIX = "...truncated"
+
+# The attributes of a jobs table besides the key of its table. No other table can declare
+# a name with a leading underscore, so a key attribute may be named status, user, or pid.
+# In a jobs table, unlike in other tables, such an attribute is not hidden.
+JOBS_ATTRIBUTES = f"""
+    _status              : enum('pending', 'reserved', 'success', 'error', 'ignore')
+    _priority            : int8
+    _created_time=CURRENT_TIMESTAMP(3) : datetime(3)
+    _scheduled_time=CURRENT_TIMESTAMP(3) : datetime(3)
+    _reserved_time=null  : datetime(3)
+    _completed_time=null : datetime(3)
+    _duration=null       : float64
+    _error_message=""    : varchar({ERROR_MESSAGE_LENGTH})
+    _error_stack=null    : <blob>
+    _user=""             : varchar(255)
+    _host=""             : varchar(255)
+    _pid=0               : int32
+    _connection_id=0     : int64
+    _version=""          : varchar(64)
+""".strip()
+JOBS_ATTRIBUTE_NAMES = tuple(re.findall(r"^\s*(_\w+)", JOBS_ATTRIBUTES, re.MULTILINE))
 
 logger = logging.getLogger(__name__.split(".")[0])
 
@@ -118,15 +140,15 @@ class Job(Table):
     target : Table
         The auto-populated table this jobs table manages.
     pending : QueryExpression
-        Query for jobs with ``status='pending'``.
+        Query for jobs with ``_status='pending'``.
     reserved : QueryExpression
-        Query for jobs with ``status='reserved'``.
+        Query for jobs with ``_status='reserved'``.
     errors : QueryExpression
-        Query for jobs with ``status='error'``.
+        Query for jobs with ``_status='error'``.
     completed : QueryExpression
-        Query for jobs with ``status='success'``.
+        Query for jobs with ``_status='success'``.
     ignored : QueryExpression
-        Query for jobs with ``status='ignore'``.
+        Query for jobs with ``_status='ignore'``.
 
     Examples
     --------
@@ -177,6 +199,40 @@ class Job(Table):
     def definition(self):
         return self._definition
 
+    def check_heading(self) -> None:
+        """
+        Raise an error if the jobs table is not declared, or does not match the one that would be declared now.
+
+        The attribute names are compared. They differ when another version of
+        DataJoint declared the jobs table, when an earlier table of the same name
+        left it, or when a table whose name differs only in its leading underscores
+        shares it. Used as it is, such a jobs table would match the wrong keys and
+        skip work without an error.
+        """
+        if not self.is_declared:
+            raise missing_jobs_table_error(self)
+        key = [name for name, _ in self._pk_attrs]
+        found = (set(self.heading.primary_key), set(self.heading.secondary_attributes))
+        if found == (set(key), set(JOBS_ATTRIBUTE_NAMES)):
+            return
+        target = self._target.full_table_name
+        namesake = _jobs_table_namesake(self._target)
+        if namesake is not None and found[0] != set(key):
+            # Dropping it would discard the other table's job records
+            raise DataJointError(
+                f"Jobs table {self.full_table_name} has primary key {self.heading.primary_key}, but the jobs table "
+                f"of {target} needs {key}: {target} and {namesake.full_table_name} share this jobs table, and their "
+                f"primary keys differ. Rename one of the two tables to give it a jobs table of its own."
+            )
+        connection = "dj.conn()" if type(self._target) is FreeTable else f"{type(self._target).__name__}.connection"
+        raise DataJointError(
+            f"Jobs table {self.full_table_name} does not match {target}: it was declared by another version of "
+            f"DataJoint or left by an earlier table of the same name. It has primary key {self.heading.primary_key} "
+            f"and attributes {self.heading.secondary_attributes}, and needs primary key {key} and attributes "
+            f"{list(JOBS_ATTRIBUTE_NAMES)}. Drop it with dj.FreeTable({connection}, {self.full_table_name!r})"
+            f".drop_quick(), then declare a new one with schema.declare_jobs()."
+        )
+
     @property
     def target(self):
         """The auto-populated table this jobs table manages."""
@@ -215,21 +271,8 @@ class Job(Table):
     # Job queue for {self._target.full_table_name}
     {pk_lines}
     ---
-    status          : enum('pending', 'reserved', 'success', 'error', 'ignore')
-    priority        : int8
-    created_time=CURRENT_TIMESTAMP(3) : datetime(3)
-    scheduled_time=CURRENT_TIMESTAMP(3) : datetime(3)
-    reserved_time=null  : datetime(3)
-    completed_time=null : datetime(3)
-    duration=null   : float64
-    error_message="" : varchar({ERROR_MESSAGE_LENGTH})
-    error_stack=null : <blob>
-    user=""         : varchar(255)
-    host=""         : varchar(255)
-    pid=0           : int32
-    connection_id=0 : int64
-    version=""      : varchar(64)
-    INDEX (status, priority, scheduled_time)
+    {JOBS_ATTRIBUTES}
+    INDEX (_status, _priority, _scheduled_time)
     """
 
     def _get_fk_derived_pk_attrs(self) -> list[tuple[str, str]]:
@@ -314,9 +357,9 @@ class Job(Table):
         Returns
         -------
         Job
-            Restricted query with ``status='pending'``.
+            Restricted query with ``_status='pending'``.
         """
-        return self & "status='pending'"
+        return self & "_status='pending'"
 
     @property
     def reserved(self) -> "Job":
@@ -326,9 +369,9 @@ class Job(Table):
         Returns
         -------
         Job
-            Restricted query with ``status='reserved'``.
+            Restricted query with ``_status='reserved'``.
         """
-        return self & "status='reserved'"
+        return self & "_status='reserved'"
 
     @property
     def errors(self) -> "Job":
@@ -338,9 +381,9 @@ class Job(Table):
         Returns
         -------
         Job
-            Restricted query with ``status='error'``.
+            Restricted query with ``_status='error'``.
         """
-        return self & "status='error'"
+        return self & "_status='error'"
 
     @property
     def ignored(self) -> "Job":
@@ -350,9 +393,9 @@ class Job(Table):
         Returns
         -------
         Job
-            Restricted query with ``status='ignore'``.
+            Restricted query with ``_status='ignore'``.
         """
-        return self & "status='ignore'"
+        return self & "_status='ignore'"
 
     @property
     def completed(self) -> "Job":
@@ -362,9 +405,9 @@ class Job(Table):
         Returns
         -------
         Job
-            Restricted query with ``status='success'``.
+            Restricted query with ``_status='success'``.
         """
-        return self & "status='success'"
+        return self & "_status='success'"
 
     # -------------------------------------------------------------------------
     # Core job management methods
@@ -424,8 +467,7 @@ class Job(Table):
         5. Remove pending jobs whose keys are already in the target, at any age.
            ``populate(reserve_jobs=True)`` does not reserve them.
         """
-        if not self.is_declared:
-            raise missing_jobs_table_error(self)
+        self.check_heading()
 
         # Get defaults from config
         if priority is None:
@@ -439,9 +481,7 @@ class Job(Table):
         key_source = self._target.key_source
         if restrictions:
             key_source = key_source & AndList(restrictions)
-        # Restrict the jobs table by primary key only: a secondary attribute of a custom
-        # key_source that shares a name with a jobs column (user, host, duration, version)
-        # would otherwise be matched too.
+        # A job is matched by its primary key only
         key_source = key_source.proj()
 
         # Keys that need jobs: in key_source, not in target, not in jobs
@@ -457,9 +497,9 @@ class Job(Table):
             for key in new_key_list:
                 job_entry = {
                     **key,
-                    "status": "pending",
-                    "priority": priority,
-                    "scheduled_time": scheduled_time,
+                    "_status": "pending",
+                    "_priority": priority,
+                    "_scheduled_time": scheduled_time,
                 }
                 try:
                     self.insert1(job_entry, ignore_extra_fields=True)
@@ -471,16 +511,14 @@ class Job(Table):
         if self.connection._config.jobs.keep_completed:
             # Success jobs whose keys are in key_source but not in target
             # Disable semantic_check for Job table operations (job table PK has different lineage than target)
-            # Match on the target's primary key only: its secondary attributes may share names
-            # with jobs columns (duration, version, user, host), and a completed job would then
-            # count as missing from the target and be re-pended.
+            # Match on the target's primary key only
             success_to_repend = self.completed.restrict(key_source, semantic_check=False).restrict(
                 Not(self._target.proj()), semantic_check=False
             )
             repend_keys = success_to_repend.keys()
             for key in repend_keys:
                 (self & key).delete_quick()
-                self.insert1({**key, "status": "pending", "priority": priority})
+                self.insert1({**key, "_status": "pending", "_priority": priority})
                 result["re_pended"] += 1
 
         # 3. Remove jobs whose keys have vanished. Judge against the unrestricted key_source:
@@ -491,7 +529,7 @@ class Job(Table):
         # 3a. Success and error records describe rows that no longer exist once their key
         # has left both key_source and the target, regardless of age.
         result["removed"] += (
-            (vanished & "status in ('success', 'error')")
+            (vanished & "_status in ('success', 'error')")
             .restrict(Not(self._target.proj()), semantic_check=False)
             .delete_quick(get_count=True)
         )
@@ -499,20 +537,20 @@ class Job(Table):
         # 3b. Remove stale jobs (not ignore status) once older than stale_timeout, a grace period
         # for a key_source that is still being filled. stale_timeout=0 means no grace period.
         # Age is judged on the server's CURRENT_TIMESTAMP for consistent timing.
-        stale_jobs = vanished & "status != 'ignore'"
+        stale_jobs = vanished & "_status != 'ignore'"
         if stale_timeout > 0:
             stale_interval = self.adapter.interval_expr(stale_timeout, "second")
-            stale_jobs = stale_jobs & f"created_time < CURRENT_TIMESTAMP - {stale_interval}"
+            stale_jobs = stale_jobs & f"_created_time < CURRENT_TIMESTAMP - {stale_interval}"
         result["removed"] += stale_jobs.delete_quick(get_count=True)
 
         # 4. Handle orphaned reserved jobs - use server CURRENT_TIMESTAMP for consistent timing
         if orphan_timeout is not None and orphan_timeout > 0:
             orphan_interval = self.adapter.interval_expr(orphan_timeout, "second")
-            orphaned_jobs = self.reserved & f"reserved_time < CURRENT_TIMESTAMP - {orphan_interval}"
+            orphaned_jobs = self.reserved & f"_reserved_time < CURRENT_TIMESTAMP - {orphan_interval}"
 
             for key in orphaned_jobs.keys():
                 (self & key).delete_quick()
-                self.insert1({**key, "status": "pending", "priority": priority})
+                self.insert1({**key, "_status": "pending", "_priority": priority})
                 result["orphaned"] += 1
 
         # 5. Pending jobs whose keys are already in the target have nothing left to do:
@@ -548,8 +586,8 @@ class Job(Table):
         """
         Attempt to reserve a pending job for processing.
 
-        Atomically updates status to ``'reserved'`` if currently ``'pending'``
-        and ``scheduled_time <= now``, using a single UPDATE with a WHERE clause
+        Atomically updates ``_status`` to ``'reserved'`` if currently ``'pending'``
+        and ``_scheduled_time <= now``, using a single UPDATE with a WHERE clause
         that includes the status check. This prevents race conditions where
         multiple workers could reserve the same job simultaneously.
 
@@ -566,12 +604,12 @@ class Job(Table):
         pk = self._get_pk(key)
         where = make_condition(self, pk, set())
         qi = self.adapter.quote_identifier
-        assignments = ", ".join(f"{qi(k)}=%s" for k in ("status", "host", "pid", "connection_id", "user", "version"))
+        assignments = ", ".join(f"{qi(k)}=%s" for k in ("_status", "_host", "_pid", "_connection_id", "_user", "_version"))
         query = (
             f"UPDATE {self.full_table_name} "
-            f"SET {assignments}, {qi('reserved_time')}=CURRENT_TIMESTAMP(3) "
-            f"WHERE {where} AND {qi('status')}='pending' "
-            f"AND {qi('scheduled_time')} <= CURRENT_TIMESTAMP(3)"
+            f"SET {assignments}, {qi('_reserved_time')}=CURRENT_TIMESTAMP(3) "
+            f"WHERE {where} AND {qi('_status')}='pending' "
+            f"AND {qi('_scheduled_time')} <= CURRENT_TIMESTAMP(3)"
         )
         args = [
             "reserved",
@@ -603,16 +641,16 @@ class Job(Table):
         - If False: deletes the job entry
         """
         if self.connection._config.jobs.keep_completed:
-            # Server time at the column's datetime(3) precision, as reserve() writes reserved_time
+            # Server time at the column's datetime(3) precision, as reserve() writes _reserved_time
             server_now = self.connection.query("SELECT CURRENT_TIMESTAMP(3)").fetchone()[0]
             pk = self._get_pk(key)
             update_row = {
                 **pk,
-                "status": "success",
-                "completed_time": server_now,
+                "_status": "success",
+                "_completed_time": server_now,
             }
             if duration is not None:
-                update_row["duration"] = duration
+                update_row["_duration"] = duration
             self.update1(update_row)
         else:
             (self & key).delete_quick()
@@ -633,18 +671,18 @@ class Job(Table):
         if len(error_message) > ERROR_MESSAGE_LENGTH:
             error_message = error_message[: ERROR_MESSAGE_LENGTH - len(TRUNCATION_APPENDIX)] + TRUNCATION_APPENDIX
 
-        # Server time at the column's datetime(3) precision, as reserve() writes reserved_time
+        # Server time at the column's datetime(3) precision, as reserve() writes _reserved_time
         server_now = self.connection.query("SELECT CURRENT_TIMESTAMP(3)").fetchone()[0]
 
         pk = self._get_pk(key)
         update_row = {
             **pk,
-            "status": "error",
-            "completed_time": server_now,
-            "error_message": error_message,
+            "_status": "error",
+            "_completed_time": server_now,
+            "_error_message": error_message,
         }
         if error_stack is not None:
-            update_row["error_stack"] = error_stack
+            update_row["_error_stack"] = error_stack
 
         self.update1(update_row)
 
@@ -653,7 +691,7 @@ class Job(Table):
         Mark a job to be ignored (skipped during populate).
 
         If the key doesn't exist in the jobs table, inserts it with
-        ``status='ignore'``. If it exists, updates the status to ``'ignore'``.
+        ``_status='ignore'``. If it exists, updates the status to ``'ignore'``.
 
         Parameters
         ----------
@@ -662,10 +700,10 @@ class Job(Table):
         """
         pk = self._get_pk(key)
         if pk in self:
-            self.update1({**pk, "status": "ignore"})
+            self.update1({**pk, "_status": "ignore"})
         else:
             priority = self.connection._config.jobs.default_priority
-            self.insert1({**pk, "status": "ignore", "priority": priority})
+            self.insert1({**pk, "_status": "ignore", "_priority": priority})
 
     def progress(self) -> dict:
         """
@@ -686,9 +724,12 @@ class Job(Table):
                 "ignore": 0,
                 "total": 0,
             }
+        self.check_heading()
 
         # Query status counts
-        result = self.connection.query(f"SELECT status, COUNT(*) as n FROM {self.full_table_name} GROUP BY status").fetchall()
+        result = self.connection.query(
+            f"SELECT _status, COUNT(*) as n FROM {self.full_table_name} GROUP BY _status"
+        ).fetchall()
 
         counts = {
             "pending": 0,
