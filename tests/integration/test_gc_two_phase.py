@@ -862,6 +862,41 @@ def test_refused_delete_of_a_hash_file_leaves_label_unclaimed(schemas, settle):
     np.testing.assert_array_equal((Gc2Blob & "rid=2").fetch1("payload"), payload)
 
 
+def test_refused_delete_of_the_last_file_of_a_folder_keeps_the_claim(schemas, settle, tmp_path):
+    """A folder that an earlier purge left with one file is still partly deleted when that file is refused."""
+    source, _ = schemas
+    conn = source.connection
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "a.txt").write_text("a")
+    (folder / "b.txt").write_text("b")
+    Gc2Object.insert1(dict(rid=1, results=folder))
+    stored = _stored(Gc2Object, "results", 1)
+    path = stored["path"]
+    Gc2Object.delete_quick()
+    collector = _collector(source)
+    collector.mark(dry_run=False)
+    fs = collector.backend.fs
+    rm_file = fs.rm_file
+
+    def refuse_manifest(full_path):
+        if full_path.endswith(".manifest.json"):
+            raise PermissionError("access denied")
+        rm_file(full_path)
+
+    fs.rm_file = refuse_manifest
+    try:
+        for deleted in (2, 0):  # the second run finds the manifest alone
+            report = collector.purge(dry_run=False, grace_seconds=0)
+            assert report["errors"] == 1 and report["deleted"] == deleted
+            assert _labels(conn, source.database)[path][0] is True
+    finally:
+        del fs.rm_file
+    with pytest.raises(DataJointError, match="interrupted"):
+        Gc2Object.insert1(dict(rid=2, results=stored))
+    assert len(Gc2Object()) == 0
+
+
 def test_label_shared_by_two_stores_claimed_by_one(schemas, settle):
     """A purge of the other store leaves the claimed label in place."""
     source, _ = schemas

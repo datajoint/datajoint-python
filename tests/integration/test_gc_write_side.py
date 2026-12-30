@@ -170,7 +170,7 @@ def test_gc_mark_created_with_first_table_and_hidden(schemas):
     assert "~gc_mark" not in source.list_tables()
     assert not any("gc_mark" in name for name in source.list_tables())
     diagram = dj.Diagram(source)
-    assert not any("gc_mark" in str(node) for node in diagram.nodes())
+    assert not any("gc_mark" in node.full_table_name for node in diagram)
     assert _labels(conn, source.database) == {}
 
 
