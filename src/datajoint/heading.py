@@ -547,7 +547,7 @@ class Heading:
             as_dict=True,
         ).fetchone()
         if info is None:
-            raise DataJointError(f"The table {database}.{table_name} is not defined.")
+            raise DataJointError(f"The table {database}.{table_name} is not defined, or you have no access to it.")
         # Normalize table_comment to comment for backward compatibility
         self._table_status = {k.lower(): v for k, v in info.items()}
         if "table_comment" in self._table_status:
