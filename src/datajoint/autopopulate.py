@@ -1056,6 +1056,7 @@ class AutoPopulate:
                 ):  # raise error if fetched data has changed
                     raise DataJointError("Referential integrity failed! The `make_fetch` data has changed")
                 gen.send(computed_result)  # insert
+            self.connection.commit_transaction()  # raises if the server did not commit
 
         except _KeyVanished as error:
             # Another session deleted a row the key references after the key was
@@ -1096,7 +1097,6 @@ class AutoPopulate:
                 logger.error(error)
                 return key, error if return_exception_objects else error_message
         else:
-            self.connection.commit_transaction()
             duration = time.monotonic() - started
             logger.jobs(f"Success making {key} -> {self.full_table_name}")
 
