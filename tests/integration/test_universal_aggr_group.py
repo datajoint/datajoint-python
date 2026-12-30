@@ -96,9 +96,9 @@ def test_group_is_union_with_secondary_attributes(tables):
     union = (Parent & "parent_id < 3") + (ParentInfo & "parent_id > 1")
     assert len(union) == 3
     assert dj.U().aggr(union, n="count(*)").fetch1("n") == 3
-    assert as_dict(dj.U("label").aggr(union, n="count(*)"), "label", "n") == {"a": 1, "b": 1, None: 1}
-    # info comes only from the second operand
-    assert as_dict(dj.U("info").aggr(union, n="count(*)"), "info", "n") == {"y": 1, "z": 1, None: 1}
+    assert as_dict(dj.U("label").aggr(union, n="count(*)"), "label", "n") == {"a": 1, "b": 1}
+    # info comes only from the second operand; the rows without it belong to no group
+    assert as_dict(dj.U("info").aggr(union, n="count(*)"), "info", "n") == {"y": 1, "z": 1}
 
 
 def test_group_is_aggregation(tables):

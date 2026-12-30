@@ -5,7 +5,7 @@ import pytest
 
 from datajoint import DataJointError
 
-from tests.schema_uuid import Basic, Item, Topic
+from tests.schema_uuid import Basic, Item, Topic, Word
 
 
 def test_uuid(schema_uuid):
@@ -69,4 +69,4 @@ def test_uuid_dependencies(schema_uuid):
     ):
         Topic().add(word)
     Item.populate()
-    assert Item().progress() == (0, len(Topic()))
+    assert Item().progress() == (0, len(Topic()) * len(Word()))
