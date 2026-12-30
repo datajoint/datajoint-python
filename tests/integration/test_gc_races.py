@@ -301,7 +301,7 @@ def test_unregistered_codec_in_a_binary_column_does_not_block_mark(schemas, pref
     _create_raw_table(conn, third, ":<no_such_codec_here>: adapted attribute")
     try:
         _orphan_blob(np.arange(92))
-        report = _collector(source).mark(dry_run=False)
+        report = _collector(source, reference_schemas=[third]).mark(dry_run=False)
         assert report["scan_errors"] == [] and report["marked"] >= 1
     finally:
         _drop_raw_schema(conn, third)
@@ -326,6 +326,6 @@ def test_unregistered_codec_in_a_json_column_is_a_scan_error(schemas, prefix, ba
     conn.query(f"INSERT INTO {full} VALUES (1, %s)", ('{"path": "x", "store": "local"}',))
     try:
         with pytest.raises(DataJointError, match="scan error"):
-            _collector(source).mark(dry_run=False)
+            _collector(source, reference_schemas=[third]).mark(dry_run=False)
     finally:
         _drop_raw_schema(conn, third)

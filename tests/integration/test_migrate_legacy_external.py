@@ -741,7 +741,7 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
     A copy's migrated values point under the original's name. Collecting the
     original alone keeps the 0.14-named and top-level files and the original's
     own <filepath@> files; a file in a subfolder that only the copy references
-    is kept when the copy is collected too.
+    is kept when the copy is collected too, or named in reference_schemas.
     """
     dj.config.stores["legacy"]["schema_prefix"] = ""
     original = dj.Schema(f"{prefix}_gc_original_{backend}", connection=connection_by_backend)
@@ -807,9 +807,12 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
         set_metadata(2, "signal", {"hash": _legacy_hash(_md5(COUNTS_BLOB)), "path": counts_path, "size": len(COUNTS_BLOB)})
         files = _014_files(legacy_store, db)
 
-        # The original alone: the scan reads every schema, so the file in a
-        # subfolder that only the copy references is still kept
-        assert GarbageCollector(original, store="legacy").collect()["orphaned_schema_paths"] == [stray]
+        # The original alone: the file in a subfolder that only the copy references
+        # is kept when the copy is named in reference_schemas
+        collector = GarbageCollector(original, store="legacy")
+        assert set(collector.collect()["orphaned_schema_paths"]) == {stray, raw_path}
+        collector = GarbageCollector(original, store="legacy", reference_schemas=[copy])
+        assert collector.collect()["orphaned_schema_paths"] == [stray]
 
         collector = GarbageCollector(original, copy, store="legacy")
         assert collector.collect()["orphaned_schema_paths"] == [stray]
