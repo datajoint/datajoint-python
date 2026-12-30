@@ -10,7 +10,8 @@ graph; a diagram holds one mapping from each of its tables to the condition that
 selects its rows (see ``datajoint.expand``).
 
 ``Diagram.delete()`` deletes the rows of a diagram that is closed downward, such
-as a cascade; ``Table.delete()`` is ``self.cascade().delete()`` (see
+as a cascade; ``Table.delete()`` is ``self.cascade().delete()``, and
+``delete_iter()`` runs the same delete one table at a time (see
 ``datajoint.delete``). ``Table.drop()`` is a schema operation and builds no
 diagram.
 
@@ -541,8 +542,8 @@ class Diagram:  # noqa: C901
 
     In ``d + X`` and ``d - X``, ``X`` is anything the constructor accepts.
     ``dj.Diagram.expand(seed, "down" | "up")`` follows foreign keys from a seed;
-    ``remove()`` and ``prune()`` take tables out of a diagram. Only
-    ``delete()`` changes data, and only on a diagram that is closed downward.
+    ``remove()`` and ``prune()`` take tables out of a diagram. Only ``delete()``
+    and ``delete_iter()`` change data, and only on a diagram that is closed downward.
 
     Layout direction is controlled via ``dj.config.display.diagram_direction``
     (default ``"TB"``). Use ``dj.config.override()`` to change temporarily::
@@ -1122,22 +1123,81 @@ class Diagram:  # noqa: C901
         """
         from .delete import run_delete
 
+        expected = self._delete_arguments(verify, "delete")
+        return run_delete(self._connection, lambda: self, transaction, prompt, expected)
+
+    def delete_iter(self, transaction: bool = True, verify=False):
+        """
+        Delete the rows the diagram holds, one table at a time.
+
+        It deletes the same rows as ``delete()``, in the same order, without a
+        prompt. The caller runs the delete in a ``with`` block, sees the number of
+        rows deleted from each table as it goes, and decides whether to keep the
+        result: leaving the block commits if the loop ran to its end. Leaving the
+        loop with ``break``, an exception, or ``cancel()`` on the result rolls
+        everything back. The locks that the deletes take are held until the block
+        ends, so other sessions that write to the same rows wait until then. Do not
+        declare, alter, or drop tables or schemas in the block: MySQL commits the
+        deletes when it runs such a statement.
+
+        Parameters
+        ----------
+        transaction : bool, optional
+            If True (default), delete in a transaction of its own, opened on
+            entering the block; raises if a transaction is already open. With
+            False, the delete runs in the caller's transaction, if any, and
+            neither commits nor rolls back: ``cancel()`` raises, and leaving the
+            loop early keeps the rows deleted so far as part of the caller's
+            transaction, or deleted for good if there is none.
+        verify : bool or dict, optional
+            As for ``delete()``: ``True`` compares the number of rows deleted from
+            each table with the diagram's last ``counts()``; a ``dict`` gives the
+            expected counts by full table name. If any count differs after the
+            last table, the delete rolls back and raises.
+
+        Returns
+        -------
+        Deletion
+            A context manager and iterator. Each step deletes from one table,
+            leaves first, and gives its full table name and the number of rows
+            deleted; ``rows`` is a dict of these numbers so far.
+
+        Raises
+        ------
+        DataJointError
+            As for ``delete()``, and if a transaction is already open with
+            ``transaction=True``.
+
+        Examples
+        --------
+        >>> d = (Session & {"subject_id": 1}).cascade()
+        >>> with d.delete_iter() as deletion:
+        ...     for table, rows in deletion:
+        ...         print(f"{rows} rows deleted from {table}")
+        ...     if input("Keep the result? ") != "yes":
+        ...         deletion.cancel()
+        """
+        from .delete import Deletion
+
+        expected = self._delete_arguments(verify, "delete_iter")
+        return Deletion(self._connection, lambda: self, transaction, expected)
+
+    def _delete_arguments(self, verify, method: str) -> dict | None:
+        """Check that the diagram can be deleted; the counts that ``verify`` stands for, or None."""
         self._check_deletable()
         if verify is True:
             if self._last_counts is None:
                 raise DataJointError(
-                    "delete(verify=True) compares the rows deleted with the diagram's last counts(), "
+                    f"{method}(verify=True) compares the rows deleted with the diagram's last counts(), "
                     "but counts() was never called on this diagram. Call counts() first, or pass "
                     "the expected counts as a dict."
                 )
-            expected = dict(self._last_counts)
-        elif isinstance(verify, dict):
-            expected = dict(verify)
-        elif verify is False or verify is None:
-            expected = None
-        else:
-            raise DataJointError(f"verify takes True, False, or a dict of counts, not {verify!r}.")
-        return run_delete(self._connection, lambda: self, transaction, prompt, expected)
+            return dict(self._last_counts)
+        if isinstance(verify, dict):
+            return dict(verify)
+        if verify is False or verify is None:
+            return None
+        raise DataJointError(f"verify takes True, False, or a dict of counts, not {verify!r}.")
 
     def _check_deletable(self) -> None:
         """Raise unless the diagram is closed downward."""
