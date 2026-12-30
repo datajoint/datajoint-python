@@ -153,8 +153,10 @@ def test_postgresql_list_values_without_standard_conforming_strings(item, backen
     """On PostgreSQL, list values stay closed literals when standard_conforming_strings is off."""
     if backend != "postgresql":
         pytest.skip("standard_conforming_strings is PostgreSQL-specific")
-    item.insert1(dict(item_id=5, name=str(["back\\slash"])))
     connection = item.connection
+    if int(connection.query("SHOW server_version_num").fetchone()[0]) >= 190000:
+        pytest.skip("PostgreSQL 19 no longer accepts standard_conforming_strings = off")
+    item.insert1(dict(item_id=5, name=str(["back\\slash"])))
     setting = connection.query("SHOW standard_conforming_strings").fetchone()[0]
     try:
         connection.query("SET standard_conforming_strings = off")
@@ -219,8 +221,6 @@ def test_json_types_in_restriction_and_projection(item, backend):
 
 
 def test_json_type_in_index_declaration(connection_by_backend, backend, prefix):
-    if backend == "postgresql":
-        pytest.skip("Indexes on JSON paths are not created on PostgreSQL (index name is derived from the expression)")
     schema = dj.Schema(f"{prefix}_restriction_values_index_{backend}", connection=connection_by_backend)
     numeric, text = NUMERIC_JSON_TYPES[backend][0], TEXT_JSON_TYPES[backend][0]
     try:

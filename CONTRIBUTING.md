@@ -5,7 +5,7 @@
 ### Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) (Docker daemon must be running)
-- [pixi](https://pixi.sh) (recommended) or Python 3.10+
+- [pixi](https://pixi.sh) (recommended) or Python 3.11+
 
 ### Quick Start with pixi
 
@@ -58,7 +58,7 @@ export DOCKER_HOST=unix://$HOME/.docker/run/docker.sock
 
 ### Database Backends
 
-DataJoint supports PostgreSQL 15+ and MySQL 8.0.13+ as production database backends. Each database driver is an optional extra, and the `test` and `dev` extras install both:
+DataJoint supports MySQL 8.0.18+ and PostgreSQL 16+ as production database backends. On connecting to an older MySQL server, DataJoint emits a warning (it does not refuse the connection): older servers can be orders of magnitude slower for the complement of a restriction (`A - B`) inside a `DELETE`, a `HAVING` clause or an `OR` condition. Each database driver is an optional extra, and the `test` and `dev` extras install both:
 
 ```bash
 pip install -e ".[postgres]"    # Installs psycopg2-binary

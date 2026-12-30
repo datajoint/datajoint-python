@@ -198,12 +198,26 @@ def put_hash(
     schema_name: str,
     store_name: str | None = None,
     config: Config | None = None,
+    *,
+    connection: Any = None,
 ) -> dict[str, Any]:
     """
     Store content using hash-addressed storage.
 
     If the content already exists (same hash in same schema), it is not
     re-uploaded. Returns metadata including the hash, path, store, and size.
+
+    Before checking whether the file exists, the write removes the file's
+    garbage collection label, if any, under the file's lock and on the
+    connection's clearing session (see :func:`datajoint.gc_lock.clear_label`).
+    A file that garbage collection had labeled as unreferenced is then never
+    deleted after this write found it. If a stopped deletion claimed the file,
+    the write waits the settle time first and uploads the file again if it is gone.
+
+    The clear costs, per value written, three short statements on the clearing
+    session (take the lock, read the label, release the lock), and one more
+    for a schema whose ``~gc_mark`` table has not been seen yet; the clearing
+    session is one more database connection per writing process.
 
     The path is always stored in metadata and used for retrieval, protecting
     against configuration changes (e.g., subfolding) affecting existing data.
@@ -218,12 +232,26 @@ def put_hash(
         Name of the store. If None, uses default store.
     config : Config, optional
         Config instance. If None, falls back to global settings.config.
+    connection : Connection
+        The connection the row is written on. Required: its clearing session
+        removes the file's garbage collection label.
 
     Returns
     -------
     dict[str, Any]
         Metadata dict with keys: hash, path, schema, store, size.
+
+    Raises
+    ------
+    DataJointError
+        If no connection is given, or the label cannot be cleared.
     """
+    from .gc_lock import clear_label
+
+    if connection is None:
+        raise DataJointError(
+            "put_hash needs the connection the row is written on, to clear the file's garbage collection label."
+        )
     content_hash = compute_hash(data)
     if config is None:
         from .settings import config  # type: ignore[assignment]
@@ -236,6 +264,10 @@ def put_hash(
         subfolding,
         hash_prefix=spec["hash_prefix"],  # always present: settings applies the default
     )
+
+    # Clear the label before the existence check, so a purge cannot delete
+    # the file after this write found it.
+    clear_label(connection, schema_name, path, refuse_claimed=False)
 
     backend = get_store_backend(store_name, config=config)
 

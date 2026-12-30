@@ -68,7 +68,7 @@ def tables(schema_by_backend):
 UNRELATED = "neither side inherits it through a foreign key"
 
 
-def test_secondary_namesakes(schema_by_backend, db_creds_by_backend, tables):
+def test_secondary_namesakes(schema_by_backend, tables):
     """Namesake secondary attributes of two tables: refused as unrelated, with no
     suggestion to rebuild lineage, and the same after rebuilding it."""
     _, Segmentation, Profile, _ = tables
@@ -77,10 +77,9 @@ def test_secondary_namesakes(schema_by_backend, db_creds_by_backend, tables):
     assert "`input_hash`" in str(exc_info.value)
     assert "rebuild_lineage" not in str(exc_info.value)
 
-    if db_creds_by_backend["backend"] == "mysql":  # rebuild_lineage() is MySQL-only for now
-        schema_by_backend.rebuild_lineage()
-        with pytest.raises(DataJointError, match=UNRELATED):
-            Segmentation * Profile
+    schema_by_backend.rebuild_lineage()
+    with pytest.raises(DataJointError, match=UNRELATED):
+        Segmentation * Profile
 
 
 def test_computed_namesakes(tables):

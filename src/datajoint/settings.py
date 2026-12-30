@@ -387,7 +387,8 @@ class DatabaseSettings(BaseSettings):
     database_prefix: str = Field(
         default="",
         validation_alias="DJ_DATABASE_PREFIX",
-        description="Deprecated; will be removed in a future release. Not applied to schema names. Use database.name instead.",
+        description="Deprecated; will be removed in DataJoint 2.5. Not applied to schema names. "
+        "Give each project its own PostgreSQL database (database.name) or MySQL server instead.",
     )
     create_tables: bool = Field(
         default=True,
@@ -563,6 +564,27 @@ class ProvenanceSettings(BaseSettings):
         return value
 
 
+class GcSettings(BaseSettings):
+    """Garbage collection of object-store files."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="DJ_GC_",
+        case_sensitive=False,
+        extra="forbid",
+        validate_assignment=True,
+    )
+
+    grace_seconds: int = Field(
+        default=604800,
+        ge=0,
+        description="Default grace period, in seconds, for GarbageCollector.purge() and collect(): a file "
+        "labeled as unreferenced is deleted only once its label is this old. Also the age at which a "
+        "temporary file left by an interrupted local-store write counts as abandoned. It must exceed "
+        "the longest write to the store, from the start of the transaction that writes a row to its "
+        "commit. Default 7 days. *New in 2.4.*",
+    )
+
+
 class Config(BaseSettings):
     """
     Main DataJoint configuration.
@@ -601,6 +623,7 @@ class Config(BaseSettings):
     jobs: JobsSettings = Field(default_factory=JobsSettings)
     provenance: ProvenanceSettings = Field(default_factory=ProvenanceSettings)
     blob: BlobSettings = Field(default_factory=BlobSettings)
+    gc: GcSettings = Field(default_factory=GcSettings)
 
     # Unified stores configuration (replaces external and object_storage)
     # ``validation_alias`` redirects pydantic-settings' env source away from the
@@ -620,6 +643,17 @@ class Config(BaseSettings):
     # Top-level settings
     loglevel: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(default="INFO", validation_alias="DJ_LOG_LEVEL")
     safemode: bool = True
+
+    prune_subqueries: bool = Field(
+        default=True,
+        validation_alias="DJ_PRUNE_SUBQUERIES",
+        description="If True (default), nested subqueries select only the attributes their enclosing query uses "
+        "(the primary key plus any attribute it names). Avoids carrying unused columns, such as blobs, "
+        "through subqueries the database materializes (ORDER BY/LIMIT, GROUP BY, UNION). Set to False "
+        "to render every nested subquery with all of its attributes, as before 2.4. Read when the SQL "
+        "is generated, so it also applies to expressions built earlier, except for subqueries inside "
+        "restrictions, whose SQL is fixed when the restriction is applied. *New in 2.4*.",
+    )
 
     ignore_config_file: bool = Field(
         default=False,
@@ -1231,6 +1265,9 @@ class Config(BaseSettings):
                         "protocol": "file",
                         "location": "/data/my-project/raw",
                     },
+                },
+                "gc": {
+                    "grace_seconds": 604800,
                 },
                 "loglevel": "INFO",
                 "safemode": True,

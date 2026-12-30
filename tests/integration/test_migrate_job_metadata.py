@@ -122,14 +122,7 @@ def test_populate_fills_the_migrated_columns(declared_and_migrated):
     legacy().heading._init_from_database()
 
     legacy.populate()
-    rows = (
-        legacy()
-        .connection.query(
-            f"SELECT {', '.join(legacy().connection.adapter.quote_identifier(c) for c in JOB_COLUMNS)} "
-            f"FROM {legacy().full_table_name}"
-        )
-        .fetchall()
-    )
+    rows = list(zip(*legacy.unhide(*JOB_COLUMNS).to_arrays(*JOB_COLUMNS)))
     assert rows, "populate() inserted nothing; the test would pass vacuously"
     start_time, duration, _version = rows[0]
     assert start_time is not None and duration is not None

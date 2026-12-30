@@ -298,6 +298,20 @@ class Attribute(namedtuple("_Attribute", default_attribute_properties)):
         return chain is None or any(isinstance(codec, SchemaCodec) for codec in chain)
 
 
+_QUOTED_IDENTIFIER = re.compile(r"""^\s*([`"])(?P<name>\w+)\1\s*$""")
+
+
+def _source_attribute(attribute_expression: str | None, name: str) -> str | None:
+    """
+    The attribute that a field selects unchanged: its own name, or the original name
+    of a renamed attribute. None for a computed field.
+    """
+    if attribute_expression is None:
+        return name
+    match = _QUOTED_IDENTIFIER.match(attribute_expression)
+    return match.group("name") if match else None
+
+
 class Heading:
     """
     Table heading containing column metadata.
@@ -465,7 +479,7 @@ class Heading:
         """
         return np.dtype(dict(names=self.names, formats=[v.dtype for v in self.attributes.values()]))
 
-    def as_sql(self, fields: list[str], include_aliases: bool = True, adapter=None) -> str:
+    def as_sql(self, fields: list[str], include_aliases: bool = True, adapter=None, any_value=frozenset()) -> str:
         """
         Generate SQL SELECT clause for specified fields.
 
@@ -478,6 +492,11 @@ class Heading:
         adapter : DatabaseAdapter, optional
             Database adapter for identifier quoting. If not provided, attempts
             to get from table_info connection.
+        any_value : set[str], optional
+            Names of source attributes to select as ``ANY_VALUE(attr)``. An aggregation
+            uses this for attributes that have one value per group but are not in its
+            GROUP BY. A field is wrapped when it is one of these attributes or a
+            rename of one; computed fields are left as written.
 
         Returns
         -------
@@ -498,16 +517,19 @@ class Heading:
             # falls back to the full set. Default field lists are unaffected:
             # they are built from `attributes` and never contain hidden names.
             attr = self.attributes.get(name) or self._attributes[name]
-            if attr.attribute_expression is None:
+            source = _source_attribute(attr.attribute_expression, name)
+            if any_value and source in any_value:
+                expr = f"ANY_VALUE({quote(source)})"
+            elif attr.attribute_expression is None:
                 return quote(name)
             else:
                 # Translate expression for backend compatibility (e.g., GROUP_CONCAT ↔ STRING_AGG)
                 expr = attr.attribute_expression
                 if adapter:
                     expr = adapter.translate_expression(expr)
-                if include_aliases:
-                    return f"{expr} as {quote(name)}"
-                return expr
+            if include_aliases:
+                return f"{expr} as {quote(name)}"
+            return expr
 
         return ",".join(render_field(name) for name in fields)
 
@@ -735,7 +757,7 @@ class Heading:
             if all(item[k]["column"] is not None for k in item.keys())
         }
 
-    def select(self, select_list, rename_map=None, compute_map=None):
+    def select(self, select_list, rename_map=None, compute_map=None, adapter=None):
         """
         Derive a new heading by selecting, renaming, or computing attributes.
 
@@ -750,6 +772,9 @@ class Heading:
             Dictionary of renamed attributes: keys=new names, values=old names.
         compute_map : dict, optional
             A dictionary of computed attributes.
+        adapter : DatabaseAdapter, optional
+            Quotes the renamed attributes. A heading derived from a join has no
+            table information, so the caller passes its connection's adapter.
 
         Returns
         -------
@@ -759,7 +784,8 @@ class Heading:
         rename_map = rename_map or {}
         compute_map = compute_map or {}
         # Get adapter for proper identifier quoting
-        adapter = self.table_info["conn"].adapter if self.table_info else None
+        if adapter is None and self.table_info:
+            adapter = self.table_info["conn"].adapter
         copy_attrs = list()
         for name in self.attributes:
             if name in select_list:
@@ -847,10 +873,13 @@ class Heading:
         Create a new heading with the specified primary key.
         This low-level method performs no error checking.
         """
+        attributes = self.attributes  # loads a lazily loaded heading
+        # Hidden attributes are kept, still hidden: a table restricted by ``dj.U``
+        # still has those columns, and a join must know of them.
         return Heading(
             chain(
-                (dict(self.attributes[name].todict(), in_key=True) for name in primary_key),
-                (dict(self.attributes[name].todict(), in_key=False) for name in self.names if name not in primary_key),
+                (dict(attributes[name].todict(), in_key=True) for name in primary_key),
+                (dict(attr.todict(), in_key=False) for name, attr in self._attributes.items() if name not in primary_key),
             ),
             table_info=self.table_info,
             lineage_available=self._lineage_available,
