@@ -150,6 +150,7 @@ class AttachCodec(Codec):
             If the stored file name is not a plain file name, or ``context``
             does not provide ``config``.
         """
+        stored = bytes(stored)  # PostgreSQL returns a memoryview
         # Split on first null byte
         null_pos = stored.index(b"\x00")
         filename = stored[:null_pos].decode("utf-8")
