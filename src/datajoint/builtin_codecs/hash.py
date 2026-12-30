@@ -68,11 +68,11 @@ class HashCodec(Codec):
         value : bytes
             Raw bytes to store.
         key : dict, optional
-            Primary key values. Before 2.3.4 this also carried the schema name
-            under ``_schema``; that is still read when ``context`` omits it.
-        context : dict, optional
-            Connection context. ``schema`` isolates the stored path and
-            ``config`` resolves the store.
+            Primary key values.
+        context : dict
+            Encode context. ``schema`` isolates the stored path, ``config``
+            resolves the store, and ``connection`` clears the file's garbage
+            collection label. ``Table`` supplies all three.
         store_name : str, optional
             Store to use. If None, uses default store.
 
@@ -80,15 +80,23 @@ class HashCodec(Codec):
         -------
         dict
             Metadata dict: ``{hash, path, schema, store, size}``.
+
+        Raises
+        ------
+        DataJointError
+            If ``context`` names no schema or carries no connection.
         """
         from ..hash_registry import put_hash
 
-        # Same precedence as `_extract_context`. Reading `key` alone would store
-        # under "unknown" for any caller that passes `context` with a key holding
-        # only primary-key values -- which is every caller once 2.4 lands.
-        schema_name = (context or {}).get("schema", (key or {}).get("_schema", "unknown"))
+        context = context or {}
+        schema_name = context.get("schema")
+        if not schema_name:
+            raise DataJointError("<hash> needs the schema name in the encode context.")
+        connection = context.get("connection")
+        if connection is None:
+            raise DataJointError("<hash> needs the calling connection in the encode context.")
         config = self._codec_config(key, context)
-        return put_hash(value, schema_name=schema_name, store_name=store_name, config=config)
+        return put_hash(value, schema_name=schema_name, store_name=store_name, config=config, connection=connection)
 
     def decode(self, stored: dict, *, key: dict | None = None, context: dict | None = None) -> bytes:
         """
