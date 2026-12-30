@@ -1320,9 +1320,12 @@ class GarbageCollector:
                 except Exception as err:
                     report["errors"] += 1
                     report["delete_errors"].append(f"{rel}: {err}")
-                    if isinstance(err, PermissionError) and len(files) == 1:
+                    whole = unit["kind"] == "hash" or not label["claimed"]  # no earlier purge deleted part of it
+                    if isinstance(err, PermissionError) and len(files) == 1 and whole:
                         # The store refused the unit's only delete call, which has ended: no delete is in
-                        # flight, so later purges and writes need not wait the settle time for it.
+                        # flight, so later purges and writes need not wait the settle time for it. The last
+                        # file of a folder that an earlier purge partly deleted keeps the claim, which
+                        # refuses a metadata insert of that folder.
                         self._unclaim_label(session, db, digest)
                         logger.warning(f"The store refused to delete {rel}: {err}; the next run retries it.")
                     else:
