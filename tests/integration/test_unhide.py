@@ -441,13 +441,13 @@ def test_restriction_on_a_hidden_column_both_operands_hide(populated):
     for query in (Summary * plain, plain * Summary, plain.proj() * Summary):
         assert sorted(query.to_arrays("rec_id")) == [1, 2]
     for cond in ({"_job_version": "v1"}, "_job_version = 'v1'"):
-        diagram = dj.Diagram.trace(Analysis.unhide("_job_version") & cond)
+        diagram = (Analysis.unhide("_job_version") & cond).trace()
         for query in (Summary * diagram[Analysis], diagram[Analysis] * Summary, diagram[Analysis].proj() * Summary):
             assert sorted(query.to_arrays("rec_id")) == [1, 2]
     # a JSON path on `_prov`, joined with another Entry table, which hides `_prov` too
     Subject.insert([{"subject_id": 1, "species": "mouse"}, {"subject_id": 2, "species": "rat"}])
     populated["SubjectCopy"].insert1({"subject_id": 1, "species": "mouse"})
-    diagram = dj.Diagram.trace(Subject.unhide("_prov") & {"_prov.source.system": "PyRat"})
+    diagram = (Subject.unhide("_prov") & {"_prov.source.system": "PyRat"}).trace()
     assert len(populated["SubjectCopy"].join(diagram[Subject], semantic_check=False)) == 1
 
 
@@ -536,7 +536,7 @@ def test_pruned_subquery_keeps_unhidden_attributes(populated):
 def test_unhidden_restriction_is_a_cascade_seed(populated):
     Analysis, Summary = populated["Analysis"], populated["Summary"]
     seed = Analysis.unhide("_job_version") & {"_job_version": "v1"}
-    counts = dj.Diagram.cascade(seed).counts()
+    counts = seed.cascade().counts()
     # raw-SQL reference: Analysis rows with v1 and the Summary rows that reference them
     a, s = Analysis(), Summary()
     expected_analysis = _raw_count(a, f"{_q(a, '_job_version')}='v1'")
@@ -546,16 +546,16 @@ def test_unhidden_restriction_is_a_cascade_seed(populated):
     )
     assert counts == {a.full_table_name: expected_analysis, s.full_table_name: expected_summary}
     assert expected_analysis == 2 and expected_summary == 2
-    assert dj.Diagram.trace(seed).counts()[a.full_table_name] == 2
-    assert dj.Diagram(Analysis).restrict(seed).counts() == {a.full_table_name: 2}
-    traced = dj.Diagram.trace(Summary.unhide("_job_version") & {"_job_version": "v1"})
+    assert seed.trace().counts()[a.full_table_name] == 2
+    assert dj.Diagram(seed).counts() == {a.full_table_name: 2}
+    traced = (Summary.unhide("_job_version") & {"_job_version": "v1"}).trace()
     assert traced.counts()[a.full_table_name] == 2
 
 
 def test_unhidden_restriction_deletes_the_selected_rows(populated):
     Analysis, Summary = populated["Analysis"], populated["Summary"]
     deleted = (Analysis.unhide("_job_version") & {"_job_version": "v1"}).delete(prompt=False)
-    assert deleted == 2
+    assert deleted == {Analysis.full_table_name: 2, Summary.full_table_name: 2}
     assert sorted(Analysis.to_arrays("rec_id")) == [3, 4]
     assert sorted(Summary.to_arrays("rec_id")) == [3, 4]
 
@@ -563,7 +563,7 @@ def test_unhidden_restriction_deletes_the_selected_rows(populated):
 def test_unhidden_top_seed(populated):
     Analysis, Summary = populated["Analysis"], populated["Summary"]
     seed = Analysis.unhide("_job_version") & dj.Top(1, order_by=["_job_version DESC", "rec_id DESC"])
-    counts = dj.Diagram.cascade(seed).counts()
+    counts = seed.cascade().counts()
     assert counts == {Analysis.full_table_name: 1, Summary.full_table_name: 1}
     seed.delete(prompt=False)
     assert sorted(Analysis.to_arrays("rec_id")) == [1, 2, 3]
@@ -573,7 +573,7 @@ def test_unhidden_singleton_seed(populated):
     Settings = populated["Settings"]
     Settings.insert1({"level": 1})
     seed = Settings.unhide() & dj.Top(1)
-    assert dj.Diagram.cascade(seed).counts() == {Settings.full_table_name: 1}
+    assert seed.cascade().counts() == {Settings.full_table_name: 1}
     seed.delete(prompt=False)
     assert len(Settings()) == 0
 
@@ -741,4 +741,4 @@ def test_nullable_job_version_on_an_older_table(populated):
     assert (unhidden & {"_job_version": None}).to_arrays("rec_id").tolist() == [4]
     assert sorted((unhidden & "_job_version IS NOT NULL").to_arrays("rec_id")) == [1, 2, 3]
     # still a seed
-    assert dj.Diagram.cascade(unhidden & {"_job_version": None}).counts()[a.full_table_name] == 1
+    assert (unhidden & {"_job_version": None}).cascade().counts()[a.full_table_name] == 1
