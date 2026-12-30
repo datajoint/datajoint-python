@@ -12,6 +12,7 @@ No test reads a device or opens a pipe: a regression must fail, not hang.
 
 import importlib
 import os
+import subprocess
 import sys
 
 import pytest
@@ -28,12 +29,13 @@ def _live_modules():
     names bound at collection time would then refer to stale classes, and
     ``pytest.raises(DataJointError)`` would miss the error actually raised.
     """
-    global AttachCodec, FilepathCodec, ObjectCodec, ObjectRef, DataJointError, Config, StorageBackend
+    global AttachCodec, FilepathCodec, ObjectCodec, ObjectRef, DataJointError, MissingExternalFile, Config, StorageBackend
     AttachCodec = importlib.import_module("datajoint.builtin_codecs.attach").AttachCodec
     FilepathCodec = importlib.import_module("datajoint.builtin_codecs.filepath").FilepathCodec
     ObjectCodec = importlib.import_module("datajoint.builtin_codecs.object").ObjectCodec
     ObjectRef = importlib.import_module("datajoint.objectref").ObjectRef
     DataJointError = importlib.import_module("datajoint.errors").DataJointError
+    MissingExternalFile = importlib.import_module("datajoint.errors").MissingExternalFile
     Config = importlib.import_module("datajoint.settings").Config
     StorageBackend = importlib.import_module("datajoint.storage").StorageBackend
 
@@ -108,6 +110,58 @@ class TestStorePathConfinement:
         assert backend.get_buffer(inside) == b"inside"
         assert backend._path_in_location(inside) == "data/inside.txt"
         assert backend._path_in_location(str(store) + "-sibling/sibling.txt") is None
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows case-insensitive file paths")
+    def test_file_store_accepts_mixed_case_absolute_path_inside_location(self, layout):
+        """A differently cased absolute path must still be confined to the same Windows directory."""
+        root, store, _ = layout
+        backend = StorageBackend({"protocol": "file", "location": str(store)})
+        inside = (store / "data" / "inside.txt").as_posix().swapcase()
+        outside = (root / "outside.txt").as_posix().swapcase()
+
+        assert backend.get_buffer(inside) == b"inside"
+        with pytest.raises(DataJointError, match="outside the store location"):
+            backend._full_path(outside)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="case-sensitive directories on Windows")
+    def test_file_store_in_case_sensitive_directory_stays_inside(self, tmp_path):
+        """Where STORE and store are two directories, a path into STORE never reaches it."""
+        parent = tmp_path / "sensitive"
+        parent.mkdir()
+        done = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(parent), "enable"], capture_output=True)
+        if done.returncode:
+            pytest.skip("fsutil cannot make a directory case-sensitive here")
+        store, sibling = parent / "store", parent / "STORE"
+        store.mkdir()
+        sibling.mkdir()
+        (sibling / "secret.txt").write_text("secret")
+        backend = StorageBackend({"protocol": "file", "location": str(store)})
+        path = str(sibling / "secret.txt")
+
+        assert backend._full_path(path) == (store / "secret.txt").as_posix()
+        with pytest.raises(MissingExternalFile):
+            backend.get_buffer(path)
+        backend.put_buffer(b"written", path)
+        backend.remove(path)
+        assert (sibling / "secret.txt").read_text() == "secret"
+
+    @posix_only
+    def test_file_store_rejects_absolute_path_with_other_case(self, layout):
+        """Outside Windows, a path that differs in letter case is another path."""
+        _, store, _ = layout
+        backend = StorageBackend({"protocol": "file", "location": str(store)})
+        with pytest.raises(DataJointError, match="outside the store location"):
+            backend._full_path(str(store.parent / "STORE" / "data" / "inside.txt"))
+
+    @posix_only
+    @pytest.mark.parametrize("location", [".", "", "store"])
+    def test_file_store_at_relative_location_accepts_absolute_paths_inside(self, layout, monkeypatch, location):
+        root, store, _ = layout
+        monkeypatch.chdir(root if location == "store" else store)
+        backend = StorageBackend({"protocol": "file", "location": location})
+        inside = os.path.join(os.path.abspath(location or "."), "data", "inside.txt")
+        assert backend._full_path(inside) == inside
+        assert backend.get_buffer(inside) == b"inside"
 
     @pytest.mark.parametrize("path", ["data/inside.txt", "./data/inside.txt", "data//inside.txt", ""])
     def test_file_store_accepts_relative_paths_inside(self, layout, path):

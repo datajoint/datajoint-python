@@ -585,6 +585,12 @@ class StorageBackend:
             return f"{bucket}/{path}"
         elif self.protocol == "file":
             location = self.spec.get("location", "")
+            in_location = self._path_in_location(path) if self.confine_paths else None
+            if in_location is not None:
+                # An absolute path inside the location. On Windows its letter case may differ from the
+                # configured one, and a directory there can be case-sensitive: spelled as given, the
+                # path could name a sibling of the store, so start it with the configured location.
+                path = (Path(os.path.abspath(location or ".")) / in_location).as_posix()
             full = (Path(location) / path).as_posix() if location else path
             # A location of "" or "." adds no prefix, and fsspec reads a leading "file:" or
             # "local:" as a protocol and expands "~", so compare where fsspec resolves both.
