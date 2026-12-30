@@ -80,7 +80,7 @@ def test_attach_in_table(connection_by_backend, tmp_path, monkeypatch):
     try:
 
         @schema
-        class Report(dj.Manual):
+        class Report(dj.Entry):
             definition = """
             report_id : int32
             ---
