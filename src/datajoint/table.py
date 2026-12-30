@@ -2455,7 +2455,8 @@ class FreeTable(Table):
     def __init__(self, conn, full_table_name):
         self.database, self._table_name = conn.adapter.split_full_table_name(full_table_name)
         self._connection = conn
-        self._support = [full_table_name]
+        # the quoted name, so that a join recognizes the table however its name was given
+        self._support = [self.full_table_name]
         self._heading = Heading(
             table_info=dict(
                 conn=conn,

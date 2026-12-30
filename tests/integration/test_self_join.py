@@ -120,6 +120,14 @@ def test_limited_operands(lab):
     assert _rows(first * first) == [(1, 1), (1, 2)]
 
 
+def test_free_table_given_an_unquoted_name(lab):
+    Marker = lab["Marker"]
+    free = dj.FreeTable(Marker.connection, f"{Marker.database}.{Marker.table_name}")
+    assert _rows(free) == MARKERS
+    assert _rows(free * (Marker & "marker = 1")) == _rows((Marker & "marker = 1") * free) == [(1, 1), (2, 1)]
+    assert _rows(free * free) == MARKERS
+
+
 def test_table_with_an_empty_primary_key(lab):
     Setting = lab["Setting"]
     assert _rows(Setting * Setting.proj(), "rate") == [(7,)]
