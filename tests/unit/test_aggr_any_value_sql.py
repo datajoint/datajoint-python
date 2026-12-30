@@ -178,7 +178,7 @@ def test_complement_on_kept_attribute_wraps_the_aggregation(tables):
     ):
         assert not isinstance(result, expression.Aggregation)
         assert isinstance(result.support[0], expression.Aggregation)
-        assert "NOT EXISTS" in result.make_sql()
+        assert any(form in result.make_sql() for form in ("NOT EXISTS", "NOT COALESCE"))  # the latter on DuckDB
     assert isinstance(per_parent.restrict(labels, semantic_check=False), expression.Aggregation)
     # A complement on the primary key needs no wrapper.
     parents = make_table(parent.connection, "other", ["parent_id"], [], {})

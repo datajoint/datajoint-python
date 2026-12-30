@@ -106,10 +106,15 @@ def check_complement(A, B, attrs):
     assert neg == expected
 
 
+def _excludes(table):
+    """How the backend writes the complement of a restriction by a query."""
+    return "NOT COALESCE(" if table.connection.adapter.backend == "duckdb" else "NOT EXISTS"
+
+
 def test_sql_form(tables):
     _, Subject, Session, _, _ = tables
     sql = (Subject - Session).make_sql()
-    assert "NOT EXISTS" in sql
+    assert _excludes(Subject) in sql
     assert " not in " not in sql.lower()
     # positive restriction still uses IN
     sql = (Subject & Session).make_sql()
@@ -292,7 +297,7 @@ def test_complement_left_join(tables):
 def test_populate_key_source_minus_self(tables):
     _, Subject, Session, _, SessionCount = tables
     source = SessionCount.key_source
-    assert "NOT EXISTS" in source.make_sql()
+    assert _excludes(Subject) in source.make_sql()
     assert SessionCount.progress() == (len(source), len(source))
     SessionCount.populate("subject_id < 10")
     remaining, total = SessionCount.progress()
@@ -358,3 +363,31 @@ def test_percent_in_restriction_strings(tables):
     assert rows(outer - like_y.proj(), keys) == rows(outer, keys) - rows(like_y, keys)
     assert rows(Subject - (Session & {"tag": "y%"}).proj(), keys) == expected
     check_complement(Subject, like_y, ["subject_id", "tag"])
+
+
+@pytest.mark.parametrize("name", ["user", "session_user", "current_date", "current_schema"])
+def test_attribute_named_like_a_function(schema_by_backend, name):
+    """DuckDB read such a name in a nested query as the function, so A - B kept every row."""
+
+    @schema_by_backend
+    class Person(dj.Manual):
+        definition = f"""
+        {name} : varchar(16)
+        """
+
+    @schema_by_backend
+    class Report(dj.Computed):
+        definition = """
+        -> Person
+        """
+
+        def make(self, key):
+            self.insert1(key)
+
+    Person.insert([("ann",), ("bob",)])
+    Report.populate({name: "ann"})
+    assert (Person - Report).to_dicts() == [{name: "bob"}]
+    assert Report.progress() == (1, 2)
+    Report.populate()
+    assert len(Person - Report) == 0
+    assert len(Person & Report) == 2
