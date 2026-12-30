@@ -52,7 +52,9 @@ def test_copy_survives_garbage_collection_of_the_source(schemas):
 
     Copy.insert(dict(row, value=row["value"].load()) for row in Source.proj(..., cid="sid"))
     (Source & "sid = 1").delete(prompt=False)
-    assert dj.gc.GarbageCollector(schemas[0], store="local").collect(dry_run=False)["schema_paths_deleted"] == 1
+    if schemas[0].connection.adapter.connects_to_server:  # collection does not run on an in-memory database
+        report = dj.gc.GarbageCollector(schemas[0], store="local").collect(dry_run=False, grace_seconds=0)
+        assert report["deleted"] == 1
     assert np.array_equal((Copy & "cid = 1").fetch1("value").load(), np.arange(5.0))
 
 
