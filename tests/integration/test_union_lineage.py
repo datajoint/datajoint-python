@@ -26,7 +26,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def tables(schema_by_backend):
     @schema_by_backend
-    class Mouse(dj.Manual):
+    class Mouse(dj.Entry):
         definition = """
         id : int32
         ---
@@ -34,7 +34,7 @@ def tables(schema_by_backend):
         """
 
     @schema_by_backend
-    class Probe(dj.Manual):
+    class Probe(dj.Entry):
         definition = """
         id : int32
         ---
@@ -42,7 +42,7 @@ def tables(schema_by_backend):
         """
 
     @schema_by_backend
-    class Weight(dj.Manual):
+    class Weight(dj.Entry):
         definition = """
         -> Mouse
         ---
@@ -141,14 +141,14 @@ def test_rename_resolves_warning(tables, schema_by_backend, recorded):
     Mouse, Probe, _ = tables
 
     @schema_by_backend
-    class Implant(dj.Manual):
+    class Implant(dj.Entry):
         definition = """
         -> Mouse.proj(first="id")
         -> Probe.proj(second="id")
         """
 
     @schema_by_backend
-    class Explant(dj.Manual):
+    class Explant(dj.Entry):
         definition = """
         -> Probe.proj(first="id")
         -> Mouse.proj(second="id")
