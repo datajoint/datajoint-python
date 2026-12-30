@@ -919,6 +919,7 @@ def prepare_declare(
     config=None,
     columns: dict | None = None,
     foreign_keys: list[dict] | None = None,
+    enforce_primary_key_defaults: bool = True,
 ) -> tuple[str, list[str], list[str], list[str], list[str], list[str], dict[str, tuple[str, str]], dict[str, str]]:
     """
     Parse a table definition into its components.
@@ -950,6 +951,9 @@ def prepare_declare(
         Receives one entry per foreign key (see :func:`compile_foreign_key`),
         completed with ``primary`` (all its attributes are in the primary key)
         and ``nullable`` (some of its attributes accept NULL). Updated in place.
+    enforce_primary_key_defaults : bool, optional
+        Reject constant key defaults for new tables. Disable when parsing
+        an existing table's definition for alter or lineage repair.
 
     Returns
     -------
@@ -985,9 +989,18 @@ def prepare_declare(
     if foreign_keys is not None and columns is None:
         columns = {}  # read below for the nullability of each foreign key
 
-    def add_attribute(line: str, in_key: bool) -> None:
+    def add_attribute(line: str, in_key: bool, *, platform_singleton: bool = False) -> None:
         column = {}
-        name, sql, store, comment = compile_attribute(line, in_key, foreign_key_sql, context, adapter, column=column)
+        name, sql, store, comment = compile_attribute(
+            line,
+            in_key,
+            foreign_key_sql,
+            context,
+            adapter,
+            column=column,
+            platform_singleton=platform_singleton,
+            enforce_primary_key_defaults=enforce_primary_key_defaults,
+        )
         if store:
             external_stores.append(store)
         if in_key and name not in primary_key:
@@ -1042,7 +1055,7 @@ def prepare_declare(
     # what makes it hold at most one row. Only the parse knows whether it does:
     # `index (...)` contributes no attribute and `-> Parent` may contribute many.
     if not primary_key:
-        add_attribute(SINGLETON_DEFINITION, True)
+        add_attribute(SINGLETON_DEFINITION, True, platform_singleton=True)
     for line in _tier_attributes(table_name, config):
         add_attribute(line, False)
 
@@ -1099,6 +1112,7 @@ def declare(
     *,
     config=None,
     foreign_keys: list[dict] | None = None,
+    enforce_primary_key_defaults: bool = True,
 ) -> tuple[str, list[str], list[str], dict[str, tuple[str, str]], list[str], list[str]]:
     r"""
     Parse a definition and generate SQL CREATE TABLE statement.
@@ -1118,6 +1132,8 @@ def declare(
     foreign_keys : list, optional
         Receives one entry per foreign key; see :func:`prepare_declare`.
         Updated in place.
+    enforce_primary_key_defaults : bool, optional
+        Reject constant defaults on new primary keys; disable for existing tables.
 
     Returns
     -------
@@ -1160,7 +1176,15 @@ def declare(
         external_stores,
         fk_attribute_map,
         column_comments,
-    ) = prepare_declare(definition, context, adapter, table_name=table_name, config=config, foreign_keys=foreign_keys)
+    ) = prepare_declare(
+        definition,
+        context,
+        adapter,
+        table_name=table_name,
+        config=config,
+        foreign_keys=foreign_keys,
+        enforce_primary_key_defaults=enforce_primary_key_defaults,
+    )
 
     pre_ddl = []  # DDL to run BEFORE CREATE TABLE (e.g., CREATE TYPE for enums)
     post_ddl = []  # DDL to run AFTER CREATE TABLE (e.g., COMMENT ON)
@@ -1381,7 +1405,7 @@ def alter(
         external_stores,
         _fk_attribute_map,
         _column_comments,
-    ) = prepare_declare(definition, context, adapter, columns=columns)
+    ) = prepare_declare(definition, context, adapter, columns=columns, enforce_primary_key_defaults=False)
 
     # prepare_declare registers backend types (PostgreSQL enums) on the adapter
     # as a side effect, so each parse must be drained separately to tell the two
@@ -1398,7 +1422,7 @@ def alter(
         external_stores_,
         _fk_attribute_map_,
         _column_comments_,
-    ) = prepare_declare(old_definition, context, adapter, columns=old_columns)
+    ) = prepare_declare(old_definition, context, adapter, columns=old_columns, enforce_primary_key_defaults=False)
 
     # Whatever the old definition registered already exists in the database, so
     # only the difference needs creating. Draining both also leaves nothing
@@ -1563,7 +1587,15 @@ def substitute_special_type(match: dict, category: str, foreign_key_sql: list[st
 
 
 def compile_attribute(
-    line: str, in_key: bool, foreign_key_sql: list[str], context: dict, adapter, *, column: dict | None = None
+    line: str,
+    in_key: bool,
+    foreign_key_sql: list[str],
+    context: dict,
+    adapter,
+    *,
+    column: dict | None = None,
+    platform_singleton: bool = False,
+    enforce_primary_key_defaults: bool = True,
 ) -> tuple[str, str, str | None, str | None]:
     """
     Convert an attribute definition from DataJoint format to SQL.
@@ -1584,6 +1616,10 @@ def compile_attribute(
         Filled in place with the parts of the column: see ``_column``.
         ``alter`` compares these rather than the compiled declarations, which
         differ by backend (PostgreSQL keeps comments out of them).
+    platform_singleton : bool, optional
+        Allow the framework-generated singleton key's fixed default.
+    enforce_primary_key_defaults : bool, optional
+        Enforce the new-table rule; disable for existing table definitions.
 
     Returns
     -------
@@ -1625,6 +1661,14 @@ def compile_attribute(
         if match["default"]:
             default_val = match["default"]
             base_val = default_val.split("(")[0].upper()
+
+            # New key values must be supplied or generated, not copied from a fixed default.
+            if enforce_primary_key_defaults and in_key and base_val != "CURRENT_TIMESTAMP" and not platform_singleton:
+                raise DataJointError(
+                    f"Primary key attribute {match['name']!r} cannot have a constant default. "
+                    "Supply the key when inserting, use CURRENT_TIMESTAMP for a generated key, "
+                    "or declare an empty primary key for a one-row table."
+                )
 
             if base_val in CONSTANT_LITERALS:
                 # SQL constants like NULL, CURRENT_TIMESTAMP - use as-is
