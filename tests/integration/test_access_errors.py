@@ -115,6 +115,29 @@ def test_drop_removes_the_lineage(lab):
     assert not get_table_lineages(lab.connection, lab.database, "session")
 
 
+def test_drop_goes_on_when_the_lineage_cannot_be_deleted(lab, limited, caplog):
+    """The table is gone by then, so the refusal is a warning, and a cascading drop reaches every table."""
+    connection = limited("DROP") if lab.connection.adapter.backend == "mysql" else limited()
+    if lab.connection.adapter.backend == "postgresql":
+        for table in ("subject", "session"):
+            lab.connection.query(f'ALTER TABLE "{lab.database}"."{table}" OWNER TO {USER}')
+    _, Subject, _ = _classes(lab, connection)
+    with caplog.at_level("WARNING"):
+        Subject.drop(prompt=False)
+    assert [r.levelname for r in caplog.records if "its lineage entries remain" in r.message] == ["WARNING"] * 2
+    assert "~lineage" not in lab.list_tables() and lab.list_tables() == []
+    assert get_table_lineages(lab.connection, lab.database, "subject")
+
+    # the entries left behind do no harm: a table declared under the name gets its own
+    @lab
+    class Subject(dj.Manual):  # noqa: F811
+        definition = """
+        name : varchar(20)
+        """
+
+    assert list(get_table_lineages(lab.connection, lab.database, "subject")) == ["name"]
+
+
 def test_refused_alter_raises(lab, limited):
     view, Subject, Session = _classes(lab, limited("INSERT", "UPDATE", "DELETE"))
     Session.definition = """
