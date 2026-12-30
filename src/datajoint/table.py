@@ -178,6 +178,7 @@ class Table(QueryExpression):
             self.connection.adapter,
             config=self.connection._config,
             foreign_keys=foreign_keys,
+            enforce_primary_key_defaults=not self.is_declared,
         )
 
         # Declaration hook for validation (Part overrides it).
@@ -370,6 +371,7 @@ class Table(QueryExpression):
                 context,
                 self.connection.adapter,
                 config=self.connection._config,
+                enforce_primary_key_defaults=False,
             )
             self._populate_lineage(primary_key, fk_attribute_map)
         except Exception as exc:  # noqa: BLE001 — defensive; see docstring
