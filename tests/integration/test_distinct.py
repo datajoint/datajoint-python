@@ -416,9 +416,9 @@ def test_universal_restriction_of_extension_by_keyless_table(tables, keyless, lo
     assert extended.primary_key == ["parent_id"]
     assert len(fetch_sorted(extended, "parent_id")) == 7  # 3 + 1 events, and parents 3, 4, 5 without
     assert fetch_sorted(dj.U("parent_id") & extended, "parent_id") == [(p,) for p in PARENTS]
-    events = dj.U("parent_id", "event") & extended  # event is NULL for parents 3, 4 and 5
-    rows = sorted((row["parent_id"], row["event"] or "") for row in events.to_dicts())
-    assert rows == [(1, "start"), (1, "stop"), (2, "start"), (3, ""), (4, ""), (5, "")]
+    events = dj.U("parent_id", "event") & extended  # leaves out parents 3, 4 and 5, whose event is NULL
+    rows = fetch_sorted(events, "parent_id", "event")
+    assert rows == [(1, "start"), (1, "stop"), (2, "start")]
     assert len(events) == len(rows)
 
 
