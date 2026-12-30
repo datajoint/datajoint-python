@@ -667,6 +667,11 @@ class Diagram:  # noqa: C901
         closed. ``delete()`` can still refuse a diagram closed downward for
         another reason, such as ``part_integrity="enforce"`` or ``verify``.
 
+        The answer assumes a schema that follows the declaration rules of 2.4. A part
+        declared before 2.4 can have a foreign key to another part of its master that
+        these rules refuse; an expansion with ``part_integrity="cascade"`` may then
+        leave out a row that this foreign key connects to another master row.
+
         Parameters
         ----------
         direction : {"down", "up"}
