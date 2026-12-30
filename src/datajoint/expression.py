@@ -2037,6 +2037,13 @@ class U:
 
     >>> dj.U('attr1', 'attr2').aggr(expr, n='count(*)')  # Count per group
 
+    **NULL values** - The named attributes are the primary key of the result, so they are
+    never NULL. In both operations, a row of ``expr`` in which any of them is NULL matches
+    no element of the universal set and is left out. To count such rows, select them
+    explicitly:
+
+    >>> dj.U().aggr(expr & 'attr1 IS NULL', n='count(*)')
+
     **Not supported** - A universal set cannot be a restriction condition or join operand:
 
     - ``expr & dj.U(...)`` and ``expr - dj.U(...)``, including ``dj.U`` inside a list, an
@@ -2055,6 +2062,11 @@ class U:
     def primary_key(self):
         return self._primary_key
 
+    def _matching_rows(self, expr):
+        """The rows of ``expr`` that match an element of this set: those with no NULL in its attributes."""
+        quote = expr.connection.adapter.quote_identifier
+        return expr & AndList(f"{quote(attr)} IS NOT NULL" for attr in self.primary_key)
+
     def __and__(self, other):
         if inspect.isclass(other) and issubclass(other, QueryExpression):
             other = other()  # instantiate if a class
@@ -2066,9 +2078,11 @@ class U:
                 f"Cannot restrict dj.U({', '.join(map(repr, self.primary_key))}) by the expression: "
                 f"attributes {missing} are not in its heading."
             )
-        if other._top is not None:
-            other = other.make_subquery()  # apply the limit before DISTINCT
+        if other._top is not None or (self.primary_key and isinstance(other, Aggregation)):
+            # apply the limit before DISTINCT, and the grouping before the condition on its result
+            other = other.make_subquery()
         keyed = other._built_from_keyed_tables()
+        other = self._matching_rows(other)
         result = copy.copy(other)
         result._heading = result.heading.set_primary_key(self.primary_key)
         result._keyed = keyed  # the new primary key no longer shows whether other's tables have one
@@ -2099,7 +2113,8 @@ class U:
         Aggregation of the type ``U('attr1','attr2').aggr(group, computation="QueryExpression")``.
 
         Has the primary key ``('attr1','attr2')`` and performs aggregation computations for all
-        matching elements of ``group``.
+        matching elements of ``group``. A row of ``group`` in which any of these attributes is
+        NULL matches no element and belongs to no group.
 
         Note: ``exclude_nonmatching`` is always True for dj.U (cannot keep all rows from infinite set).
 
@@ -2142,6 +2157,7 @@ class U:
             or group._top is not None
         ):
             group = group.make_subquery()
+        group = self._matching_rows(group)
 
         # Create Aggregation directly without join - just group by U's primary key
         result = Aggregation()
