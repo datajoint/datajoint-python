@@ -1032,8 +1032,11 @@ class Table(QueryExpression):
         ignore_extra_fields : bool, optional
             If False (default), fields that are not in the heading raise error.
         allow_direct_insert : bool, optional
-            Only applies in auto-populated tables. If False (default), insert may
-            only be called from inside the make callback.
+            Only applies in auto-populated tables and their parts. If False (default),
+            insert may only be called from inside the make callback. Elsewhere, an
+            insert into the table raises an error, and an insert into one of its
+            parts issues a ``FutureWarning``; a later release will raise an error
+            for the parts too.
         chunk_size : int, optional
             If set, insert rows in batches of this size. Useful for very large
             inserts to avoid memory issues. Each chunk is a separate transaction.
@@ -1081,13 +1084,24 @@ class Table(QueryExpression):
             with open(rows, newline="") as data_file:
                 rows = list(csv.DictReader(data_file, delimiter=","))
 
-        # prohibit direct inserts into auto-populated tables
+        # prohibit direct inserts into auto-populated tables; warn for their parts
         if not allow_direct_insert and not getattr(self, "_allow_insert", True):
-            raise DataJointError(
-                "Inserts into an auto-populated table can only be done inside "
-                "its make method during a populate call."
-                " To override, set keyword argument allow_direct_insert=True."
-            )
+            from .user_tables import Part
+
+            if isinstance(self, Part):
+                warnings.warn(
+                    f"Inserting into {self._master.__name__}.{type(self).__name__}, a part of an auto-populated table, "
+                    "outside its master's make() method is deprecated. Insert part rows in the master's make(), "
+                    "or pass allow_direct_insert=True. A later release will raise an error.",
+                    FutureWarning,
+                    stacklevel=_caller_stacklevel(),
+                )
+            else:
+                raise DataJointError(
+                    "Inserts into an auto-populated table can only be done inside "
+                    "its make method during a populate call."
+                    " To override, set keyword argument allow_direct_insert=True."
+                )
 
         if inspect.isclass(rows) and issubclass(rows, QueryExpression):
             rows = rows()  # instantiate if a class
@@ -2195,6 +2209,21 @@ def _is_projection_name(name):
     except (ValueError, SyntaxError):
         return False
     return steps == [("name", "Parent"), ("proj", [], {name: ""})]
+
+
+def _caller_stacklevel() -> int:
+    """
+    The ``stacklevel`` with which the calling function warns about the line that called DataJoint.
+
+    ``insert`` is called directly, through ``insert1`` or ``insert_dataframe``, or at
+    the end of a ``with table.staged_insert1`` block, which ``contextlib`` runs.
+    """
+    level = 1
+    frame = inspect.currentframe().f_back
+    while frame.f_back and frame.f_globals.get("__name__", "").split(".")[0] in ("datajoint", "contextlib"):
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 def lookup_class_name(name, context, depth=3):

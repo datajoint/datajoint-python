@@ -215,6 +215,21 @@ class Part(UserTable, metaclass=PartMeta):
         + ")"
     )
 
+    @property
+    def _allow_insert(self) -> bool:
+        """
+        False when the master is auto-populated and is not running its ``make()``, as for the master itself.
+
+        The ``make()`` may be defined in a subclass of the master, such as a subclass of a
+        virtual module's table: ``populate()`` then sets the state on the subclass.
+        """
+        classes = [self._master]
+        for cls in classes:  # grows as it is read: the master, then its subclasses at every depth
+            if getattr(cls, "_allow_insert", True):
+                return True
+            classes.extend(cls.__subclasses__())
+        return False
+
     def delete(self, part_integrity: str = "enforce", **kwargs):
         """
         Delete from a Part table.
