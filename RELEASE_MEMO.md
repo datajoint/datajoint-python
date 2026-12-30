@@ -164,7 +164,7 @@ If the bot doesn't create a PR, manually update the feedstock:
        - tqdm
        - networkx
        - pydot
-       - fsspec >=2023.1.0
+       - fsspec >=2024.5.0
        - pydantic-settings >=2.0.0
        - packaging
    ```

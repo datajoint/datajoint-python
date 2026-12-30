@@ -150,7 +150,9 @@ def postgres_container():
     from testcontainers.postgres import PostgresContainer
 
     container = PostgresContainer(
-        image="postgres:15",
+        # PostgreSQL 16 is the oldest supported version (ANY_VALUE, #1809).
+        # CI overrides via DJ_TEST_POSTGRES_IMAGE to test the newest major too.
+        image=os.environ.get("DJ_TEST_POSTGRES_IMAGE", "postgres:16"),
         username="postgres",
         password="password",
         dbname="test",
@@ -470,6 +472,9 @@ def connection_root(connection_root_bare, prefix):
         """
     )
     conn_root.query("GRANT ALL PRIVILEGES ON `djtest%%`.* TO 'datajoint'@'%%';")
+    # Garbage collection tests run as this user, and the collector's reference
+    # scan must read every schema on the server.
+    conn_root.query("GRANT SELECT ON *.* TO 'datajoint'@'%%';")
     conn_root.query("GRANT SELECT ON `djtest%%`.* TO 'djview'@'%%';")
     conn_root.query("GRANT SELECT ON `djtest%%`.* TO 'djssl'@'%%';")
 

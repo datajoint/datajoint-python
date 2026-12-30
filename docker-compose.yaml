@@ -15,7 +15,7 @@
 #   docker compose --profile test up djtest --build
 services:
   postgres:
-    image: postgres:${POSTGRES_VER:-15}
+    image: postgres:${POSTGRES_VER:-16}
     environment:
       - POSTGRES_PASSWORD=${PG_PASS:-password}
       - POSTGRES_USER=${PG_USER:-postgres}
@@ -61,7 +61,7 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        PY_VER: ${PY_VER:-3.10}
+        PY_VER: ${PY_VER:-3.11}
         HOST_UID: ${HOST_UID:-1000}
         # Package version installed in the image; the build has no .git to read it from
         DJ_BUILD_VERSION: ${DJ_BUILD_VERSION:-0.0.0+docker}

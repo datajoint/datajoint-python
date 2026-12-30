@@ -22,7 +22,7 @@ class _Heading:
         self.names = names
         self.primary_key = primary_key
 
-    def as_sql(self, fields, include_aliases=True, adapter=None):
+    def as_sql(self, fields, include_aliases=True, adapter=None, any_value=frozenset()):
         return ", ".join(adapter.quote_identifier(name) for name in fields)
 
 
@@ -31,6 +31,7 @@ class _RecordingConnection:
 
     def __init__(self, backend):
         self.adapter = get_adapter(backend)
+        self._config = {"prune_subqueries": True}
         self.queries = []
 
     def query(self, sql, *args, **kwargs):

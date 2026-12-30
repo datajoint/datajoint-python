@@ -205,6 +205,61 @@ def _warn_if_mariadb(version_str: str) -> None:
         )
 
 
+MIN_MYSQL_VERSION = (8, 0, 18)
+
+
+def _warn_if_old_mysql(version_str: str) -> None:
+    """
+    Emit a UserWarning if `version_str` is a MySQL release older than MIN_MYSQL_VERSION.
+
+    DataJoint warns rather than refuses: older servers return correct results, but
+    cannot decorrelate the NOT EXISTS subquery that DataJoint emits for the complement
+    of a restriction (A - B) in some positions.  MariaDB and unparsable version strings
+    are ignored.
+    """
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version_str)
+    if "MariaDB" in version_str or match is None:
+        return
+    if tuple(int(v) for v in match.groups()) < MIN_MYSQL_VERSION:
+        minimum = ".".join(str(v) for v in MIN_MYSQL_VERSION)
+        warnings.warn(
+            f"DataJoint requires MySQL {minimum} or later (server reports {version_str}). "
+            f"Older servers return correct results, but the complement of a restriction "
+            f"(A - B) inside a DELETE, a HAVING clause or an OR condition can be orders of "
+            f"magnitude slower. This affects deletes restricted by A - B, jobs refresh and "
+            f"populate(reserve_jobs=True). Upgrade the server to MySQL {minimum} or later.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+MIN_POSTGRES_VERSION = (16,)
+
+
+def _warn_if_old_postgres(version_str: str) -> None:
+    """
+    Emit a UserWarning if `version_str` is a PostgreSQL release older than MIN_POSTGRES_VERSION.
+
+    DataJoint warns rather than refuses: on older servers, most queries run, but an
+    aggregation that keeps attributes of its grouping operand fails, because the generated
+    SELECT wraps them in ANY_VALUE(), which PostgreSQL added in version 16. Unparsable
+    version strings are ignored.
+    """
+    match = re.match(r"(\d+)(?:\.(\d+))?", version_str)
+    if match is None:
+        return
+    if tuple(int(v) for v in match.groups() if v is not None) < MIN_POSTGRES_VERSION:
+        minimum = ".".join(str(v) for v in MIN_POSTGRES_VERSION)
+        warnings.warn(
+            f"DataJoint requires PostgreSQL {minimum} or later (server reports {version_str}). "
+            f"Generated queries use ANY_VALUE(), which PostgreSQL added in version {minimum}: "
+            f"an aggregation (aggr) that keeps attributes of the grouped expression fails on "
+            f"older servers. Upgrade the server to PostgreSQL {minimum} or later.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 class EmulatedCursor:
     """acts like a cursor"""
 
@@ -316,6 +371,9 @@ class Connection:
             use_tls = self._config["database.use_tls"]
         self._set_use_tls(use_tls)
         self._conn = None
+        self._gc_session_handle = None
+        # Schemas whose ~gc_mark table is known to exist (absence is never cached).
+        self._gc_mark_tables: set[str] = set()
         self._query_cache = None
         self._is_closed = True  # Mark as closed until connect() succeeds
 
@@ -331,8 +389,8 @@ class Connection:
 
             if database_name and self.adapter.backend == "mysql":
                 warnings.warn(
-                    "database.name is set but the MySQL backend does not support database selection. "
-                    "This setting only applies to PostgreSQL connections.",
+                    "database.name is set but has no effect on MySQL; it selects a database only on PostgreSQL. "
+                    "On MySQL, keep a project's schemas separate by giving the project its own server.",
                     UserWarning,
                     stacklevel=2,
                 )
@@ -351,7 +409,11 @@ class Connection:
             )
             self.connection_id = self.adapter.get_connection_id(self._conn)
             if self.adapter.backend == "mysql":
-                _warn_if_mariadb(self.query("SELECT @@version").fetchone()[0])
+                version = self.query("SELECT @@version").fetchone()[0]
+                _warn_if_mariadb(version)
+                _warn_if_old_mysql(version)
+            elif self.adapter.backend == "postgresql":
+                _warn_if_old_postgres(self.query("SHOW server_version").fetchone()[0])
         else:
             raise errors.LostConnectionError(
                 f"Connection failed {self.conn_info['user']}@{self.conn_info['host']}:{self.conn_info['port']}"
@@ -452,9 +514,40 @@ class Connection:
 
     def close(self) -> None:
         """Close the database connection."""
+        if self._gc_session_handle is not None:
+            self._gc_session_handle.close()
+            self._gc_session_handle = None
         if self._conn is not None:
             self._conn.close()
         self._is_closed = True
+
+    def _gc_session(self):
+        """
+        The clearing session: a second database session with the same credentials.
+
+        Writes that reuse a store unit clear the unit's garbage collection label
+        on this session, each statement committed at once, so the cleared label
+        is visible to a purge while this connection's own transaction may stay
+        open. Opened on first need; reopened if it was lost. Its statements
+        never reconnect. Like the connection itself, it is not thread-safe.
+
+        Returns
+        -------
+        GcSession
+            The open session.
+        """
+        from .gc_lock import GcSession
+
+        handle = self._gc_session_handle
+        if handle is None or handle.lost:
+            if handle is not None:
+                handle.close()
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", ".*deprecated.*")
+                raw = self.adapter.connect(**self._build_connect_kwargs())
+            handle = GcSession(raw, self.adapter)
+            self._gc_session_handle = handle
+        return handle
 
     def __enter__(self) -> "Connection":
         """

@@ -1,46 +1,56 @@
 """Print pins for the minimum version of each runtime dependency.
 
-Reads [project].dependencies from pyproject.toml and prints one `name==minimum`
-line per dependency that applies to the given Python version. CI installs the
-package with these as constraints, so the test suite runs against the oldest
-versions that pyproject.toml admits. Optional extras are not pinned.
+Reads [project].dependencies from pyproject.toml, plus the optional extras
+named with --extra, and prints one `name==minimum` line per dependency that
+applies to the given Python version. CI installs the package with these as
+constraints, so the test suite runs against the oldest versions that
+pyproject.toml admits. Extras not named with --extra are not pinned.
 
 Every applicable dependency must declare a minimum (>=, ==, or ~=). A
 dependency without one is an error: GitHub's dependency graph omits it, and
 its oldest release is untested.
 
-Usage: python minimum_requirements.py [pyproject.toml] [--python 3.10]
+Usage: python minimum_requirements.py [pyproject.toml] [--python 3.11] [--extra arrow ...]
 """
 
 import argparse
 import re
 import sys
+import tomllib
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib
-
 
 def python_version(value: str) -> str:
     if not re.fullmatch(r"3\.\d+", value):
-        raise argparse.ArgumentTypeError(f"expected a version like 3.10, got {value!r}")
+        raise argparse.ArgumentTypeError(f"expected a version like 3.11, got {value!r}")
     return value
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("pyproject", nargs="?", default="pyproject.toml")
-    parser.add_argument("--python", type=python_version, default="3.10", help="Python version to evaluate markers for")
+    parser.add_argument("--python", type=python_version, default="3.11", help="Python version to evaluate markers for")
+    parser.add_argument(
+        "--extra",
+        action="append",
+        default=[],
+        help="Also pin this optional extra from [project.optional-dependencies]; may be repeated",
+    )
     args = parser.parse_args()
 
     with open(args.pyproject, "rb") as f:
-        dependencies = tomllib.load(f)["project"]["dependencies"]
+        project = tomllib.load(f)["project"]
+    dependencies = list(project["dependencies"])
+    extras = project.get("optional-dependencies", {})
+    for extra in args.extra:
+        if extra not in extras:
+            print(f"error: no optional extra named {extra!r}", file=sys.stderr)
+            return 1
+        dependencies += extras[extra]
 
     # A dependency may span several lines, e.g. a minimum plus an upper bound
     # under a marker. Combine the applicable lines per package.
