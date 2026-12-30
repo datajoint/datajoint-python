@@ -25,7 +25,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
     yield schema
     if connection_by_backend.in_transaction:
         connection_by_backend.cancel_transaction()
-    connection_by_backend.query(f"DROP DATABASE IF EXISTS {connection_by_backend.adapter.quote_identifier(schema_name)}")
+    schema.drop(prompt=False)
 
 
 @pytest.fixture
