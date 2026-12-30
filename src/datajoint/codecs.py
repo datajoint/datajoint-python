@@ -683,6 +683,9 @@ def decode_attribute(attr, data, squeeze: bool = False, connection=None):
     if data is None:
         return None
 
+    if isinstance(data, memoryview):  # how psycopg2 returns bytes
+        data = bytes(data)
+
     if attr.codec:
         # Get store if present for object storage
         store = getattr(attr, "store", None)
