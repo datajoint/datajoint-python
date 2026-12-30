@@ -98,8 +98,9 @@ class TestBuildHashPath:
 class TestPutHash:
     """Tests for put_hash function."""
 
+    @patch("datajoint.gc_lock.clear_label")
     @patch("datajoint.hash_registry.get_store_backend")
-    def test_stores_new_content(self, mock_get_backend):
+    def test_stores_new_content(self, mock_get_backend, mock_clear_label):
         """Test storing new content (spec-driven: put_hash reads the store
         spec for subfolding and hash_prefix)."""
         import datajoint as dj
@@ -112,7 +113,7 @@ class TestPutHash:
         dj.config.stores["test_store"] = {"protocol": "file", "location": "/tmp/test_hash_store"}
         try:
             data = b"new content"
-            result = put_hash(data, schema_name="test_schema", store_name="test_store")
+            result = put_hash(data, schema_name="test_schema", store_name="test_store", connection=MagicMock())
         finally:
             dj.config.stores.clear()
             dj.config.stores.update(original_stores)
@@ -126,11 +127,19 @@ class TestPutHash:
         assert result["store"] == "test_store"
         assert result["size"] == len(data)
 
-        # Verify backend was called
+        # Verify backend was called, after the label was cleared
         mock_backend.put_buffer.assert_called_once()
+        mock_clear_label.assert_called_once()
+        assert mock_clear_label.call_args.args[1:] == ("test_schema", result["path"])
 
+    def test_requires_connection(self):
+        """put_hash raises without the connection that clears the label."""
+        with pytest.raises(DataJointError, match="connection"):
+            put_hash(b"x", schema_name="test_schema")
+
+    @patch("datajoint.gc_lock.clear_label")
     @patch("datajoint.hash_registry.get_store_backend")
-    def test_deduplicates_existing_content(self, mock_get_backend):
+    def test_deduplicates_existing_content(self, mock_get_backend, mock_clear_label):
         """Test that existing content is not re-uploaded."""
         import datajoint as dj
 
@@ -142,7 +151,7 @@ class TestPutHash:
         dj.config.stores["test_store"] = {"protocol": "file", "location": "/tmp/test_hash_store"}
         try:
             data = b"existing content"
-            result = put_hash(data, schema_name="test_schema", store_name="test_store")
+            result = put_hash(data, schema_name="test_schema", store_name="test_store", connection=MagicMock())
         finally:
             dj.config.stores.clear()
             dj.config.stores.update(original_stores)
