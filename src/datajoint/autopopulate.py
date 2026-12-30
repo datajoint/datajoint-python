@@ -284,44 +284,17 @@ class AutoPopulate:
                 If the jobs table is not declared: it is declared together with
                 its table, or by ``schema.declare_jobs()``, never here.
             DataJointError
-                If the job table exists with a primary key other than the one
-                this table's job table is declared with, as when it was left by
-                an earlier table of the same name or is shared with a table whose
-                name differs only in its leading underscores.
+                If the attributes of the jobs table are not those it is declared
+                with now (see ``Job.check_heading``).
             """
             if obj is None:
                 # Accessed on class - instantiate first
                 obj = objtype()
             if obj._jobs is None:
-                from .jobs import Job, missing_jobs_table_error
+                from .jobs import Job
 
                 jobs = Job(obj)
-                if not jobs.is_declared:
-                    raise missing_jobs_table_error(jobs)
-                # A job table keyed on other attributes matches the wrong keys,
-                # so populate(reserve_jobs=True) would skip work without an error
-                expected = [name for name, _ in jobs._pk_attrs]
-                if set(jobs.primary_key) != set(expected):
-                    from .table import _jobs_table_namesake
-
-                    mismatch = (
-                        f"Jobs table {jobs.full_table_name} has primary key {jobs.primary_key}, "
-                        f"but the jobs table of {obj.full_table_name} needs {expected}"
-                    )
-                    namesake = _jobs_table_namesake(obj)
-                    if namesake is not None:
-                        # Dropping it would discard the other table's job records
-                        raise DataJointError(
-                            f"{mismatch}: {obj.full_table_name} and {namesake.full_table_name} "
-                            f"share this jobs table, and their primary keys differ. Rename one of "
-                            f"the two tables to give it a jobs table of its own."
-                        )
-                    class_name = type(obj).__name__
-                    raise DataJointError(
-                        f"{mismatch}: it was left by an earlier table of the same name. Remove it with "
-                        f"dj.FreeTable({class_name}.connection, {jobs.full_table_name!r}).drop_quick(), "
-                        f"then declare a new one with schema.declare_jobs()."
-                    )
+                jobs.check_heading()
                 obj._jobs = jobs
             return obj._jobs
 
@@ -806,7 +779,7 @@ class AutoPopulate:
                 refresh = self.connection._config.jobs.auto_refresh
             if refresh:
                 # Use delay=-1 to ensure jobs are immediately schedulable
-                # (avoids race condition with scheduled_time <= CURRENT_TIMESTAMP(3) check)
+                # (avoids race condition with _scheduled_time <= CURRENT_TIMESTAMP(3) check)
                 self.jobs.refresh(*restrictions, priority=priority, delay=-1)
 
             # Fetch pending jobs ordered by priority (use CURRENT_TIMESTAMP(3) for datetime(3) precision)
@@ -817,12 +790,12 @@ class AutoPopulate:
             # semantic_check=False is required because the jobs table PK has
             # different lineage than key_source (see jobs.py refresh()).
             pending_query = (
-                self.jobs.pending & f"scheduled_time <= {self.connection.adapter.current_timestamp_expr(3)}"
+                self.jobs.pending & f"_scheduled_time <= {self.connection.adapter.current_timestamp_expr(3)}"
             ).restrict(self._jobs_to_do(restrictions) - self.proj(), semantic_check=False)
             if priority is not None:
-                pending_query = pending_query & f"priority <= {priority}"
+                pending_query = pending_query & f"_priority <= {priority}"
 
-            keys = pending_query.keys(order_by="priority ASC, scheduled_time ASC", limit=max_calls)
+            keys = pending_query.keys(order_by="_priority ASC, _scheduled_time ASC", limit=max_calls)
 
             logger.debug("Found %d pending jobs to populate" % len(keys))
 

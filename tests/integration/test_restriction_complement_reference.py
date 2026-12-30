@@ -251,7 +251,7 @@ def test_matches_reference(matrix, nulls, operand):
 
 
 def _statuses(jobs, attr):
-    return {row[attr]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row[attr]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 def test_populate_reserved_aggregation_key_source(schema_by_backend):

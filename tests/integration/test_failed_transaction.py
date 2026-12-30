@@ -76,4 +76,4 @@ def test_make_that_catches_an_error_is_not_reported_as_done(schema, Source):
     result = Result.populate(suppress_errors=True, reserve_jobs=True)
     assert result["success_count"] == len(Result()) == (0 if rolled_back else 1)
     if rolled_back:
-        assert "not committed" in (Result.jobs & "status = 'error'").fetch1("error_message")
+        assert "not committed" in (Result.jobs & "_status = 'error'").fetch1("_error_message")

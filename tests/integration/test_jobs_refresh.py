@@ -71,13 +71,13 @@ def pipeline(schema_by_backend):
 
 def _statuses(jobs):
     """Map raw_id to job status."""
-    return {row["raw_id"]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row["raw_id"]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 def _backdate(jobs):
     """Make every job older than the default stale_timeout."""
     for key in jobs.keys():
-        jobs.update1({**key, "created_time": datetime(2000, 1, 1)})
+        jobs.update1({**key, "_created_time": datetime(2000, 1, 1)})
 
 
 def test_restricted_refresh_keeps_jobs_outside_restriction(pipeline):
@@ -229,8 +229,8 @@ def test_refresh_keeps_completed_jobs_with_namesake_target_attributes(schema_by_
     """
     Refresh with keep_completed matches the target by primary key only.
 
-    The target's secondary attributes duration and version share names with jobs
-    columns. Matched on them, a completed job looked missing from the target and
+    The target's secondary attributes duration and version had the names of
+    jobs columns before 2.4. Matched on them, a completed job looked missing from the target and
     was re-pended.
     """
 
@@ -271,7 +271,7 @@ def test_refresh_keeps_completed_jobs_with_namesake_target_attributes(schema_by_
 
 
 def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema_by_backend):
-    """An overridden key_source whose secondary attribute shares a name with a jobs column."""
+    """An overridden key_source whose secondary attribute had the name of a jobs column before 2.4."""
 
     @schema_by_backend
     class Raw(dj.Entry):
@@ -309,8 +309,8 @@ def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema
 
 def test_refresh_keeps_completed_jobs_with_varchar_status_in_target(schema_by_backend):
     """
-    The target's NOT NULL secondary attributes status, user, host and priority share
-    names with jobs columns, and its status is a varchar where the jobs status is an enum.
+    The target's NOT NULL secondary attributes status, user, host and priority had
+    the names of jobs columns before 2.4, and its status is a varchar where the jobs status is an enum.
 
     Matched on them, PostgreSQL could not compare varchar with the enum, and MySQL
     found no match and re-pended every completed job.
