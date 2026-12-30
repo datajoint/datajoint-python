@@ -8,7 +8,7 @@ import fsspec
 import pytest
 
 from datajoint import storage
-from datajoint.errors import DataJointError
+from datajoint.errors import AccessError, DataJointError, MissingTableError
 from datajoint.gc import GarbageCollector
 from datajoint.storage import StorageBackend
 
@@ -64,7 +64,7 @@ def _ref_collector(values=None, columns=None, store="st", configured=("st",)):
     session.lost = False
     collector._open_session = lambda: session
     collector._is_replica = lambda s: False
-    collector._reads_every_schema = lambda s: True
+    collector._reads_schema = lambda s, name: True
     collector._store_columns = lambda s: list(columns if columns is not None else [("s", "t", "a", ":<hash@st>:")])
     collector._column_values = lambda s, db, t, c: values if values is not None else iter([])
     return collector
@@ -557,23 +557,15 @@ def test_collector_bounds_its_gcs_and_azure_clients(spec, check):
     assert check(collector.backend.fs)
 
 
-@pytest.mark.parametrize(
-    "grants, reads_all",
-    [
-        (["GRANT USAGE ON *.* TO `u`@`%`", "GRANT SELECT ON `lab\\_%`.* TO `u`@`%`"], False),
-        (["GRANT SELECT, INSERT ON *.* TO `u`@`%`"], True),
-        (["GRANT ALL PRIVILEGES ON *.* TO `u`@`%` WITH GRANT OPTION"], True),
-        # SHOW GRANTS of the current user lists the privileges of its active roles.
-        (["GRANT SELECT ON *.* TO `u`@`%`", "GRANT `reader`@`%` TO `u`@`%`"], True),
-        # A role that is granted but not active adds nothing to SHOW GRANTS.
-        (["GRANT USAGE ON *.* TO `u`@`%`", "GRANT `reader`@`%` TO `u`@`%`"], False),
-        # A partial revoke hides a schema, unless it is a system schema.
-        (["GRANT SELECT ON *.* TO `u`@`%`", "REVOKE SELECT ON `lab`.* FROM `u`@`%`"], False),
-        (["GRANT SELECT ON *.* TO `u`@`%`", "REVOKE SELECT ON `mysql`.* FROM `u`@`%`"], True),
-        (["GRANT SELECT ON *.* TO `u`@`%`", "REVOKE INSERT ON `lab`.* FROM `u`@`%`"], True),
-    ],
-)
-def test_mysql_scan_reads_every_schema_only_with_global_select(grants, reads_all):
+@pytest.mark.parametrize("error, reads", [(MissingTableError("missing"), True), (AccessError("denied"), False)])
+def test_mysql_schema_is_read_in_full_only_if_the_server_says_the_table_is_missing(error, reads):
     session = MagicMock()
-    session.query.return_value.fetchall.return_value = [(line,) for line in grants]
-    assert GarbageCollector._reads_every_schema(session) is reads_all
+    session.query.side_effect = error
+    assert GarbageCollector._reads_schema(session, "lab") is reads
+
+
+def test_mysql_error_other_than_denied_access_is_a_scan_error():
+    collector = _ref_collector()
+    collector._reads_schema = MagicMock(side_effect=DataJointError("Unknown database"))
+    assert collector.hash_references() == set()
+    assert collector._scan_errors == ["references(s): Unknown database"]

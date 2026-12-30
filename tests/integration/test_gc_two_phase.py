@@ -276,12 +276,14 @@ def test_reference_model_of_orphans_and_units(schemas, tmp_path):
     folder_files = [p for p in store.fs.find(store._full_path(dead_folder))]
     assert len(folder_files) == 2
 
-    # A row copied into another schema keeps its file alive after the source row goes.
+    # A row copied into another schema keeps its file after the source row goes,
+    # when that schema is named in reference_schemas.
     _share_files(Gc2ObjectCopy, Gc2Object & {"rid": 3})
     (Gc2Blob & "rid in (1, 2)").delete_quick()
     Gc2Object.delete_quick()
 
-    collector = _collector(source)
+    assert copied in _collector(source).collect()["orphaned_schema_paths"]
+    collector = _collector(source, reference_schemas=[target])
     report = collector.collect()  # dry run
     assert report["scan_errors"] == []
     assert set(report["orphaned_hash_paths"]) == {dead_blob}
@@ -1119,39 +1121,85 @@ def test_scan_through_replica_is_a_scan_error(schemas, monkeypatch):
     assert collector.status()["pending"] == 0
 
 
-def test_scan_that_cannot_read_every_schema_keeps_files(schemas, backend, db_creds_by_backend):
-    """
-    On MySQL, a collector that cannot read every schema reports a scan error and deletes nothing.
-
-    MySQL's catalog lists only the columns the session can read, so a scan
-    limited to schema A would miss the reference that a row of schema B holds.
-    """
+@pytest.fixture
+def limited_login(schemas, backend, db_creds_by_backend):
+    """Open a MySQL connection of a new user with the given access; ``{db}`` names the source schema."""
     if backend != "mysql":
-        pytest.skip("PostgreSQL lists every column and reports the unreadable table as a scan error")
+        pytest.skip("PostgreSQL lists every column and reports an unreadable table as a scan error")
+    root = schemas[0].connection
+    user = "djgc_limited"
+    connections = []
+
+    def login(*access):
+        root.query(f"DROP USER IF EXISTS '{user}'@'%%'")
+        root.query(f"CREATE USER '{user}'@'%%' IDENTIFIED BY '{user}'")
+        for line in access:
+            root.query(f"GRANT {line} TO '{user}'@'%%'")
+        connections.append(dj.Connection(host=db_creds_by_backend["host"], user=user, password=user, backend="mysql"))
+        return connections[-1]
+
+    yield login
+    for connection in connections:
+        connection.close()
+    root.query(f"DROP USER IF EXISTS '{user}'@'%%'")
+
+
+def test_collection_needs_only_its_own_schemas(schemas, limited_login):
+    """A user with access to the collected schema alone can collect it; its live files stay."""
+    source, target = schemas
+    Gc2Blob.insert([dict(rid=1, payload=np.arange(77)), dict(rid=2, payload=np.arange(78))])
+    Gc2BlobCopy.insert1(dict(rid=1, payload=np.arange(77)))  # a file of schema B's own
+    dead, live = (_stored(Gc2Blob, "payload", rid)["path"] for rid in (1, 2))
+    other = _stored(Gc2BlobCopy, "payload", 1)["path"]
+    (Gc2Blob & {"rid": 1}).delete_quick()
+
+    connection = limited_login(f"ALL PRIVILEGES ON `{source.database}`.*")
+    collector = _collector(dj.Schema(source.database, connection=connection, create_tables=False))
+    report = collector.collect(dry_run=False, grace_seconds=0)
+    assert report["scan_errors"] == [] and report["deleted"] == 1
+    assert not _exists(dead) and _exists(live) and _exists(other)
+
+
+def test_schema_read_in_part_keeps_files(schemas, limited_login):
+    """
+    A schema that the connection cannot read in full is a scan error, and no file is deleted.
+
+    MySQL's catalog leaves out what the user cannot read, so the references of
+    the unreadable tables would be missing without an error.
+    """
     source, target = schemas
     Gc2Blob.insert1(dict(rid=1, payload=np.arange(77)))
     path = _stored(Gc2Blob, "payload", 1)["path"]
     _share_files(Gc2BlobCopy, Gc2Blob)  # schema B now references the file in schema A's section
-    (Gc2Blob & {"rid": 1}).delete_quick()
 
-    root = source.connection
-    user = "djgc_one_schema"
-    root.query(f"CREATE USER IF NOT EXISTS '{user}'@'%%' IDENTIFIED BY '{user}'")
-    root.query(f"GRANT ALL PRIVILEGES ON `{source.database}`.* TO '{user}'@'%%'")
-    limited = dj.Connection(host=db_creds_by_backend["host"], user=user, password=user, backend="mysql")
-    try:
-        collector = _collector(dj.Schema(source.database, connection=limited, create_tables=False))
-        report = collector.collect()
-        assert any("cannot read every schema" in e for e in report["scan_errors"])
+    def refused(connection, unread, **kwargs):
+        collector = _collector(dj.Schema(source.database, connection=connection, create_tables=False), **kwargs)
+        errors = collector.collect()["scan_errors"]
+        assert len(errors) == 1 and errors[0].startswith(f"references({unread.database}): the connection cannot read every")
         for _ in range(2):  # the first run would label the file, the second delete it
-            with pytest.raises(DataJointError, match="cannot read every schema"):
+            with pytest.raises(DataJointError, match="cannot read every table of the schema"):
                 collector.collect(dry_run=False, grace_seconds=0)
         assert _exists(path)
-        assert collector.status()["pending"] == 0
-    finally:
-        limited.close()
-        root.query(f"DROP USER '{user}'@'%%'")
-    report = _collector(source).collect(dry_run=False, grace_seconds=0)
+
+    # the collected schema: every privilege except reading, which two tables have
+    refused(
+        limited_login(
+            f"INSERT, UPDATE, DELETE, CREATE ON `{source.database}`.*",
+            f"SELECT ON {Gc2Object.full_table_name}",
+            f"SELECT ON `{source.database}`.`~gc_mark`",
+        ),
+        source,
+    )
+    # a schema named in reference_schemas
+    (Gc2Blob & {"rid": 1}).delete_quick()
+    own = f"ALL PRIVILEGES ON `{source.database}`.*"
+    refused(limited_login(own), target, reference_schemas=[target.database])
+
+    connection = limited_login(own, f"SELECT ON `{target.database}`.*")
+    collector = _collector(
+        dj.Schema(source.database, connection=connection, create_tables=False), reference_schemas=[target.database]
+    )
+    report = collector.collect(dry_run=False, grace_seconds=0)
     assert report["scan_errors"] == [] and report["deleted"] == 0
     assert _exists(path)
 

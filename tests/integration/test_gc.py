@@ -269,8 +269,7 @@ def _mock_collector(store="test_store"):
 
 
 def _own(refs, collector):
-    """References into the collector's own schemas' files. The scan reads every
-    schema on the server, so other tests' rows may reference the shared store."""
+    """References into the files of the collector's own schemas."""
     names = {s.database for s in collector.schemas}
     return {r for r in refs if names & set(r.split("/"))}
 
@@ -327,7 +326,7 @@ class TestGarbageCollectorConstruction:
             with pytest.raises(DataJointError, match="rm_file"):
                 gc.GarbageCollector(MagicMock(), config=cfg)
 
-    def test_reference_schemas_warns(self):
+    def test_reference_schemas_add_to_the_schemas(self):
         cfg = MagicMock()
         cfg.get_store_spec.return_value = {
             "protocol": "file",
@@ -336,9 +335,10 @@ class TestGarbageCollectorConstruction:
             "schema_prefix": "_schema",
         }
         with patch("datajoint.gc.get_store_backend", return_value=MagicMock()):
-            with pytest.warns(UserWarning, match="reference_schemas"):
-                collector = gc.GarbageCollector(MagicMock(), config=cfg, reference_schemas=["a", "b"])
-        assert collector.reference_schemas == ["a", "b"]
+            schema = MagicMock(database="own")
+            assert gc.GarbageCollector(schema, config=cfg).reference_schemas == ["own"]
+            collector = gc.GarbageCollector(schema, config=cfg, reference_schemas=["a", MagicMock(database="b"), "own"])
+        assert collector.reference_schemas == ["own", "a", "b"]
 
 
 class TestCollect:
@@ -1206,10 +1206,7 @@ class TestReferenceScanErrorGuard:
             with pytest.raises(DataJointError, match="Refusing to mark"):
                 collector.collect(dry_run=False)
 
-        # The scan reads every schema on the server; keep this schema's errors.
-        errors = [e for e in stats["scan_errors"] if schema_blob.database in e]
-        assert len(errors) == 1
-        error = errors[0]
+        (error,) = stats["scan_errors"]
         assert error.startswith(f"references({schema_blob.database}.") and ".payload): codec failure" in error
         assert live in stats["orphaned_hash_paths"]  # the partial set inflates orphans
         stored = set(collector.list_hash_paths(schema_blob.database))
