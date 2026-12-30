@@ -625,6 +625,10 @@ class QueryExpression:
         if both_hide:
             need_subquery1 = need_subquery1 or _restriction_mentions(self, both_hide)
             need_subquery2 = need_subquery2 or _restriction_mentions(other, both_hide)
+        # A table that both operands read, as in `T * T`, may be named only once in the
+        # FROM clause: other reads it in a subquery, unless self already does.
+        if not need_subquery1 and any(isinstance(src, str) and src in other.support for src in self.support):
+            need_subquery2 = True
         if need_subquery1:
             self = self.make_subquery()
         if need_subquery2:
