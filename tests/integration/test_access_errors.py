@@ -44,6 +44,8 @@ def lab(connection_by_backend, prefix):
 def limited(lab):
     """Connect as a user who can read the schema and has the given additional privileges."""
     admin = lab.connection
+    if admin.adapter.backend not in ("mysql", "postgresql"):
+        pytest.skip("this backend has no user accounts")
     postgres = admin.adapter.backend == "postgresql"
     connections = []
 
