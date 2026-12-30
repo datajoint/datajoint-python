@@ -67,7 +67,7 @@ class Section(dj.Entry):
 
 class CurrentTerm(dj.Entry):
     definition = """
-    omega=0 : tinyint
+    omega : tinyint
     ---
     -> Term
     """
