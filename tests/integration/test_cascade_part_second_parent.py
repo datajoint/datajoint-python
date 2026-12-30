@@ -418,6 +418,17 @@ def test_master_string_keys_with_sql_special_characters(schema_by_backend):
     assert sorted(M.P.to_arrays("name").tolist()) == sorted(kept)
 
 
+def test_master_key_with_backslash(schema_by_backend):
+    """R2: a master key containing a backslash selects its row when sent back."""
+    S, M = _declare_string_master(schema_by_backend)
+    S.insert([(1,), (2,)])
+    M.insert([("a\\b",), ("c",)])
+    M.P.insert([("a\\b", 1), ("c", 2)])
+
+    delete_matches_counts(S & {"s": 1}, [S, M, M.P])
+    assert M.to_arrays("name").tolist() == ["c"]
+
+
 def test_building_the_cascade_reads_no_master_keys(schema_by_backend):
     """Building a cascade reads no rows of the lifted master: its keys are read only by the delete, on the server."""
     schema = schema_by_backend

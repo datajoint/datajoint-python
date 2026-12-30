@@ -426,6 +426,11 @@ class PostgreSQLAdapter(DatabaseAdapter):
         """
         Quote string literal for PostgreSQL with escaping.
 
+        A value with a backslash is written as an ``E'...'`` literal with each
+        backslash doubled. That form reads the same whether or not
+        ``standard_conforming_strings`` is on, so the literal always stands for
+        exactly ``value``.
+
         Parameters
         ----------
         value : str
@@ -435,44 +440,20 @@ class PostgreSQLAdapter(DatabaseAdapter):
         -------
         str
             Quoted and escaped string literal.
-        """
-        # Escape single quotes by doubling them (PostgreSQL standard)
-        escaped = value.replace("'", "''")
-        return f"'{escaped}'"
-
-    def quote_comment(self, comment: str) -> str:
-        """
-        Quote a table or column comment as a PostgreSQL string literal.
-
-        A comment without a backslash is quoted with ``quote_string``. A comment
-        with a backslash is written as an ``E'...'`` literal with each backslash
-        doubled. That form reads the same whether or not
-        ``standard_conforming_strings`` is on, so the stored comment is the
-        declared text under either setting. A percent sign is doubled, because
-        ``Connection.query`` always formats the statement with its arguments and
-        would read a lone ``%`` as a placeholder.
-
-        Parameters
-        ----------
-        comment : str
-            Comment text as declared.
-
-        Returns
-        -------
-        str
-            Quoted and escaped string literal.
 
         Examples
         --------
-        >>> adapter.quote_comment("it's")
+        >>> adapter.quote_string("it's")
         "'it''s'"
-        >>> adapter.quote_comment("a\\\\b")
+        >>> adapter.quote_string("a\\\\b")
         "E'a\\\\\\\\b'"
         """
-        if "\\" not in comment:
-            return self.quote_string(comment).replace("%", "%%")
-        escaped = comment.replace("\\", "\\\\").replace("'", "''").replace("%", "%%")
-        return f"E'{escaped}'"
+        # Escape single quotes by doubling them (PostgreSQL standard)
+        escaped = value.replace("'", "''")
+        if "\\" in escaped:
+            escaped = escaped.replace("\\", "\\\\")
+            return f"E'{escaped}'"
+        return f"'{escaped}'"
 
     def get_master_table_name(self, part_table: str) -> str | None:
         """Extract master table name from part table (PostgreSQL double-quote format)."""

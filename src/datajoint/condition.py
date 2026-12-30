@@ -517,13 +517,7 @@ def make_condition(
                 list,
             ),
         ):
-            text = str(v)
-            if isinstance(v, list) and adapter.backend == "postgresql" and "\\" in text:
-                # An E'' literal reads backslashes the same way whether or not
-                # standard_conforming_strings is on.
-                escaped = text.replace("\\", "\\\\").replace("'", "''").replace("%", "%%")
-                return f"{k}=E'{escaped}'"
-            return f"{k}={literal(text)}"
+            return f"{k}={literal(str(v))}"
         if isinstance(v, datetime.timedelta):
             # MySQL fetches a time attribute as a timedelta. str(v) is not a TIME literal
             # ("1 day, 2:00:00"), so write [-]HH:MM:SS[.ffffff] with hours past 24.
@@ -534,10 +528,6 @@ def make_condition(
             text = f"{sign}{hours:02d}:{minutes:02d}:{seconds:02d}" + (f".{microseconds:06d}" if microseconds else "")
             return f"{k}={literal(text)}"
         if isinstance(v, str):
-            if adapter.backend == "postgresql":
-                # Backslashes are doubled as in previous releases so that string
-                # restrictions keep matching the same rows.
-                v = v.replace("\\", "\\\\")
             return f"{k}={literal(v)}"
         if isinstance(v, (numbers.Number, numpy.number, numpy.bool_)):
             text = f"{v}"
