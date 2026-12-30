@@ -25,7 +25,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
     yield schema
     if connection_by_backend.in_transaction:
         connection_by_backend.cancel_transaction()
-    connection_by_backend.query(f"DROP DATABASE IF EXISTS {connection_by_backend.adapter.quote_identifier(schema_name)}")
+    schema.drop(prompt=False)
 
 
 @pytest.fixture
@@ -187,7 +187,7 @@ def test_break_on_the_last_table_rolls_back(tables):
 
 
 def test_caught_error_in_the_block(tables):
-    """On PostgreSQL, a failed statement ends the transaction: leaving the block raises instead of reporting a delete."""
+    """Except on MySQL, a failed statement ends the transaction: leaving the block raises instead of reporting a delete."""
     Subject = tables[0]
     (Subject & {"subject_id": 3}).delete(prompt=False)
     connection = Subject.connection
@@ -200,7 +200,7 @@ def test_caught_error_in_the_block(tables):
                 Subject.insert1({"subject_id": 2})
         return deletion
 
-    if connection.adapter.backend == "postgresql":
+    if connection.adapter.backend != "mysql":
         with pytest.raises(DataJointError, match="not committed"):
             delete()
         assert rows(tables) == WITHOUT_ONE_SUBJECT

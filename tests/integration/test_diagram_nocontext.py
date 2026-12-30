@@ -183,8 +183,8 @@ def test_part_is_not_grouped_with_its_collapsed_schema(pipeline):
 def test_mermaid_names_tables_without_quotes(pipeline):
     schema_name = pipeline["schema"].database
     mermaid = dj.Diagram(pipeline["schema"], context={}).make_mermaid()
-    assert f'{schema_name}_session["{schema_name}.session"]:::manual' in mermaid
-    assert f'{schema_name}___summary(["{schema_name}.__summary"]):::computed' in mermaid
+    assert f'{schema_name}_session["{schema_name}.session"]:::entry' in mermaid
+    assert f'{schema_name}___summary(["{schema_name}.__summary"]):::compute' in mermaid
     assert f"{schema_name}_session --> {schema_name}_session__trial" in mermaid
     assert mermaid.count("subgraph entity_") == 2
     assert "`" not in mermaid and '""' not in mermaid

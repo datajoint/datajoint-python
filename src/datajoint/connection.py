@@ -832,16 +832,16 @@ class Connection:
         Raises
         ------
         DataJointError
-            If the server rolled the transaction back instead. PostgreSQL does
-            this, without an error, when an earlier statement of the transaction
+            If the database rolled the transaction back instead. PostgreSQL and
+            DuckDB do this, without an error, when an earlier statement of the transaction
             failed, even if the caller caught that error.
         """
         cursor = self.query(self.adapter.commit_sql())
         self._in_transaction = False
         if getattr(cursor, "statusmessage", None) == "ROLLBACK":
             raise errors.DataJointError(
-                "The transaction was not committed: an earlier statement in it failed, so the server rolled back "
-                "all of its changes. On PostgreSQL, a transaction cannot continue after a failed statement, "
+                "The transaction was not committed: an earlier statement in it failed, so the database rolled back "
+                "all of its changes. On PostgreSQL and DuckDB, a transaction cannot continue after a failed statement, "
                 "even if the error was caught."
             )
         logger.debug("Transaction committed and closed.")

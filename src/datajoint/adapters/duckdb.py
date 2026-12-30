@@ -235,6 +235,7 @@ class DuckDBCursor:
         self._position = 0
         self.rowcount = -1
         self.description: Any = None
+        self.statusmessage: str | None = None  # "ROLLBACK" after a COMMIT that did not commit, as in psycopg2
 
     def execute(self, query: str, args: Any = ()) -> None:
         duckdb = _import_duckdb()
@@ -254,8 +255,22 @@ class DuckDBCursor:
             raise errors.DataJointError(
                 "The in-memory backend keeps one database per connection: ATTACH, DETACH, and USE are refused."
             )
+        self.statusmessage = None
+        if statement_type == duckdb.StatementType.TRANSACTION and sql.strip().upper().startswith("COMMIT"):
+            try:
+                con.execute("SELECT 1")
+            except duckdb.TransactionException:
+                # An earlier statement failed, so DuckDB would roll back on COMMIT without saying so
+                sql = "ROLLBACK"
+                self.statusmessage = "ROLLBACK"
         params = [_convert_parameter(v) for v in (args or ())]
-        result = con.execute(sql, params) if params else con.execute(sql)
+        try:
+            result = con.execute(sql, params) if params else con.execute(sql)
+        except duckdb.TransactionException as error:
+            # The servers accept a ROLLBACK when no transaction is open, and so does this backend
+            if sql.strip().upper() == "ROLLBACK" and "no transaction is active" in str(error):
+                return
+            raise
         self.description = result.description
         rows = result.fetchall() if result.description else []
         floats = [i for i, column in enumerate(self.description or ()) if column[1] == "FLOAT"]
