@@ -261,11 +261,12 @@ def test_alter_unresolved_parent(pipeline):
         pipeline.Measurement.alter(prompt=False, context={})
 
 
+@server_only
 def test_alter_existing_table_with_legacy_primary_key_default(schema_by_backend):
     """A stored key default must not block alteration of a secondary attribute (#1712)."""
 
     @schema_by_backend
-    class LegacyAlter(dj.Manual):
+    class LegacyAlter(dj.Entry):
         definition = """
         probe_id : int32
         ---
@@ -299,7 +300,7 @@ def test_lineage_repair_preserves_existing_legacy_key_default(schema_by_backend)
     from datajoint.lineage import delete_table_lineages, get_lineage
 
     @schema_by_backend
-    class LegacyLineage(dj.Manual):
+    class LegacyLineage(dj.Entry):
         definition = """
         probe_id : int32
         ---
@@ -329,7 +330,7 @@ def test_generated_timestamp_primary_key_inserts_distinct_rows(schema_by_backend
     """CURRENT_TIMESTAMP(3) is generated per insert on both database backends."""
 
     @schema_by_backend
-    class TimestampKey(dj.Manual):
+    class TimestampKey(dj.Entry):
         definition = """
         created_at=CURRENT_TIMESTAMP(3) : datetime(3)
         ---
