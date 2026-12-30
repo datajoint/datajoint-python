@@ -1674,26 +1674,91 @@ class Table(QueryExpression):
         """
         from .delete import run_delete
 
+        build, expected = self._delete_arguments(part_integrity, verify, "delete")
+        counts = run_delete(self.connection, build, transaction, prompt, expected)
+        counts.setdefault(self.full_table_name, 0)
+        return counts
+
+    def delete_iter(
+        self,
+        transaction: bool = True,
+        part_integrity: str = "cascade",
+        verify: dict | None = None,
+    ):
+        """
+        Delete the selected rows and every row that depends on them, one table at a time.
+
+        It deletes the same rows as ``delete()``, in the same order, without a
+        prompt. The caller runs the delete in a ``with`` block, sees the number of
+        rows deleted from each table as it goes, and decides whether to keep the
+        result: leaving the block commits if every table was deleted from.
+        Leaving it earlier, with ``break`` or an exception, or calling
+        ``cancel()`` on the result rolls everything back. The locks that the
+        deletes take are held until the block ends, so other sessions that write
+        to the same rows wait until then.
+
+        Parameters
+        ----------
+        transaction : bool, optional
+            If True (default), delete in a transaction of its own, opened on
+            entering the block; raises if a transaction is already open. With
+            False, the delete runs in the caller's transaction, if any, and
+            neither commits nor rolls back.
+        part_integrity : str, optional
+            As for ``delete()``: ``"cascade"`` (default), ``"enforce"``, or
+            ``"ignore"``.
+        verify : dict, optional
+            The expected number of rows deleted from each table, by full table
+            name, as for ``delete()``. If any count differs after the last table,
+            the delete rolls back and raises.
+
+        Returns
+        -------
+        Deletion
+            A context manager and iterator. Each step deletes from one table,
+            leaves first, and gives its full table name and the number of rows
+            deleted; ``rows`` is a dict of these numbers so far.
+
+        Raises
+        ------
+        DataJointError
+            As for ``delete()``, and if a transaction is already open with
+            ``transaction=True``.
+        ValueError
+            Invalid ``part_integrity`` value.
+
+        Examples
+        --------
+        >>> with (Session & {"subject_id": 1}).delete_iter() as deletion:
+        ...     for table, rows in deletion:
+        ...         print(f"{rows} rows deleted from {table}")
+        ...     if input("Keep the result? ") != "yes":
+        ...         deletion.cancel()
+        """
+        from .delete import Deletion
+
+        build, expected = self._delete_arguments(part_integrity, verify, "delete_iter")
+        return Deletion(self.connection, build, transaction, expected)
+
+    def _delete_arguments(self, part_integrity: str, verify, method: str):
+        """Check the arguments of a delete; the function that builds its cascade, and the counts to verify or None."""
         if part_integrity not in ("enforce", "ignore", "cascade"):
             raise ValueError(f"part_integrity must be 'enforce', 'ignore', or 'cascade', got {part_integrity!r}")
         if verify is True:
             raise DataJointError(
-                "Table.delete(verify=True) has no counts to compare with: it builds its own cascade. "
+                f"Table.{method}(verify=True) has no counts to compare with: it builds its own cascade. "
                 "Pass the counts of a preview as a dict, as in "
-                "delete(verify=(Table & cond).cascade().counts()), or delete the preview itself "
-                "with preview.delete(verify=True)."
+                f"{method}(verify=(Table & cond).cascade().counts()), or delete the preview itself "
+                f"with preview.{method}(verify=True)."
             )
         if verify is not None and verify is not False and not isinstance(verify, dict):
             raise DataJointError(f"verify takes a dict of counts, not {verify!r}.")
-        expected = dict(verify) if isinstance(verify, dict) else None
         from .diagram import Diagram
 
         def build():
             return Diagram.expand(self, "down", part_integrity=part_integrity)
 
-        counts = run_delete(self.connection, build, transaction, prompt, expected)
-        counts.setdefault(self.full_table_name, 0)
-        return counts
+        return build, dict(verify) if isinstance(verify, dict) else None
 
     def drop_quick(self):
         """

@@ -55,6 +55,7 @@ supported_class_attrs = {
     "drop",
     "drop_quick",
     "delete",
+    "delete_iter",
     "delete_quick",
     "staged_insert1",
 }
