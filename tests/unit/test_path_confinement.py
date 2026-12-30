@@ -117,11 +117,12 @@ class TestStorePathConfinement:
         root, store, _ = layout
         backend = StorageBackend({"protocol": "file", "location": str(store)})
         inside = (store / "data" / "inside.txt").as_posix().swapcase()
-        outside = (root / "outside.txt").as_posix().swapcase()
+        outside = [(root / name).as_posix().swapcase() for name in ("outside.txt", "store-sibling/sibling.txt")]
 
         assert backend.get_buffer(inside) == b"inside"
-        with pytest.raises(DataJointError, match="outside the store location"):
-            backend._full_path(outside)
+        for path in outside:
+            with pytest.raises(DataJointError, match="outside the store location"):
+                backend._full_path(path)
 
     @pytest.mark.skipif(sys.platform != "win32", reason="case-sensitive directories on Windows")
     def test_file_store_in_case_sensitive_directory_stays_inside(self, tmp_path):
