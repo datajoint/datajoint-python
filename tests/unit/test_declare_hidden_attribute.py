@@ -47,18 +47,19 @@ def attribute_names(definition, table_name=None, config=None):
 )
 def test_user_definition_rejects_leading_underscore(line):
     """The user-facing guarantee, checked on the path a user actually takes."""
-    with pytest.raises(DataJointError, match="reserved for platform-managed"):
+    with pytest.raises(DataJointError, match="reserved for hidden attributes"):
         parse(f"id : int32\n---\n{line}")
 
 
-def test_rejection_message_is_unchanged():
+def test_rejection_message_explains_the_reservation():
     """#1433's point was the message, not only the failure."""
     with pytest.raises(DataJointError) as exc:
         parse("id : int32\n---\n_hidden : bool")
     message = str(exc.value)
     assert "starts with an underscore" in message
     assert "_job_start_time" in message and "_singleton" in message
-    assert "proj()" in message
+    assert "unhide()" in message
+    assert "platform" not in message
 
 
 def test_indented_declarations_are_refused_too():
@@ -167,9 +168,8 @@ def parent():
 def test_reference_renamed_to_hidden_name_is_refused(parent, section):
     """A renamed foreign key attribute is hidden by the same underscore (#1816)."""
     line = "-> Parent.proj(_x='pid')"
-    with pytest.raises(DataJointError, match="reserved for platform-managed") as exc:
+    with pytest.raises(DataJointError, match="Cannot create attribute `_x`: .* reserved for hidden"):
         prepare_declare(section.format(line=line), {"Parent": parent}, MySQLAdapter())
-    assert line in str(exc.value) and '"_x"' in str(exc.value)
 
 
 @pytest.mark.parametrize("line, name", [("-> Parent", "pid"), ("-> Parent.proj(parent_x='pid')", "parent_x")])

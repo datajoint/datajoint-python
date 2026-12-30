@@ -552,6 +552,7 @@ def compile_foreign_key(
     fk_index_candidates: list[list[str]] | None = None,
     column_comments: dict[str, str] | None = None,
     columns: dict[str, dict] | None = None,
+    foreign_keys: list[dict] | None = None,
     fk_reference_text: dict[str, str] | None = None,
 ) -> None:
     """
@@ -591,6 +592,12 @@ def compile_foreign_key(
     columns : dict, optional
         Mapping of ``column -> parts`` (see ``_column``) for ``alter``.
         Updated in place.
+    foreign_keys : list, optional
+        Receives one entry per foreign key: a dict with ``parent`` (the
+        referenced table's full name), ``attr_map`` (each attribute of the
+        child mapped to the parent attribute it references) and ``line`` (the
+        declaration line). Unlike ``fk_attribute_map``, it keeps every foreign
+        key when several share an attribute. Updated in place.
     fk_reference_text : dict, optional
         Mapping of ``child_attr -> reference``, the reference of the foreign key that
         brought the attribute as the user wrote it (e.g. ``"ns.Parent"``), kept beside
@@ -649,22 +656,12 @@ def compile_foreign_key(
             adapter=adapter,
             column_comments=column_comments,
             columns=columns,
+            foreign_keys=foreign_keys,
         )
         return
 
     if is_nullable and primary_key is not None:
         raise DataJointError('Primary dependencies cannot be nullable in line "{line}"'.format(line=line))
-
-    # As for a declared attribute, a leading underscore is reserved for the hidden
-    # attributes DataJoint declares itself. Only a projection can bring one here,
-    # since a table's own hidden attributes are not in ref.primary_key.
-    for attr in ref.primary_key:
-        if attr.startswith("_"):
-            raise DataJointError(
-                f'The reference in line "{line.strip()}" renames an attribute to "{attr}", which starts with '
-                "an underscore. Names with leading underscore are reserved for platform-managed columns "
-                "(e.g. _job_start_time, _singleton). Rename it to a regular attribute name."
-            )
 
     # The parent's schema and table name, from its full table name: ref may be a
     # projection, which is a query expression, not a table, and has no `database`.
@@ -727,6 +724,14 @@ def compile_foreign_key(
     foreign_key_sql.append(
         f"FOREIGN KEY ({fk_cols}) REFERENCES {ref_table_name} ({pk_cols}) ON UPDATE CASCADE ON DELETE RESTRICT"
     )
+    if foreign_keys is not None:
+        foreign_keys.append(
+            dict(
+                parent=ref_table_name,
+                attr_map={attr: ref.heading[attr].original_name for attr in ref.primary_key},
+                line=re.sub(r"\s*#.*$", "", line).strip(),
+            )
+        )
 
     # Supporting index on the foreign-key columns.
     #
@@ -782,6 +787,7 @@ def _compile_singleton_reference(
     adapter,
     column_comments: dict[str, str] | None,
     columns: dict[str, dict] | None,
+    foreign_keys: list[dict] | None = None,
 ) -> None:
     """
     Declare a reference to a singleton table, such as ``-> Settings``.
@@ -797,6 +803,10 @@ def _compile_singleton_reference(
     The forms that would need special cases elsewhere are refused: a reference
     in the primary key, a nullable or unique reference, a projection, and a
     second reference to the same table.
+
+    The reference is added to ``foreign_keys`` like any other foreign key (see
+    ``compile_foreign_key``), mapping the hidden attribute onto ``_singleton``.
+    It is required: the hidden attribute is not nullable.
     """
 
     database, table_name = adapter.split_full_table_name(ref.support[0])
@@ -852,6 +862,14 @@ def _compile_singleton_reference(
         f"FOREIGN KEY ({adapter.quote_identifier(name)}) REFERENCES {ref_table_name} "
         f"({adapter.quote_identifier(SINGLETON_ATTRIBUTE)}) ON UPDATE CASCADE ON DELETE RESTRICT"
     )
+    if foreign_keys is not None:
+        foreign_keys.append(
+            dict(
+                parent=ref_table_name,
+                attr_map={name: SINGLETON_ATTRIBUTE},
+                line=re.sub(r"\s*#.*$", "", line).strip(),
+            )
+        )
 
 
 # =============================================================================
@@ -880,7 +898,7 @@ PROV_DEFINITION = "_prov = null : json # extrinsic provenance for a row that ent
 
 
 def _tier_attributes(table_name: str | None, config) -> tuple[str, ...]:
-    """The platform-managed attributes a tier receives, in DataJoint notation."""
+    """The hidden attributes DataJoint maintains for a tier, in DataJoint notation."""
     from .user_tables import Computed, Imported, Manual, is_tier
 
     if table_name is None:  # `alter` compares two definitions; neither declares these
@@ -893,12 +911,20 @@ def _tier_attributes(table_name: str | None, config) -> tuple[str, ...]:
 
 
 def prepare_declare(
-    definition: str, context: dict, adapter, *, table_name: str | None = None, config=None, columns: dict | None = None
+    definition: str,
+    context: dict,
+    adapter,
+    *,
+    table_name: str | None = None,
+    config=None,
+    columns: dict | None = None,
+    foreign_keys: list[dict] | None = None,
+    enforce_primary_key_defaults: bool = True,
 ) -> tuple[str, list[str], list[str], list[str], list[str], list[str], dict[str, tuple[str, str]], dict[str, str]]:
     """
     Parse a table definition into its components.
 
-    The platform-managed attributes are added here too, once the user's lines are
+    The hidden attributes DataJoint maintains are added here too, once the user's lines are
     parsed and by the same ``add_attribute``.  That is what lets ``_singleton``
     be decided from the primary key the parse produced, and leaves the loop
     iterating user lines only, where a user-declared hidden one is refused.
@@ -913,7 +939,7 @@ def prepare_declare(
         Database adapter for backend-specific SQL generation.
     table_name : str, optional
         Stripped table name, which carries the tier.  Given one, the tier's
-        platform attributes are added and ``config`` is required; ``alter``
+        hidden attributes are added and ``config`` is required; ``alter``
         passes neither, since it compares two definitions and neither side
         declares them.
     config : Config, optional
@@ -921,6 +947,13 @@ def prepare_declare(
     columns : dict, optional
         Filled in place with ``column -> parts`` (see ``_column``) for every
         attribute, in declaration order.
+    foreign_keys : list, optional
+        Receives one entry per foreign key (see :func:`compile_foreign_key`),
+        completed with ``primary`` (all its attributes are in the primary key)
+        and ``nullable`` (some of its attributes accept NULL). Updated in place.
+    enforce_primary_key_defaults : bool, optional
+        Reject constant key defaults for new tables. Disable when parsing
+        an existing table's definition for alter or lineage repair.
 
     Returns
     -------
@@ -953,10 +986,21 @@ def prepare_declare(
     fk_reference_text = {}  # child_attr -> foreign-key reference as written, for error messages
     column_comments = {}  # column_name -> comment (for PostgreSQL COMMENT ON)
     fk_index_candidates = []  # PostgreSQL: FK column-lists that may need a support index (#1512)
+    if foreign_keys is not None and columns is None:
+        columns = {}  # read below for the nullability of each foreign key
 
-    def add_attribute(line: str, in_key: bool) -> None:
+    def add_attribute(line: str, in_key: bool, *, platform_singleton: bool = False) -> None:
         column = {}
-        name, sql, store, comment = compile_attribute(line, in_key, foreign_key_sql, context, adapter, column=column)
+        name, sql, store, comment = compile_attribute(
+            line,
+            in_key,
+            foreign_key_sql,
+            context,
+            adapter,
+            column=column,
+            platform_singleton=platform_singleton,
+            enforce_primary_key_defaults=enforce_primary_key_defaults,
+        )
         if store:
             external_stores.append(store)
         if in_key and name not in primary_key:
@@ -988,20 +1032,21 @@ def prepare_declare(
                 fk_index_candidates,
                 column_comments,
                 columns,
+                foreign_keys,
                 fk_reference_text,
             )
         elif re.match(r"^(unique\s+)?index\s*\(.*\)\s*(#.*)?$", line, re.I):  # index
             compile_index(re.sub(r"\s*#.*$", "", line), index_sql, adapter)
         elif line.startswith("_"):
-            # Policy, not grammar: the parser accepts the name so that the
-            # framework can declare its own columns in the same notation. Only
-            # user lines reach here -- the platform's are added after the loop.
+            # Policy, not grammar: the parser accepts the name so that
+            # DataJoint can declare its own columns in the same notation. Only
+            # user lines reach here -- DataJoint's are added after the loop.
             raise DataJointError(
                 f'Attribute name in line "{line}" starts with an underscore. '
-                "Names with leading underscore are reserved for platform-managed "
-                "columns (e.g. _job_start_time, _singleton). Use a regular "
-                "attribute name; if you need to control visibility at the call "
-                "site, use proj()."
+                "Names with a leading underscore are reserved for hidden attributes "
+                "that DataJoint maintains (e.g. _job_start_time, _singleton). Use a "
+                "name without a leading underscore. To read a hidden attribute, use "
+                "Table.unhide()."
             )
         else:
             add_attribute(line, in_key)
@@ -1010,9 +1055,15 @@ def prepare_declare(
     # what makes it hold at most one row. Only the parse knows whether it does:
     # `index (...)` contributes no attribute and `-> Parent` may contribute many.
     if not primary_key:
-        add_attribute(SINGLETON_DEFINITION, True)
+        add_attribute(SINGLETON_DEFINITION, True, platform_singleton=True)
     for line in _tier_attributes(table_name, config):
         add_attribute(line, False)
+
+    # A foreign key is in the primary key when all its attributes are, wherever it
+    # is declared, and nullable when any of its attributes accepts NULL.
+    for fk in foreign_keys or ():
+        fk["primary"] = set(fk["attr_map"]) <= set(primary_key)
+        fk["nullable"] = any(columns[attr]["nullable"] for attr in fk["attr_map"] if attr in columns)
 
     # Foreign-key support indexes (PostgreSQL; #1512). Now that the whole
     # definition is parsed, emit an index on each candidate foreign key's columns
@@ -1054,7 +1105,14 @@ def prepare_declare(
 
 
 def declare(
-    full_table_name: str, definition: str, context: dict, adapter, *, config=None
+    full_table_name: str,
+    definition: str,
+    context: dict,
+    adapter,
+    *,
+    config=None,
+    foreign_keys: list[dict] | None = None,
+    enforce_primary_key_defaults: bool = True,
 ) -> tuple[str, list[str], list[str], dict[str, tuple[str, str]], list[str], list[str]]:
     r"""
     Parse a definition and generate SQL CREATE TABLE statement.
@@ -1071,6 +1129,11 @@ def declare(
         Database adapter for backend-specific SQL generation.
     config : Config, optional
         Configuration object. If None, falls back to global config.
+    foreign_keys : list, optional
+        Receives one entry per foreign key; see :func:`prepare_declare`.
+        Updated in place.
+    enforce_primary_key_defaults : bool, optional
+        Reject constant defaults on new primary keys; disable for existing tables.
 
     Returns
     -------
@@ -1113,7 +1176,15 @@ def declare(
         external_stores,
         fk_attribute_map,
         column_comments,
-    ) = prepare_declare(definition, context, adapter, table_name=table_name, config=config)
+    ) = prepare_declare(
+        definition,
+        context,
+        adapter,
+        table_name=table_name,
+        config=config,
+        foreign_keys=foreign_keys,
+        enforce_primary_key_defaults=enforce_primary_key_defaults,
+    )
 
     pre_ddl = []  # DDL to run BEFORE CREATE TABLE (e.g., CREATE TYPE for enums)
     post_ddl = []  # DDL to run AFTER CREATE TABLE (e.g., COMMENT ON)
@@ -1334,7 +1405,7 @@ def alter(
         external_stores,
         _fk_attribute_map,
         _column_comments,
-    ) = prepare_declare(definition, context, adapter, columns=columns)
+    ) = prepare_declare(definition, context, adapter, columns=columns, enforce_primary_key_defaults=False)
 
     # prepare_declare registers backend types (PostgreSQL enums) on the adapter
     # as a side effect, so each parse must be drained separately to tell the two
@@ -1351,7 +1422,7 @@ def alter(
         external_stores_,
         _fk_attribute_map_,
         _column_comments_,
-    ) = prepare_declare(old_definition, context, adapter, columns=old_columns)
+    ) = prepare_declare(old_definition, context, adapter, columns=old_columns, enforce_primary_key_defaults=False)
 
     # Whatever the old definition registered already exists in the database, so
     # only the difference needs creating. Draining both also leaves nothing
@@ -1516,7 +1587,15 @@ def substitute_special_type(match: dict, category: str, foreign_key_sql: list[st
 
 
 def compile_attribute(
-    line: str, in_key: bool, foreign_key_sql: list[str], context: dict, adapter, *, column: dict | None = None
+    line: str,
+    in_key: bool,
+    foreign_key_sql: list[str],
+    context: dict,
+    adapter,
+    *,
+    column: dict | None = None,
+    platform_singleton: bool = False,
+    enforce_primary_key_defaults: bool = True,
 ) -> tuple[str, str, str | None, str | None]:
     """
     Convert an attribute definition from DataJoint format to SQL.
@@ -1537,6 +1616,10 @@ def compile_attribute(
         Filled in place with the parts of the column: see ``_column``.
         ``alter`` compares these rather than the compiled declarations, which
         differ by backend (PostgreSQL keeps comments out of them).
+    platform_singleton : bool, optional
+        Allow the framework-generated singleton key's fixed default.
+    enforce_primary_key_defaults : bool, optional
+        Enforce the new-table rule; disable for existing table definitions.
 
     Returns
     -------
@@ -1578,6 +1661,14 @@ def compile_attribute(
         if match["default"]:
             default_val = match["default"]
             base_val = default_val.split("(")[0].upper()
+
+            # New key values must be supplied or generated, not copied from a fixed default.
+            if enforce_primary_key_defaults and in_key and base_val != "CURRENT_TIMESTAMP" and not platform_singleton:
+                raise DataJointError(
+                    f"Primary key attribute {match['name']!r} cannot have a constant default. "
+                    "Supply the key when inserting, use CURRENT_TIMESTAMP for a generated key, "
+                    "or declare an empty primary key for a one-row table."
+                )
 
             if base_val in CONSTANT_LITERALS:
                 # SQL constants like NULL, CURRENT_TIMESTAMP - use as-is

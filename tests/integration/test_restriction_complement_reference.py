@@ -233,7 +233,8 @@ def test_matches_reference(matrix, nulls, operand):
     # the NULL layout under test is really present on each side
     shared = {"tag", "color"}
     assert any(r[a] is None for r in rows for a in shared) == (nulls != "right")
-    assert ref_has_null(reference, shared) == (nulls != "left")
+    # dj.U(...) & expr, alone or in a union, leaves out rows with a NULL
+    assert ref_has_null(reference, shared) == (nulls != "left" and operand not in ("u", "union"))
     expected_inside = {tuple(r[k] for k in pk) for r in ref_restrict(rows, reference)}
     expected_outside = {tuple(r[k] for k in pk) for r in ref_complement(rows, reference)}
     assert expected_inside and expected_outside, "the data must exercise both sides"
@@ -475,7 +476,7 @@ def test_cascade_to_child_of_two_restricted_parents(lab):
 def test_delete_complement_with_parts(lab):
     """``(A - B).delete()`` deletes exactly the complement and its part and child rows."""
     Animal, Batch, Label = lab["Animal"], lab["Batch"], lab["Label"]
-    B = dj.U("tag") & (Animal & "animal_id in (0, 2, 3)")  # tags a and NULL
+    B = (Animal & "animal_id in (0, 2, 3)").proj("tag")  # tags a and NULL
     assert None in B.fetch("tag")
     inside, outside = assert_partition(Batch, B)
     # batches with a NULL tag never match, also when the operand holds NULL
@@ -495,7 +496,7 @@ def test_delete_complement_with_parts(lab):
 def test_delete_complement_by_same_table(lab):
     """The operand may read the table being deleted from (MySQL error 1093 otherwise)."""
     Batch = lab["Batch"]
-    B = dj.U("tag") & (Batch & "batch_id < 2")  # tags a and NULL
+    B = dj.U("tag") & (Batch & "batch_id < 2")  # tag a; the NULL tag is left out
     inside, outside = assert_partition(Batch, B)
     assert {b for (b,) in outside} == {1, 2, 4, 5}
     (Batch - B).delete(prompt=False)

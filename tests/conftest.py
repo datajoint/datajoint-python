@@ -456,6 +456,9 @@ def connection_root(connection_root_bare, prefix):
         """
     )
     conn_root.query("GRANT ALL PRIVILEGES ON `djtest%%`.* TO 'datajoint'@'%%';")
+    # Garbage collection tests run as this user, and the collector's reference
+    # scan must read every schema on the server.
+    conn_root.query("GRANT SELECT ON *.* TO 'datajoint'@'%%';")
     conn_root.query("GRANT SELECT ON `djtest%%`.* TO 'djview'@'%%';")
     conn_root.query("GRANT SELECT ON `djtest%%`.* TO 'djssl'@'%%';")
 
@@ -817,8 +820,10 @@ def schema_simp(connection_test, prefix):
     schema(schema_simple.IJ)
     schema(schema_simple.JI)
     schema(schema_simple.A)
+    schema(schema_simple.IdB)
     schema(schema_simple.B)
     schema(schema_simple.L)
+    schema(schema_simple.IdD)
     schema(schema_simple.D)
     schema(schema_simple.E)
     schema(schema_simple.F)
@@ -886,6 +891,7 @@ def schema_uuid(connection_test, prefix):
     schema(schema_uuid_module.Basic)
     schema(schema_uuid_module.BasicComputed)
     schema(schema_uuid_module.Topic)
+    schema(schema_uuid_module.Word)
     schema(schema_uuid_module.Item)
     yield schema
     schema.drop()

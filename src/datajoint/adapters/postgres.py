@@ -37,6 +37,9 @@ from .base import (
 
 logger = logging.getLogger(__name__.split(".")[0])
 
+# date, time, timetz, timestamp and timestamptz, with or without a precision or time zone
+_DATE_OR_TIME = re.compile(r"\s*(date|time)", re.IGNORECASE)
+
 # use_tls dict keys (PyMySQL ssl names, as for MySQL) → libpq connection parameters
 _LIBPQ_TLS_KEYS = {"ca": "sslrootcert", "cert": "sslcert", "key": "sslkey", "password": "sslpassword"}
 
@@ -1172,7 +1175,7 @@ class PostgreSQLAdapter(DatabaseAdapter):
         regclass_expr = f"({schema_str} || '.' || {table_str})::regclass"
         return (
             f"SELECT c.column_name, c.data_type, c.udt_name, c.is_nullable, c.column_default, "
-            f"c.character_maximum_length, c.numeric_precision, c.numeric_scale, "
+            f"c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.datetime_precision, "
             f"col_description({regclass_expr}, c.ordinal_position) as column_comment "
             f"FROM information_schema.columns c "
             f"WHERE c.table_schema = {schema_str} "
@@ -1419,6 +1422,14 @@ class PostgreSQLAdapter(DatabaseAdapter):
                 data_type = f"decimal({num_precision},{num_scale})"
             else:
                 data_type = f"decimal({num_precision})"
+        elif data_type in ("time without time zone", "timestamp without time zone"):
+            # time(p), timestamp(p): PostgreSQL reports the precision separately and
+            # spells out the zone. Report the type as it is declared, so a heading's
+            # type can be declared again, as in a jobs table's primary key.
+            data_type = data_type.split()[0]
+            precision = row.get("datetime_precision")
+            if precision is not None and precision != 6:  # 6 is the default precision
+                data_type = f"{data_type}({precision})"
 
         # PostgreSQL reports a literal default cast to the column type, e.g.
         # 'abc'::character varying. Report the value alone, as MySQL does, so
@@ -1455,6 +1466,33 @@ class PostgreSQLAdapter(DatabaseAdapter):
     def rollback_sql(self) -> str:
         """Generate ROLLBACK statement."""
         return "ROLLBACK"
+
+    # =========================================================================
+    # Key lists
+    # =========================================================================
+
+    def exact_key_column(self, column: str, sql_type: str) -> str:
+        """
+        The expression that reads a key column so that its value compares equal when sent back.
+
+        Besides single-precision floats (see the base class), a date or time
+        column is read as text. psycopg2 reads some of their values as other
+        values: ``'infinity'`` and ``'-infinity'`` as the largest and smallest
+        Python datetime or date, ``'24:00:00'`` as midnight, and it cannot read a
+        year before 1 or after 9999. The text form is the server's own and is
+        sent back as an untyped literal, which the server reads as the column's
+        type.
+
+        Parameters
+        ----------
+        column : str
+            The quoted column name.
+        sql_type : str
+            The column's database type.
+        """
+        if _DATE_OR_TIME.match(sql_type):
+            return f"CAST({column} AS text)"
+        return super().exact_key_column(column, sql_type)
 
     # =========================================================================
     # Functions and Expressions
