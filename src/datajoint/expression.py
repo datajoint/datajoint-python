@@ -1926,8 +1926,8 @@ class Union(QueryExpression):
             )
             warnings.warn(
                 f"The union A + B matches attributes that do not share a lineage: {described}. "
-                f"It may merge unrelated entities. Use .proj() to rename attributes so that only "
-                f"those with the same lineage share a name. A later release will raise an error.",
+                f"It may merge unrelated entities. Reference the same parent table in both, "
+                f"or fetch A and B separately. A later release will raise an error.",
                 FutureWarning,
                 stacklevel=3,  # the caller of `+`: each __add__ calls this method directly
             )
