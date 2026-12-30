@@ -232,6 +232,13 @@ class TestTypeValidation:
         with pytest.raises(ValidationError):
             dj.config.loglevel = "INVALID_LEVEL"
 
+    def test_default_priority_fits_its_attribute(self):
+        """The jobs table stores the priority as an int8."""
+        cfg = settings.Config()
+        cfg.jobs.default_priority = 127
+        with pytest.raises(ValidationError):
+            cfg.jobs.default_priority = 128
+
     def test_fetch_format_validation(self):
         """Test that fetch_format must be array or frame."""
         with pytest.raises(ValidationError):
