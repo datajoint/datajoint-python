@@ -89,4 +89,4 @@ def test_parallel_edges_to_same_parent(schema_adv):
     # (c) The diagram draws both, from the shared dependency graph.
     diagram = dj.Diagram(schema_adv, context={})
     graph = diagram._make_graph()
-    assert graph.number_of_edges(cell_name, local_name) == 2
+    assert graph.number_of_edges(diagram._node_name(cell_name), diagram._node_name(local_name)) == 2

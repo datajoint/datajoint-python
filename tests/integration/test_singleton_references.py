@@ -672,7 +672,7 @@ def test_dependencies_and_diagram(tables, schema_singleton_refs):
     diagram = dj.Diagram(schema_singleton_refs)
     assert Run.full_table_name in Settings.children()
     assert all(isinstance(table, str) for table in diagram.tables)  # no alias nodes
-    edge = diagram.make_dot().get_edge(f'"{Settings.full_table_name}"', f'"{Run.full_table_name}"')
+    edge = diagram.make_dot().get_edge(*(f'"{diagram._node_name(t.full_table_name)}"' for t in (Settings, Run)))
     assert edge and edge[0].get("style") == "dashed"
 
 
