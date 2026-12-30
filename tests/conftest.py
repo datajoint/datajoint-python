@@ -456,6 +456,9 @@ def connection_root(connection_root_bare, prefix):
         """
     )
     conn_root.query("GRANT ALL PRIVILEGES ON `djtest%%`.* TO 'datajoint'@'%%';")
+    # Garbage collection tests run as this user, and the collector's reference
+    # scan must read every schema on the server.
+    conn_root.query("GRANT SELECT ON *.* TO 'datajoint'@'%%';")
     conn_root.query("GRANT SELECT ON `djtest%%`.* TO 'djview'@'%%';")
     conn_root.query("GRANT SELECT ON `djtest%%`.* TO 'djssl'@'%%';")
 

@@ -483,7 +483,136 @@ class Table(QueryExpression):
         result._top = self._top
         result._distinct = self._distinct
         result._keyed = self._keyed
+        result._hidden_columns = self._hidden_columns
         return result
+
+    # The heading the table was declared with, set only on a table returned by
+    # ``unhide()``, whose own heading shows some hidden attributes.
+    _declared_heading = None
+
+    def unhide(self, *names):
+        """
+        Return this table with hidden attributes made visible.
+
+        A hidden attribute is a column whose name starts with an underscore, such
+        as ``_job_start_time``, ``_job_duration`` and ``_job_version`` (job
+        metadata), ``_prov`` (Entry provenance) and ``_singleton`` (the key of a
+        table that declares none). DataJoint maintains them. They are left out of
+        the heading, of every fetch and of every operator, and ``unhide`` is the
+        one way to read them or to restrict by them.
+
+        ``unhide`` is not a projection. The result is an instance of the same
+        table class that names the same database table and selects the same rows,
+        with its restriction kept; only its heading changes. It is a restricted
+        table wherever one is accepted: a diagram seed, ``delete()``, and a
+        restriction of ``populate()``. An unhidden attribute keeps its name,
+        underscore included, and is an ordinary visible attribute: it is fetched,
+        shown, restricted by mapping or by string, and kept or renamed by
+        ``proj``. Joins match on it like any other attribute, so joining two
+        tables that both unhide the same name (two unrelated ``_job_start_time``
+        columns) is refused; unhide only the names needed, or rename one side.
+
+        A condition string that names a hidden column of the table is passed to
+        the database as written and works: ``Analysis & "_job_version = 'v1'"``
+        selects the rows whose ``_job_version`` is ``'v1'``. Writing it on the
+        unhidden table states the intent more clearly, as in
+        ``Subject.unhide("_prov") & "_prov IS NULL"``.
+
+        ``insert``, ``insert1`` and ``update1`` never write a hidden column, also
+        when called on an unhidden table, and ``describe()`` returns the table's
+        definition.
+
+        Parameters
+        ----------
+        *names : str
+            The hidden attributes to make visible. With no names, every hidden
+            attribute of the table is made visible.
+
+        Returns
+        -------
+        Table
+            An instance of this table's class, restricted like this one.
+
+        Raises
+        ------
+        DataJointError
+            If a name is not a hidden attribute of this table: a visible
+            attribute or an attribute the table does not have. Naming an
+            attribute that is already unhidden, or naming one twice, is allowed
+            and changes nothing.
+
+        Examples
+        --------
+        >>> Analysis.unhide().to_dicts()  # with _job_start_time, _job_duration, _job_version
+        >>> Analysis.unhide("_job_version") & {"_job_version": "a1b2c3d"}
+        >>> Subject.unhide("_prov") & {"_prov.source.system": "PyRat"}
+        """
+        heading = self.heading
+        heading.attributes  # load a lazily loaded heading
+        hidden = [name for name, attr in heading._attributes.items() if attr.is_hidden]
+        if not names:
+            names = hidden
+        else:
+            for name in names:
+                if not isinstance(name, str):
+                    raise DataJointError(f"unhide() takes attribute names, not {name!r}.")
+                if name in hidden or self._is_hidden_column(name):
+                    continue  # hidden, or already unhidden: unhiding it again changes nothing
+                reason = "it is a visible attribute" if name in heading.names else "the table has no such attribute"
+                raise DataJointError(
+                    f"Cannot unhide `{name}` in {self.class_name}: {reason}. "
+                    f"Hidden attributes: {', '.join(hidden) if hidden else 'none'}."
+                )
+        unhidden = copy.copy(heading)
+        unhidden._attributes = {
+            name: attr._replace(is_hidden=False) if name in names else attr for name, attr in heading._attributes.items()
+        }
+        result = copy.copy(self)
+        result._heading = unhidden
+        result._declared_heading = self._declared_heading if self._declared_heading is not None else heading
+        return result
+
+    def _plain(self):
+        """
+        This table with its declared heading: the attributes that ``unhide()``
+        made visible are hidden again. The restriction is kept.
+        """
+        if self._declared_heading is None:
+            return self
+        result = copy.copy(self)
+        result._heading = self._declared_heading
+        result._declared_heading = None
+        return result
+
+    @property
+    def _hidden_columns(self):
+        """The names of this table's columns that its heading hides."""
+        heading = self.heading
+        if heading is None:
+            return frozenset()
+        if heading._attributes is None:
+            heading.attributes  # load a lazily loaded heading
+        return frozenset(name for name, attr in heading._attributes.items() if attr.is_hidden)
+
+    def _is_hidden_column(self, name):
+        """Whether ``name`` is a column of this table that its declared heading hides."""
+        heading = self.heading if self._declared_heading is None else self._declared_heading
+        if heading._attributes is None:
+            heading.attributes  # load a lazily loaded heading
+        attr = heading._attributes.get(name)
+        return attr is not None and attr.is_hidden
+
+    def _unhide_call(self, name):
+        """The call that unhides ``name`` on this table, as a user writes it in an error message."""
+        return f'{self.class_name}.unhide("{name}")'
+
+    def _hidden_attribute_error(self, name, operation):
+        """The error for a hidden attribute of this table passed to ``operation``."""
+        return DataJointError(
+            f"`{name}` is a hidden attribute of {self.class_name}. DataJoint maintains hidden "
+            f"attributes, and {operation} never writes them. To leave it out of an insert, set "
+            f"ignore_extra_fields=True."
+        )
 
     def from_clause(self, fields=None):
         """
@@ -701,11 +830,20 @@ class Table(QueryExpression):
         >>> table.update1({'id': 1, 'value': 3})  # update value in record with id=1
         >>> table.update1({'id': 1, 'value': None})  # reset value to default
         """
+        if self._declared_heading is not None:
+            # an unhidden table updates as the table: hidden columns stay unwritable
+            return self._plain().update1(row)
         # argument validations
         if not isinstance(row, collections.abc.Mapping):
             raise DataJointError("The argument of update1 must be dict-like.")
         if not set(row).issuperset(self.primary_key):
             raise DataJointError("The argument of update1 must supply all primary key values.")
+        hidden = next((k for k in row if self._is_hidden_column(k)), None)
+        if hidden is not None:
+            raise DataJointError(
+                f"`{hidden}` is a hidden attribute of {self.class_name}. DataJoint maintains hidden "
+                "attributes, and update1 never writes them."
+            )
         try:
             raise DataJointError("Attribute `%s` not found." % next(k for k in row if k not in self.heading.names))
         except StopIteration:
@@ -763,6 +901,8 @@ class Table(QueryExpression):
         ... else:
         ...     print(result.summary())
         """
+        if self._declared_heading is not None:
+            return self._plain().validate(rows, ignore_extra_fields=ignore_extra_fields)
         errors = []
 
         # Convert DataFrame to records
@@ -806,7 +946,11 @@ class Table(QueryExpression):
             # Check for unknown fields
             if not ignore_extra_fields:
                 for field_name in fields:
-                    if field_name not in self.heading:
+                    if self._is_hidden_column(field_name):
+                        errors.append(
+                            (row_idx, field_name, f"Field '{field_name}' is a hidden attribute, which insert never writes")
+                        )
+                    elif field_name not in self.heading:
                         errors.append((row_idx, field_name, f"Field '{field_name}' not in table heading"))
 
             # Validate each field value
@@ -917,7 +1061,7 @@ class Table(QueryExpression):
         Yields:
             StagedInsert: Context for setting record values and getting storage handles
         """
-        return _staged_insert1(self)
+        return _staged_insert1(self._plain())
 
     def insert(
         self,
@@ -967,7 +1111,23 @@ class Table(QueryExpression):
         Large insert with chunking:
 
         >>> Table.insert(large_dataset, chunk_size=10000)
+
+        Insert never writes a hidden attribute of the table (a name starting with an
+        underscore, such as ``_prov``), also when called on an unhidden table: a row
+        or source column that names one raises, or is skipped with
+        ``ignore_extra_fields=True``. An insert from a table, a restriction of one or
+        an unhidden table carries the source rows' ``_prov`` when both tables have it.
         """
+        if self._declared_heading is not None:
+            # an unhidden table inserts as the table: hidden columns stay unwritable
+            return self._plain().insert(
+                rows,
+                replace=replace,
+                skip_duplicates=skip_duplicates,
+                ignore_extra_fields=ignore_extra_fields,
+                allow_direct_insert=allow_direct_insert,
+                chunk_size=chunk_size,
+            )
         if isinstance(rows, pandas.DataFrame):
             # drop 'extra' synthetic index for 1-field index case -
             # frames with more advanced indices should be prepared by user.
@@ -1000,19 +1160,26 @@ class Table(QueryExpression):
             if chunk_size is not None:
                 raise DataJointError("chunk_size is not supported for QueryExpression inserts")
             if not ignore_extra_fields:
-                try:
+                extra = next((name for name in rows.heading if name not in self.heading), None)
+                if extra is not None and self._is_hidden_column(extra):
+                    raise self._hidden_attribute_error(extra, "insert")
+                if extra is not None:
                     raise DataJointError(
-                        "Attribute %s not found. To ignore extra attributes in insert, "
-                        "set ignore_extra_fields=True." % next(name for name in rows.heading if name not in self.heading)
+                        f"Attribute {extra} not found. To ignore extra attributes in insert, " "set ignore_extra_fields=True."
                     )
-                except StopIteration:
-                    pass
             fields = list(name for name in rows.heading if name in self.heading)
             # Carry provenance across rather than leaving the copies NULL. A row
             # copied from another table did not originate here, so the source's
             # record is the true one; re-stamping it with this moment would claim
-            # an origin that is not where the data came from.
-            if self._has_prov_attribute() and provenance.PROV_ATTRIBUTE in (rows.heading._attributes or {}):
+            # an origin that is not where the data came from. The source must be a
+            # table, a restriction of one or an unhidden table: those select the
+            # source's own rows. A projection, join or other query does not carry it,
+            # also when it shows `_prov` because it is built from an unhidden table.
+            if (
+                isinstance(rows, Table)
+                and self._has_prov_attribute()
+                and provenance.PROV_ATTRIBUTE in (rows.heading._attributes or {})
+            ):
                 fields.append(provenance.PROV_ATTRIBUTE)
             quoted_fields = ",".join(self.adapter.quote_identifier(f) for f in fields)
 
@@ -1024,8 +1191,12 @@ class Table(QueryExpression):
 
             command = "REPLACE" if replace else "INSERT"
             query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {rows.make_sql(fields)}{duplicate}"
+            store_fields = self._store_backed_fields(fields)
             try:
-                self.connection.query(query)
+                if store_fields:
+                    self._copy_store_references(query, store_fields)
+                else:
+                    self.connection.query(query)
             except IntegrityError as err:
                 raise self._explain_missing_singleton_row(err)
             return
@@ -1042,6 +1213,112 @@ class Table(QueryExpression):
 
         # Single batch insert (original behavior)
         self._insert_rows(rows, replace, skip_duplicates, ignore_extra_fields)
+
+    def _store_backed_fields(self, fields):
+        """The fields among ``fields`` whose values reference hash-addressed or schema-addressed store units."""
+        attributes = self.heading._attributes or self.heading.attributes
+        return [
+            name
+            for name in fields
+            if (attr := attributes.get(name)) is not None and attr.codec and (attr.is_hash_object or attr.is_schema_object)
+        ]
+
+    def _copy_store_references(self, query, store_fields):
+        """
+        Run an ``INSERT ... SELECT`` that copies store references, keeping them safe from garbage collection.
+
+        The copy references store units on the server, from rows that exist when
+        it runs. Garbage collection may have labeled those units, and a source
+        row may be deleted before the copy commits.
+
+        - PostgreSQL: the copy returns the copied values, and each unit they
+          reference has its label cleared and is checked to exist, as for an
+          ``<object>`` value given as metadata. Any failure raises, and a copy
+          made outside a transaction is rolled back.
+        - MySQL: InnoDB holds shared locks on the source rows until the copy's
+          transaction ends, at ``REPEATABLE READ`` or ``SERIALIZABLE``. The copy
+          raises at ``READ COMMITTED`` or ``READ UNCOMMITTED``, where it takes
+          no such locks.
+        """
+        from .gc_lock import check_unit
+
+        connection = self.connection
+        if self.adapter.backend == "mysql":
+            own_transaction = not connection.in_transaction
+            if own_transaction:
+                level = str(connection.query("SELECT @@transaction_isolation").fetchone()[0])
+            else:
+                level = self._mysql_transaction_isolation()
+            if level.upper().replace(" ", "-") in ("READ-COMMITTED", "READ-UNCOMMITTED"):
+                raise DataJointError(
+                    f"Copying store-backed attributes ({', '.join(store_fields)}) with insert(query_expression) "
+                    f"requires the REPEATABLE READ or SERIALIZABLE isolation level; the transaction uses {level}. "
+                    "At lower levels the copied files are not protected from garbage collection."
+                )
+            if own_transaction:
+                # Run the copy in a transaction at the level just checked: a
+                # pending SET TRANSACTION (next transaction only, invisible to
+                # @@transaction_isolation) would otherwise apply to it.
+                sql_level = level.upper().replace("-", " ")
+                if sql_level not in ("REPEATABLE READ", "SERIALIZABLE"):
+                    raise DataJointError(f"Unexpected transaction isolation level {level!r}.")
+                connection.query(f"SET TRANSACTION ISOLATION LEVEL {sql_level}")
+                connection.start_transaction()
+            try:
+                connection.query(query)
+            except BaseException:
+                if own_transaction:
+                    connection.cancel_transaction()
+                raise
+            if own_transaction:
+                connection.commit_transaction()
+            return
+
+        attributes = self.heading._attributes or self.heading.attributes
+        returning = ", ".join(self.adapter.quote_identifier(f) for f in store_fields)
+        own_transaction = not connection.in_transaction
+        if own_transaction:
+            connection.start_transaction()
+        try:
+            copied = connection.query(f"{query} RETURNING {returning}").fetchall()
+            units = set()
+            for row in copied:
+                for name, value in zip(store_fields, row):
+                    for path, store in attributes[name].codec.referenced_paths(value):
+                        units.add((path, store))
+            config = connection._config
+            for path, store in sorted(units, key=lambda unit: (unit[0], unit[1] or "")):
+                check_unit(connection, path, store, config)
+        except BaseException:
+            if own_transaction:
+                connection.cancel_transaction()
+            raise
+        if own_transaction:
+            connection.commit_transaction()
+
+    def _mysql_transaction_isolation(self) -> str:
+        """
+        The isolation level of the MySQL transaction in progress.
+
+        Read from the server's record of the current transaction
+        (``performance_schema.events_transactions_current``; InnoDB's own
+        ``INNODB_TRX`` is refreshed only every 0.1 s, so it can describe an
+        earlier transaction). ``@@transaction_isolation``, the session's level,
+        is the fallback when that record cannot be read; it misses a level set
+        with ``SET TRANSACTION`` for this transaction only.
+        """
+        connection = self.connection
+        try:
+            row = connection.query(
+                "SELECT ISOLATION_LEVEL FROM performance_schema.events_transactions_current "
+                "WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'"
+            ).fetchone()
+        except DataJointError as err:
+            logger.debug(f"Could not read the transaction's isolation level: {err}")
+            row = None
+        if row is not None and row[0]:
+            return str(row[0])
+        return str(connection.query("SELECT @@transaction_isolation").fetchone()[0])
 
     def _insert_rows(self, rows, replace, skip_duplicates, ignore_extra_fields):
         """
@@ -1060,7 +1337,8 @@ class Table(QueryExpression):
         """
         # collects the field list from first row (passed by reference)
         field_list = []
-        rows = list(self.__make_row_to_insert(row, field_list, ignore_extra_fields) for row in rows)
+        heading_names = frozenset(self.heading.names)  # built once, not once per field of every row
+        rows = list(self.__make_row_to_insert(row, field_list, ignore_extra_fields, heading_names) for row in rows)
         self._attach_provenance(rows, field_list)
         if rows:
             try:
@@ -1204,6 +1482,8 @@ class Table(QueryExpression):
         >>> table.insert_dataframe(df, index_as_pk=True)   # Use index
         >>> table.insert_dataframe(df, index_as_pk=False)  # Ignore index
         """
+        if self._declared_heading is not None:
+            return self._plain().insert_dataframe(df, index_as_pk=index_as_pk, **insert_kwargs)
         if not isinstance(df, pandas.DataFrame):
             raise DataJointError("insert_dataframe requires a pandas DataFrame")
 
@@ -1576,6 +1856,9 @@ class Table(QueryExpression):
         raises for such a name rather than parse a different definition;
         ``describe()`` warns.
         """
+        if self._declared_heading is not None:
+            # an unhidden table describes as the table it is
+            return self._plain()._describe(context, strict=strict)
         if self.full_table_name not in self.connection.dependencies:
             self.connection.dependencies.load()
         parents = self.parents(foreign_key_info=True)
@@ -1743,6 +2026,9 @@ class Table(QueryExpression):
                 "table": self.table_name,
                 "field": name,
                 "config": self.connection._config,
+                # New in 2.4: hash-addressed writes clear garbage collection
+                # labels on this connection's clearing session.
+                "connection": self.connection,
             }
             # Add primary key values from row if available
             if row is not None:
@@ -1800,7 +2086,7 @@ class Table(QueryExpression):
 
         return name, placeholder, value
 
-    def __make_row_to_insert(self, row, field_list, ignore_extra_fields):
+    def __make_row_to_insert(self, row, field_list, ignore_extra_fields, heading_names=None):
         """
         Helper function for insert and update.
 
@@ -1812,6 +2098,8 @@ class Table(QueryExpression):
             List to be populated with field names from the first row.
         ignore_extra_fields : bool
             If True, ignore fields not in the heading.
+        heading_names : frozenset, optional
+            The heading's attribute names, computed once by the caller for all rows.
 
         Returns
         -------
@@ -1828,12 +2116,18 @@ class Table(QueryExpression):
             fields : list
                 Field names of a tuple.
             """
-            if not field_list:
-                if not ignore_extra_fields:
-                    for field in fields:
-                        if field not in self.heading:
-                            raise KeyError("`{0:s}` is not in the table heading".format(field))
-            elif set(field_list) != set(fields).intersection(self.heading.names):
+            names = heading_names if heading_names is not None else frozenset(self.heading.names)
+            if not ignore_extra_fields:
+                hidden = next((f for f in fields if self._is_hidden_column(f)), None)
+                if hidden is not None:
+                    raise self._hidden_attribute_error(hidden, "insert")
+                unknown = next((f for f in fields if f not in names), None)
+                if unknown is not None:
+                    raise DataJointError(
+                        f"`{unknown}` is not an attribute of {self.class_name}. To leave it out of "
+                        "an insert, set ignore_extra_fields=True."
+                    )
+            if field_list and set(field_list) != names.intersection(fields):
                 raise DataJointError("Attempt to insert rows with different fields.")
 
         # Convert row to dict for object attribute processing
@@ -2107,6 +2401,10 @@ class FreeTable(Table):
                 context=None,
             )
         )
+
+    def _unhide_call(self, name):
+        """A FreeTable has no class of its own to name: name the table it is built on, on the default connection."""
+        return f'dj.FreeTable(dj.conn(), {self.full_table_name!r}).unhide("{name}")'
 
     def __repr__(self):
         return f"FreeTable({self.full_table_name})\n" + super().__repr__()

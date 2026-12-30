@@ -248,9 +248,18 @@ def _seed_term(table_expr):
     restrictions by query expressions, keys). A string condition is not parsed for
     them, so a seed with one reads attributes that are unknown, and is never
     passed to a child unchanged.
+
+    An unhidden table (``T.unhide(...) & cond``) is a restriction of its table: its
+    conditions may name the attributes it unhides, which are columns of the table,
+    and they are applied as written. The keys of a ``dj.Top`` seed are read with the
+    table's declared heading. A condition on a hidden attribute is not passed to a
+    child, which has its own column of that name; the child is restricted by the
+    selected rows.
     """
     from .table import FreeTable
 
+    if isinstance(table_expr, Table):
+        table_expr = table_expr._plain()
     name = table_expr.full_table_name
     if table_expr._top is not None:
         keys = table_expr.keys()
