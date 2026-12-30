@@ -1996,14 +1996,14 @@ class Table(QueryExpression):
             placeholder, value = "DEFAULT", None
         else:
             placeholder = "%s"
-            # UUID - convert to bytes
+            # UUID - bytes for MySQL's binary(16), text for a native uuid column
             if attr.uuid:
                 if not isinstance(value, uuid.UUID):
                     try:
                         value = uuid.UUID(value)
                     except (AttributeError, TypeError, ValueError):
                         raise DataJointError(f"badly formed UUID value {value} for attribute `{name}`")
-                value = value.bytes
+                value = value.bytes if self.adapter.backend == "mysql" else str(value)
             # JSON - serialize to string
             elif attr.json:
                 value = json.dumps(value)
