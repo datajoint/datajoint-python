@@ -162,11 +162,11 @@ def test_aggregation_unchanged(subject):
     assert len(distinct) == 2
 
 
-def test_restricted_aggregation_unchanged(subject):
+def test_universal_set_restricted_by_an_aggregation(subject):
     Subject = subject
-    restricted = dj.U("species") & Subject.aggr(Subject.proj(), ..., n="count(*)")
-    assert isinstance(restricted, Aggregation)
-    assert len(restricted) == 2
+    distinct = dj.U("species") & Subject.aggr(Subject.proj(), ..., n="count(*)")
+    assert type(distinct) is QueryExpression
+    assert len(distinct) == 2
 
 
 def test_projection_has_no_delete(subject):

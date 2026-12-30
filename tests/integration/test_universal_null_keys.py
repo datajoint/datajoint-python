@@ -100,6 +100,19 @@ def test_rows_with_null_are_left_out(tables, case):
     assert len(counts & "n > 0") == len(expected)
 
 
+@pytest.mark.parametrize("case", CASES)
+def test_result_renamed_and_restricted_again(tables, case):
+    """The result can be renamed and given to another dj.U, whatever the query is built from."""
+    attributes, build = CASES[case]
+    result = dj.U(*attributes) & build(*tables)
+    expected = Counter(tuple(row[a] for a in attributes) for row in result.to_dicts())
+    renamed = result.proj(**{f"new_{a}": a for a in attributes})
+    assert Counter(tuple(row[f"new_{a}"] for a in attributes) for row in renamed.to_dicts()) == expected
+    assert len(renamed) == len(expected)
+    first = attributes[0]
+    assert {row[first] for row in (dj.U(first) & result).to_dicts()} == {key[0] for key in expected}
+
+
 def test_all_null(tables):
     """When every row is NULL on the attribute, nothing is left."""
     Subject, _, _ = tables

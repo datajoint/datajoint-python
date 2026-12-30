@@ -1987,8 +1987,9 @@ class U:
                 f"Cannot restrict dj.U({', '.join(map(repr, self.primary_key))}) by the expression: "
                 f"attributes {missing} are not in its heading."
             )
-        if other._top is not None:
-            other = other.make_subquery()  # apply the limit before DISTINCT
+        if other._top is not None or (self.primary_key and isinstance(other, Aggregation)):
+            # apply the limit before DISTINCT, and the grouping before the condition on its result
+            other = other.make_subquery()
         keyed = other._built_from_keyed_tables()
         other = self._matching_rows(other)
         result = copy.copy(other)
