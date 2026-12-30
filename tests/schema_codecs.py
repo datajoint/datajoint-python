@@ -42,7 +42,7 @@ class LayoutCodec(dj.Codec):
         return stored  # blob handles deserialization
 
 
-class Connectivity(dj.Manual):
+class Connectivity(dj.Entry):
     definition = """
     connid : int
     ---
@@ -50,7 +50,7 @@ class Connectivity(dj.Manual):
     """
 
 
-class Layout(dj.Manual):
+class Layout(dj.Entry):
     definition = """
     # stores graph layout
     -> Connectivity

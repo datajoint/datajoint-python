@@ -70,14 +70,14 @@ schema = dj.Schema()
 
 
 @schema
-class Item(dj.Manual):
+class Item(dj.Entry):
     definition = """
     item : int32
     """
 
 
 @schema
-class Measurement(dj.Manual):
+class Measurement(dj.Entry):
     definition = """
     -> Item
     ---
@@ -93,7 +93,7 @@ class Measurement(dj.Manual):
 
 
 @schema
-class Link(dj.Manual):
+class Link(dj.Entry):
     definition = """
     -> Item
     -> Item.proj(other_item='item')

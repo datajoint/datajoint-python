@@ -24,7 +24,7 @@ def schema_prov(connection_test, prefix):
 
     schema = dj.Schema(prefix + "_entry_prov", connection=connection_test)
 
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int16
         ---
@@ -39,7 +39,7 @@ def schema_prov(connection_test, prefix):
         """
         contents = [(1, 1.0)]
 
-    class RecordingFile(dj.Manual):
+    class RecordingFile(dj.Entry):
         definition = """
         file_id : int16
         ---
@@ -48,7 +48,7 @@ def schema_prov(connection_test, prefix):
 
     # The fan-out shape: one make() parsing a source into an Entry table that
     # carries no foreign key back to the ingesting table.
-    class Ingest(dj.Imported):
+    class IngestRecordings(dj.Ingest):
         definition = """
         -> RecordingFile
         ---
@@ -59,14 +59,14 @@ def schema_prov(connection_test, prefix):
             Session.insert1({"session_id": 100 + key["file_id"], "note": "fanned out"})
             self.insert1({**key, "n_rows": 1})
 
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         session_id : int16
         ---
         note : varchar(64)
         """
 
-    class Analysis(dj.Computed):
+    class Analysis(dj.Compute):
         definition = """
         -> Subject
         ---
@@ -80,7 +80,7 @@ def schema_prov(connection_test, prefix):
     schema(Param)
     schema(RecordingFile)
     schema(Session)
-    schema(Ingest)
+    schema(IngestRecordings)
     schema(Analysis)
 
     yield (
@@ -90,7 +90,7 @@ def schema_prov(connection_test, prefix):
             Param=Param,
             RecordingFile=RecordingFile,
             Session=Session,
-            Ingest=Ingest,
+            IngestRecordings=IngestRecordings,
             Analysis=Analysis,
         ),
     )
@@ -106,7 +106,7 @@ def _read_prov(table):
 
 
 def test_only_entry_tables_get_the_column(schema_prov):
-    """Computed and Imported provenance is entailed; Lookup and Part need none."""
+    """Ingest and Compute rows are traced through foreign keys; Lookup and Part need no slot."""
     _, t = schema_prov
 
     def has_prov(table):
@@ -117,7 +117,7 @@ def test_only_entry_tables_get_the_column(schema_prov):
     assert has_prov(t["Session"]())
     assert has_prov(t["RecordingFile"]())
     assert not has_prov(t["Param"]())
-    assert not has_prov(t["Ingest"]())
+    assert not has_prov(t["IngestRecordings"]())
     assert not has_prov(t["Analysis"]())
 
 
@@ -155,14 +155,14 @@ def test_author_cannot_write_prov(schema_prov):
 
 
 def test_fan_out_write_records_the_ingesting_make(schema_prov):
-    """The Session row has no foreign key to Ingest, yet records what wrote it."""
+    """The Session row has no foreign key to IngestRecordings, yet records what wrote it."""
     _, t = schema_prov
     t["RecordingFile"].insert1({"file_id": 7, "path": "/data/a.tif"})
-    t["Ingest"].populate()
+    t["IngestRecordings"].populate()
 
     (record,) = _read_prov(t["Session"]())
     assert record["context"]["key"] == {"file_id": 7}
-    assert "_ingest" in record["context"]["table"]
+    assert "_ingest_recordings" in record["context"]["table"]
     # and the file row itself, inserted outside any make(), carries no context
     (file_record,) = _read_prov(t["RecordingFile"]())
     assert "context" not in file_record
@@ -174,7 +174,7 @@ def test_capture_off_declares_no_column_and_migration_adds_it(connection_test, p
     dj.config.provenance.capture = False
     schema = dj.Schema(prefix + "_entry_prov_off", connection=connection_test)
 
-    class Legacy(dj.Manual):
+    class Legacy(dj.Entry):
         definition = """
         legacy_id : int16
         ---
@@ -225,10 +225,10 @@ def test_job_tables_do_not_get_prov(schema_prov):
     """
     schema, t = schema_prov
     t["RecordingFile"].insert1({"file_id": 11, "path": "/data/b.tif"})
-    t["Ingest"].jobs.refresh()
-    t["Ingest"].populate(reserve_jobs=True)
+    t["IngestRecordings"].jobs.refresh()
+    t["IngestRecordings"].populate(reserve_jobs=True)
 
-    conn = t["Ingest"]().connection
+    conn = t["IngestRecordings"]().connection
     tables = [r[0] for r in conn.query(f"SHOW TABLES IN `{schema.database}`").fetchall()]
     job_tables = [name for name in tables if name.startswith("~")]
     assert job_tables, "no job table was created; the test would pass vacuously"
@@ -256,7 +256,7 @@ def test_insert_from_query_carries_provenance_across(schema_prov):
     (original,) = _read_prov(t["Subject"]() & "subject_id = 40")
     assert original is not None
 
-    class SubjectCopy(dj.Manual):
+    class SubjectCopy(dj.Entry):
         definition = t["Subject"].definition
 
     schema(SubjectCopy)

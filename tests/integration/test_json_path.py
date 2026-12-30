@@ -23,7 +23,7 @@ def Device(connection_by_backend, backend, prefix):
     schema = dj.Schema(f"{prefix}_json_path_{backend}", connection=connection_by_backend)
 
     @schema
-    class Device(dj.Manual):
+    class Device(dj.Entry):
         definition = """
         name : varchar(32)
         ---

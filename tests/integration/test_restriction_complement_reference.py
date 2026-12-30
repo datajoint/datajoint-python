@@ -136,7 +136,7 @@ def matrix(schema_by_backend, nulls):
         contents = [("r",), ("g",)]
 
     @schema
-    class Left(dj.Manual):
+    class Left(dj.Entry):
         definition = """
         left_id : int32
         ---
@@ -145,7 +145,7 @@ def matrix(schema_by_backend, nulls):
         """
 
     @schema
-    class Right(dj.Manual):
+    class Right(dj.Entry):
         definition = """
         right_id : int32
         ---
@@ -154,14 +154,14 @@ def matrix(schema_by_backend, nulls):
         """
 
     @schema
-    class Note(dj.Manual):
+    class Note(dj.Entry):
         definition = """
         -> Right
         note : int32
         """
 
     @schema
-    class Mark(dj.Manual):
+    class Mark(dj.Entry):
         definition = """
         mark_id : int32
         ---
@@ -258,20 +258,20 @@ def test_populate_reserved_aggregation_key_source(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         """
 
     @schema
-    class Sample(dj.Manual):
+    class Sample(dj.Entry):
         definition = """
         -> Raw
         sample : int32
         """
 
     @schema
-    class Summary(dj.Computed):
+    class Summary(dj.Compute):
         definition = """
         -> Raw
         ---
@@ -322,7 +322,7 @@ def test_populate_reserved_nullable_key_source(schema_by_backend):
         contents = [("a", "red"), ("b", None), ("c", "red")]
 
     @schema
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -330,7 +330,7 @@ def test_populate_reserved_nullable_key_source(schema_by_backend):
         """
 
     @schema
-    class Proc(dj.Computed):
+    class Proc(dj.Compute):
         definition = """
         -> Raw
         """
@@ -380,7 +380,7 @@ def lab(schema_by_backend):
         contents = [("a", "red"), ("b", None)]
 
     @schema
-    class Animal(dj.Manual):
+    class Animal(dj.Entry):
         definition = """
         animal_id : int32
         ---
@@ -388,7 +388,7 @@ def lab(schema_by_backend):
         """
 
     @schema
-    class Site(dj.Manual):
+    class Site(dj.Entry):
         definition = """
         site_id : int32
         ---
@@ -396,14 +396,14 @@ def lab(schema_by_backend):
         """
 
     @schema
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = """
         -> Animal
         rec : int32
         """
 
     @schema
-    class Unit(dj.Manual):
+    class Unit(dj.Entry):
         definition = """
         -> Recording
         -> Site
@@ -411,7 +411,7 @@ def lab(schema_by_backend):
         """
 
     @schema
-    class Batch(dj.Manual):
+    class Batch(dj.Entry):
         definition = """
         batch_id : int32
         ---
@@ -425,7 +425,7 @@ def lab(schema_by_backend):
             """
 
     @schema
-    class Label(dj.Manual):
+    class Label(dj.Entry):
         definition = """
         -> Batch.Item
         label : int32
@@ -510,7 +510,7 @@ def test_insert_missing_rows(schema_by_backend):
         contents = [("a",), ("b",)]
 
     @schema
-    class Src(dj.Manual):
+    class Src(dj.Entry):
         definition = """
         src_id : int32
         ---
@@ -518,7 +518,7 @@ def test_insert_missing_rows(schema_by_backend):
         """
 
     @schema
-    class Copy(dj.Manual):
+    class Copy(dj.Entry):
         definition = """
         -> Src
         ---

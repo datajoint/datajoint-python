@@ -44,7 +44,7 @@ def gated(schema_by_backend):
     """A table whose key_source is restricted by a condition on its parent."""
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -52,7 +52,7 @@ def gated(schema_by_backend):
         """
 
     @schema_by_backend
-    class Gated(dj.Computed):
+    class Gated(dj.Compute):
         definition = """
         -> Raw
         ---

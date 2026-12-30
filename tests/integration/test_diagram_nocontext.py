@@ -41,7 +41,7 @@ def test_diagram_renders_without_context(schema_by_backend):
         pytest.skip("networkx/pydot not available")
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = "master_id : int32"
 
         class Part(dj.Part):

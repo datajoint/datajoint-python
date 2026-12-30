@@ -37,7 +37,7 @@ def tables(schema_by_backend):
         contents = [("xa", "red"), ("xb", None), ("y%", "blue")]
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         ---
@@ -46,7 +46,7 @@ def tables(schema_by_backend):
         """
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         -> Subject
         session : int32
@@ -55,14 +55,14 @@ def tables(schema_by_backend):
         """
 
     @schema
-    class Scan(dj.Manual):
+    class Scan(dj.Entry):
         definition = """
         -> Session
         scan : int32
         """
 
     @schema
-    class SessionCount(dj.Computed):
+    class SessionCount(dj.Compute):
         definition = """
         -> Subject
         ---

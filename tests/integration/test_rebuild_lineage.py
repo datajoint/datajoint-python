@@ -38,7 +38,7 @@ def _declare_pipeline(subject_schema, session_schema):
         contents = [{"species": "mouse"}, {"species": "rat"}]
 
     @subject_schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         ---
@@ -54,7 +54,7 @@ def _declare_pipeline(subject_schema, session_schema):
         contents = [{"threshold": 0.5}]
 
     @session_schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         -> Subject
         session_id : int32
@@ -70,7 +70,7 @@ def _declare_pipeline(subject_schema, session_schema):
             """
 
     @session_schema
-    class TrialCount(dj.Computed):
+    class TrialCount(dj.Compute):
         definition = """
         -> Session
         ---

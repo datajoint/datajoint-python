@@ -9,7 +9,7 @@ import numpy as np
 import datajoint as dj
 
 
-class Simple(dj.Manual):
+class Simple(dj.Entry):
     definition = """
     simple  : int
     ---
@@ -17,7 +17,7 @@ class Simple(dj.Manual):
     """
 
 
-class SimpleRemote(dj.Manual):
+class SimpleRemote(dj.Entry):
     definition = """
     simple  : int
     ---
@@ -41,7 +41,7 @@ class Dimension(dj.Lookup):
     contents = ([0, [100, 50]], [1, [3, 4, 8, 6]])
 
 
-class Image(dj.Computed):
+class Image(dj.Compute):
     definition = """
     # table for storing
     -> Seed
@@ -57,7 +57,7 @@ class Image(dj.Computed):
         self.insert1(dict(key, img=img, neg=-img.astype(np.float32)))
 
 
-class Attach(dj.Manual):
+class Attach(dj.Entry):
     definition = """
     # table for storing attachments
     attach : int
@@ -67,7 +67,7 @@ class Attach(dj.Manual):
     """
 
 
-class Filepath(dj.Manual):
+class Filepath(dj.Entry):
     definition = """
     # table for file management
     fnum : int # test comment containing :
@@ -76,7 +76,7 @@ class Filepath(dj.Manual):
     """
 
 
-class FilepathS3(dj.Manual):
+class FilepathS3(dj.Entry):
     definition = """
     # table for file management
     fnum : int

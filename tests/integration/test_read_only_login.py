@@ -31,7 +31,7 @@ def owner_schema(connection_by_backend, backend, prefix):
         contents = [("A",), ("B",)]
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         ---
@@ -39,7 +39,7 @@ def owner_schema(connection_by_backend, backend, prefix):
         """
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         # Primary key order is not alphabetical, so a reordered key would show.
         definition = """
         -> Subject
@@ -50,14 +50,14 @@ def owner_schema(connection_by_backend, backend, prefix):
         """
 
     @schema
-    class Pairing(dj.Manual):
+    class Pairing(dj.Entry):
         definition = """
         -> Subject
         -> Subject.proj(partner_id='subject_id')
         """
 
     @schema
-    class Analysis(dj.Computed):
+    class Analysis(dj.Compute):
         definition = """
         -> Session
         ---

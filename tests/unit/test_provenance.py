@@ -36,11 +36,11 @@ def config():
         ("subject", True),  # Entry
         ("session_note", True),  # Entry, single underscores are ordinary
         ("#param", False),  # Lookup
-        ("_ingest", False),  # Imported
-        ("__analysis", False),  # Computed
+        ("_ingest", False),  # Ingest
+        ("__analysis", False),  # Compute
         ("subject__detail", False),  # Part of an Entry master
-        ("__analysis__unit", False),  # Part of a Computed master
-        ("_ingest__row", False),  # Part of an Imported master
+        ("__analysis__unit", False),  # Part of a Compute master
+        ("_ingest__row", False),  # Part of an Ingest master
         ("~jobs", False),  # job table
         ("~~analysis", False),  # per-table job queue
         ("~lineage", False),  # lineage table
@@ -50,11 +50,11 @@ def test_is_entry_table(table_name, expected):
     """Only Entry tables get the slot; parts inherit their master's.
 
     Exercises the predicate `declare` and `deploy` use: a match against the
-    Manual tier itself, rather than a list of prefixes to exclude.
+    Entry tier itself, rather than a list of prefixes to exclude.
     """
-    from datajoint.user_tables import Manual
+    from datajoint.user_tables import Entry
 
-    assert bool(re.fullmatch(Manual.tier_regexp, table_name)) is expected
+    assert bool(re.fullmatch(Entry.tier_regexp, table_name)) is expected
 
 
 def test_payload_is_none_without_anything_to_say(config):
@@ -147,21 +147,21 @@ def test_entry_test_follows_the_tier_definition_not_a_prefix_list():
 
     Excluding the other tiers' prefixes one by one means any tier added later is
     an Entry table until someone remembers this function. Matching
-    `Manual.tier_regexp` inverts that: a name is an Entry table only if the
+    `Entry.tier_regexp` inverts that: a name is an Entry table only if the
     library says it is.
     """
-    from datajoint.user_tables import Computed, Imported, Lookup, Manual, Part
+    from datajoint.user_tables import Compute, Ingest, Lookup, Entry, Part
 
     def grants_prov(name):
-        return re.fullmatch(Manual.tier_regexp, name) is not None
+        return re.fullmatch(Entry.tier_regexp, name) is not None
 
     assert grants_prov("subject")
-    for tier in (Lookup, Imported, Computed, Part):
-        sample = {Lookup: "#param", Imported: "_ingest", Computed: "__analysis", Part: "subject__detail"}[tier]
+    for tier in (Lookup, Ingest, Compute, Part):
+        sample = {Lookup: "#param", Ingest: "_ingest", Compute: "__analysis", Part: "subject__detail"}[tier]
         assert re.fullmatch(tier.tier_regexp, sample), f"{sample} is not a {tier.__name__}"
         assert not grants_prov(sample)
     # The job prefix belongs to no user tier at all, which is how it slipped through.
-    assert not any(re.fullmatch(t.tier_regexp, "~~analysis") for t in (Manual, Lookup, Imported, Computed, Part))
+    assert not any(re.fullmatch(t.tier_regexp, "~~analysis") for t in (Entry, Lookup, Ingest, Compute, Part))
     assert not grants_prov("~~analysis")
 
 

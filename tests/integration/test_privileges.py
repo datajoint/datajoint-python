@@ -97,7 +97,7 @@ class TestUnprivileged:
         with pytest.raises(dj.errors.AccessError):
 
             @unprivileged
-            class Try(dj.Manual):
+            class Try(dj.Entry):
                 definition = """  # should not matter really
                 id : int
                 ---

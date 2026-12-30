@@ -39,7 +39,7 @@ def declare(schema, name, key, attribute_type):
     note : varchar(20)
     value=null : {attribute_type}
     """
-    return schema(type(name, (dj.Manual,), dict(definition=definition)), context={})
+    return schema(type(name, (dj.Entry,), dict(definition=definition)), context={})
 
 
 def test_copy_survives_garbage_collection_of_the_source(schemas):

@@ -48,7 +48,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def pipeline(schema_by_backend):
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -56,7 +56,7 @@ def pipeline(schema_by_backend):
         """
 
     @schema_by_backend
-    class Proc(dj.Computed):
+    class Proc(dj.Compute):
         definition = """
         -> Raw
         ---
@@ -136,7 +136,7 @@ def test_refresh_keeps_success_records_of_existing_rows(schema_by_backend):
     """A fresh success record stays while its row exists, even if its key leaves key_source."""
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -144,7 +144,7 @@ def test_refresh_keeps_success_records_of_existing_rows(schema_by_backend):
         """
 
     @schema_by_backend
-    class Gated(dj.Computed):
+    class Gated(dj.Compute):
         definition = """
         -> Raw
         ---
@@ -235,7 +235,7 @@ def test_refresh_keeps_completed_jobs_with_namesake_target_attributes(schema_by_
     """
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -243,7 +243,7 @@ def test_refresh_keeps_completed_jobs_with_namesake_target_attributes(schema_by_
         """
 
     @schema_by_backend
-    class Timed(dj.Computed):
+    class Timed(dj.Compute):
         definition = """
         -> Raw
         ---
@@ -274,7 +274,7 @@ def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema
     """An overridden key_source whose secondary attribute shares a name with a jobs column."""
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -282,7 +282,7 @@ def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema
         """
 
     @schema_by_backend
-    class Owned(dj.Computed):
+    class Owned(dj.Compute):
         definition = """
         -> Raw
         """
@@ -317,7 +317,7 @@ def test_refresh_keeps_completed_jobs_with_varchar_status_in_target(schema_by_ba
     """
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -325,7 +325,7 @@ def test_refresh_keeps_completed_jobs_with_varchar_status_in_target(schema_by_ba
         """
 
     @schema_by_backend
-    class Reviewed(dj.Computed):
+    class Reviewed(dj.Compute):
         definition = """
         -> Raw
         ---

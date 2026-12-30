@@ -221,9 +221,9 @@ def add_prov_column(target: "TargetType", dry_run: bool = True) -> dict:
 
     Notes
     -----
-    - Only Entry tables are touched.  Computed and Imported tables have no use
-      for the slot — their provenance is entailed by the foreign-key graph — and
-      a part table inherits its master's.
+    - Only Entry tables are touched.  Ingest and Compute tables have no use
+      for the slot — the foreign-key graph already records where their rows
+      come from — and a part table inherits its master's.
     - Rows already present keep ``NULL``.  Provenance is recorded at insert and
       is never reconstructed after the fact.
     - **Takes effect on the next schema load.**  A ``Heading`` is read from the
@@ -237,7 +237,7 @@ def add_prov_column(target: "TargetType", dry_run: bool = True) -> dict:
     from .declare import PROV_DEFINITION, compile_attribute
     from .schemas import _Schema
     from .table import Table
-    from .user_tables import Manual, is_tier
+    from .user_tables import Entry, is_tier
 
     if isinstance(target, _Schema):
         connection = target.connection
@@ -280,7 +280,7 @@ def add_prov_column(target: "TargetType", dry_run: bool = True) -> dict:
     }
 
     for table_name in table_names:
-        if not is_tier(table_name, Manual):
+        if not is_tier(table_name, Entry):
             continue
         result["tables_analyzed"] += 1
 

@@ -19,7 +19,7 @@ from datajoint.builtin_codecs import NpyRef
 from datajoint.storage import StorageBackend
 
 
-class LazyRefSignal(dj.Manual):
+class LazyRefSignal(dj.Entry):
     definition = """
     sig_id : int32
     ---
@@ -30,7 +30,7 @@ class LazyRefSignal(dj.Manual):
     """
 
 
-class LazyRefNullable(dj.Manual):
+class LazyRefNullable(dj.Entry):
     definition = """
     item_id : int32
     ---

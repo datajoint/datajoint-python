@@ -23,7 +23,7 @@ def test_declare_json_path_index(schema_by_backend):
         pytest.skip("DuckDB cannot index an expression that calls a function, such as a JSON path")
 
     @schema_by_backend
-    class Indexed(dj.Manual):
+    class Indexed(dj.Entry):
         definition = """
         item_id : int32
         ---

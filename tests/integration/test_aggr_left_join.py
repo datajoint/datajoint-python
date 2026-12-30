@@ -43,7 +43,7 @@ def tables(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int32
         ---
@@ -51,7 +51,7 @@ def tables(schema_by_backend):
         """
 
     @schema
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int32
@@ -60,13 +60,13 @@ def tables(schema_by_backend):
         """
 
     @schema
-    class Tag(dj.Manual):
+    class Tag(dj.Entry):
         definition = """
         -> Child
         """
 
     @schema
-    class ParentInfo(dj.Manual):
+    class ParentInfo(dj.Entry):
         definition = """
         -> Parent
         ---

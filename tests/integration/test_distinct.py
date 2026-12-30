@@ -52,7 +52,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def tables(schema_by_backend):
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int32
         ---
@@ -60,7 +60,7 @@ def tables(schema_by_backend):
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         -> Parent
         child_id : int32
@@ -69,7 +69,7 @@ def tables(schema_by_backend):
         """
 
     @schema_by_backend
-    class Note(dj.Manual):
+    class Note(dj.Entry):
         definition = """
         -> Parent
         ---

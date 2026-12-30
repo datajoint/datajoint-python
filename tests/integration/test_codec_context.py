@@ -68,7 +68,7 @@ class ContextDroppedCodec(HashCodec):
         return super().encode(value, key=key, store_name=store_name)
 
 
-class ContextSample(dj.Manual):
+class ContextSample(dj.Entry):
     definition = """
     subject : varchar(16)
     sample : int32
@@ -77,7 +77,7 @@ class ContextSample(dj.Manual):
     """
 
 
-class ContextFile(dj.Manual):
+class ContextFile(dj.Entry):
     definition = """
     sample : int32
     ---
@@ -85,7 +85,7 @@ class ContextFile(dj.Manual):
     """
 
 
-class OldSignature(dj.Manual):
+class OldSignature(dj.Entry):
     definition = """
     sample : int32
     ---
@@ -93,7 +93,7 @@ class OldSignature(dj.Manual):
     """
 
 
-class ContextDropped(dj.Manual):
+class ContextDropped(dj.Entry):
     definition = """
     sample : int32
     ---

@@ -200,7 +200,7 @@ class AutoPopulate:
     """
     Mixin class that adds automated population to Table classes.
 
-    Auto-populated tables (Computed, Imported) inherit from both Table and
+    Auto-populated tables (Ingest and Compute) inherit from both Table and
     AutoPopulate. They must implement the ``make()`` method that computes
     and inserts data for one primary key.
 
@@ -241,7 +241,7 @@ class AutoPopulate:
     ::
 
         @schema
-        class SessionStats(dj.Computed):
+        class SessionStats(dj.Compute):
             definition = '''
             -> Session
             ---

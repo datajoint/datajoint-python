@@ -33,7 +33,7 @@ def parents(schema):
     """Sessions 0-3, of which 0 and 2 are good, crossed with methods 0-1. Sessions 0 and 1 are reviewed."""
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         session_id : int32
         ---
@@ -41,13 +41,13 @@ def parents(schema):
         """
 
     @schema
-    class Method(dj.Manual):
+    class Method(dj.Entry):
         definition = """
         method_id : int32
         """
 
     @schema
-    class Review(dj.Manual):
+    class Review(dj.Entry):
         definition = """
         -> Session
         """
@@ -71,7 +71,7 @@ def declare(schema, parents, **attributes):
     ---
     x : int32
     """
-    cls = type("Result", (dj.Computed,), dict(definition=definition, make=make, **attributes))
+    cls = type("Result", (dj.Compute,), dict(definition=definition, make=make, **attributes))
     return schema(cls, context=dict(Session=Session, Method=Method))
 
 
@@ -181,13 +181,13 @@ def test_scope_that_joins_several_parents(schema):
     """A join of some of the parents, which share a key attribute and are partly renamed, takes their place."""
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject : int32
         """
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         -> Subject
         session : int32
@@ -196,7 +196,7 @@ def test_scope_that_joins_several_parents(schema):
         """
 
     @schema
-    class Probe(dj.Manual):
+    class Probe(dj.Entry):
         definition = """
         -> Subject
         probe : int32
@@ -205,7 +205,7 @@ def test_scope_that_joins_several_parents(schema):
         """
 
     @schema
-    class Method(dj.Manual):
+    class Method(dj.Entry):
         definition = """
         method : int32
         ---
@@ -213,7 +213,7 @@ def test_scope_that_joins_several_parents(schema):
         """
 
     @schema
-    class Fit(dj.Computed):
+    class Fit(dj.Compute):
         definition = """
         -> Session
         -> Probe
@@ -250,7 +250,7 @@ def test_scope_on_a_renamed_parent(schema, parents):
     Session, _, _ = parents
 
     @schema
-    class Pair(dj.Computed):
+    class Pair(dj.Compute):
         definition = """
         -> Session.proj(first_id="session_id")
         -> Session.proj(second_id="session_id")
@@ -271,7 +271,7 @@ def test_scope_that_shares_another_key_attribute(schema, parents):
     _, Method, _ = parents
 
     @schema
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = """
         recording_id : int32
         ---
@@ -280,7 +280,7 @@ def test_scope_that_shares_another_key_attribute(schema, parents):
         """
 
     @schema
-    class Score(dj.Computed):
+    class Score(dj.Compute):
         definition = """
         -> Recording
         -> Method
@@ -328,14 +328,14 @@ def test_scope_keeps_the_order_of_the_key(schema):
     """A scope with the parent's key in another order does not reorder the key."""
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         animal : int32
         session_id : int32
         """
 
     @schema
-    class Analysis(dj.Computed):
+    class Analysis(dj.Compute):
         definition = """
         -> Session
         """
@@ -356,11 +356,11 @@ def test_scope_on_a_hidden_attribute(schema, parents, monkeypatch):
         self.insert1(key)
 
     @schema
-    class Filtered(dj.Computed):
+    class Filtered(dj.Compute):
         definition = "-> Session"
 
     @schema
-    class Design(dj.Computed):
+    class Design(dj.Compute):
         definition = "-> Method"
 
     Filtered.make = Design.make = make
@@ -368,7 +368,7 @@ def test_scope_on_a_hidden_attribute(schema, parents, monkeypatch):
     Design.populate()
 
     @schema
-    class Fit(dj.Computed):
+    class Fit(dj.Compute):
         definition = """
         -> Filtered
         -> Design
@@ -386,25 +386,25 @@ def test_scope_reads_its_own_parent(schema, db_creds_by_backend):
         pytest.skip("only MySQL compares names without regard to case by default")
 
     @schema
-    class Animal(dj.Manual):
+    class Animal(dj.Entry):
         definition = """
         name : varchar(8)
         """
 
     @schema
-    class Weight(dj.Manual):
+    class Weight(dj.Entry):
         definition = """
         -> Animal
         """
 
     @schema
-    class Diet(dj.Manual):
+    class Diet(dj.Entry):
         definition = """
         -> Animal
         """
 
     @schema
-    class Growth(dj.Computed):
+    class Growth(dj.Compute):
         definition = """
         -> Weight
         -> Diet
@@ -428,7 +428,7 @@ def test_scope_is_not_modified(schema, parents, both_parents):
     else:
 
         @schema
-        class Result(dj.Computed):
+        class Result(dj.Compute):
             definition = """
             -> Session
             """
@@ -477,7 +477,7 @@ def test_completion_barrier(schema):
     """Compute a batch when it has a member and no member lacks its result."""
 
     @schema
-    class Batch(dj.Manual):
+    class Batch(dj.Entry):
         definition = """
         batch_id : int32
         """
@@ -489,13 +489,13 @@ def test_completion_barrier(schema):
             """
 
     @schema
-    class MemberResult(dj.Manual):
+    class MemberResult(dj.Entry):
         definition = """
         -> Batch.Member
         """
 
     @schema
-    class BatchSummary(dj.Computed):
+    class BatchSummary(dj.Compute):
         definition = """
         -> Batch
         """
@@ -521,7 +521,7 @@ def test_scope_with_renamed_key(schema, parents):
     Session, _, _ = parents
 
     @schema
-    class Renamed(dj.Computed):
+    class Renamed(dj.Compute):
         definition = """
         -> Session.proj(source_id="session_id")
         """
@@ -581,7 +581,7 @@ def test_mapping_on_renamed_attribute_raises(schema, parents):
     Session, _, _ = parents
 
     @schema
-    class Renamed(dj.Computed):
+    class Renamed(dj.Compute):
         definition = """
         -> Session.proj(source_id="session_id")
         """
@@ -686,14 +686,14 @@ def test_override_without_default_key_source(schema, parents, monkeypatch):
     """A primary key that references no table: the warning advises a redesign, not key_scope."""
     Session, _, _ = parents
     # Such a table can no longer be declared, but one declared by an earlier version remains
-    monkeypatch.setattr(dj.Computed, "_check_primary_foreign_key", lambda *args: None)
+    monkeypatch.setattr(dj.Compute, "_check_primary_foreign_key", lambda *args: None)
     monkeypatch.setattr("datajoint.jobs.declare_jobs_table", lambda table: None)
     config = schema.connection._config
 
     with config.override(jobs__allow_new_pk_fields_in_computed_tables=True):
 
         @schema
-        class Native(dj.Computed):
+        class Native(dj.Compute):
             definition = """
             native_id : int32
             ---
@@ -730,7 +730,7 @@ def test_scope_and_override_assigned_later_raise(schema, parents, assigned):
 def test_override_that_calls_the_default(schema, parents):
     """An override may extend the default key source; it warns too."""
 
-    class Base(dj.Computed):
+    class Base(dj.Compute):
         @property
         def key_source(self):
             return super().key_source & "session_id = 3"

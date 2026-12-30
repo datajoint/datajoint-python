@@ -74,13 +74,13 @@ def test_secondary_fk_gets_index(schema_by_backend, db_creds_by_backend, connect
         pytest.skip("PostgreSQL-specific: MySQL/InnoDB indexes FK columns implicitly")
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         child_id : int32
         ---
@@ -99,13 +99,13 @@ def test_nonleading_primary_fk_gets_index(schema_by_backend, db_creds_by_backend
         pytest.skip("PostgreSQL-specific")
 
     @schema_by_backend
-    class A(dj.Manual):
+    class A(dj.Entry):
         definition = """
         a_id : int32
         """
 
     @schema_by_backend
-    class B(dj.Manual):
+    class B(dj.Entry):
         definition = """
         b_id : int32
         -> A
@@ -122,13 +122,13 @@ def test_leading_primary_fk_no_redundant_index(schema_by_backend, db_creds_by_ba
         pytest.skip("PostgreSQL-specific")
 
     @schema_by_backend
-    class P(dj.Manual):
+    class P(dj.Entry):
         definition = """
         p_id : int32
         """
 
     @schema_by_backend
-    class Q(dj.Manual):
+    class Q(dj.Entry):
         definition = """
         -> P
         q_id : int32
@@ -146,13 +146,13 @@ def test_secondary_fk_covered_by_declared_index(schema_by_backend, db_creds_by_b
         pytest.skip("PostgreSQL-specific")
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
 
     @schema_by_backend
-    class Child(dj.Manual):
+    class Child(dj.Entry):
         definition = """
         child_id : int32
         ---

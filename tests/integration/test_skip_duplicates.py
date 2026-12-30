@@ -45,7 +45,7 @@ def test_skip_duplicates_pk_match(schema_by_backend):
     """skip_duplicates=True silently skips rows whose PK already exists."""
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int
         ---
@@ -78,7 +78,7 @@ def test_skip_duplicates_unique_violation_raises_on_postgres(schema_by_backend, 
         pytest.skip("PostgreSQL-specific: ON CONFLICT (pk) DO NOTHING preserves unique constraints")
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int
         ---
@@ -107,7 +107,7 @@ def test_skip_duplicates_unique_on_mysql(schema_by_backend, db_creds_by_backend)
         pytest.skip("MySQL-specific: ON DUPLICATE KEY UPDATE catches all unique keys")
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int
         ---
@@ -133,7 +133,7 @@ def test_skip_duplicates_no_unique_index(schema_by_backend):
     """skip_duplicates=True works normally on tables without secondary unique indexes."""
 
     @schema_by_backend
-    class Simple(dj.Manual):
+    class Simple(dj.Entry):
         definition = """
         item_id : int
         ---
@@ -157,7 +157,7 @@ def test_skip_duplicates_composite_unique(schema_by_backend, db_creds_by_backend
         pytest.skip("PostgreSQL-specific unique constraint enforcement")
 
     @schema_by_backend
-    class Record(dj.Manual):
+    class Record(dj.Entry):
         definition = """
         record_id : int
         ---
@@ -183,7 +183,7 @@ def test_skip_duplicates_batch_mixed(schema_by_backend, db_creds_by_backend):
         pytest.skip("PostgreSQL-specific unique constraint enforcement")
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int
         ---

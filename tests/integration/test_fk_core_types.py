@@ -29,20 +29,20 @@ def test_fk_columns_keep_core_types(connection_by_backend, backend, prefix):
     try:
 
         @schema
-        class Subject(dj.Manual):
+        class Subject(dj.Entry):
             definition = """
             subject_id : int32
             """
 
         @schema
-        class Session(dj.Manual):
+        class Session(dj.Entry):
             definition = """
             -> Subject
             session_idx : int16
             """
 
         @schema
-        class Summary(dj.Manual):
+        class Summary(dj.Entry):
             definition = """
             -> Session
             ---
@@ -68,13 +68,13 @@ def test_fk_columns_keep_uuid(connection_by_backend, backend, prefix):
     try:
 
         @schema
-        class Item(dj.Manual):
+        class Item(dj.Entry):
             definition = """
             item_id : uuid       # identifier of the item
             """
 
         @schema
-        class Tag(dj.Manual):
+        class Tag(dj.Entry):
             definition = """
             -> Item
             tag : varchar(16)
@@ -96,20 +96,20 @@ def test_jobs_table_keeps_inherited_core_types(connection_by_backend, backend, p
     try:
 
         @schema
-        class Subject(dj.Manual):
+        class Subject(dj.Entry):
             definition = """
             subject_id : int32
             """
 
         @schema
-        class Session(dj.Manual):
+        class Session(dj.Entry):
             definition = """
             -> Subject
             session_idx : int16
             """
 
         @schema
-        class Summary(dj.Computed):
+        class Summary(dj.Compute):
             definition = """
             -> Session
             ---

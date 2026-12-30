@@ -6,7 +6,7 @@ import datajoint as dj
 top_level_namespace_id = uuid.UUID("00000000-0000-0000-0000-000000000000")
 
 
-class Basic(dj.Manual):
+class Basic(dj.Entry):
     definition = """
     item : uuid
     ---
@@ -14,9 +14,9 @@ class Basic(dj.Manual):
     """
 
 
-class BasicComputed(dj.Computed):
+class BasicResult(dj.Compute):
     definition = """
-    # Computed table whose primary key is FK-derived from a uuid attribute
+    # Compute table whose primary key is FK-derived from a uuid attribute
     -> Basic
     ---
     value : int32
@@ -26,7 +26,7 @@ class BasicComputed(dj.Computed):
         self.insert1(dict(key, value=1))
 
 
-class Topic(dj.Manual):
+class Topic(dj.Entry):
     definition = """
     # A topic for items
     topic_id : uuid   # internal identification of a topic, reflects topic name
@@ -47,7 +47,7 @@ class Word(dj.Lookup):
     contents = [("Habenula",), ("Hippocampus",), ("Hypothalamus",), ("Hypophysis",)]
 
 
-class Item(dj.Computed):
+class Item(dj.Compute):
     definition = """
     -> Topic
     -> Word

@@ -5,7 +5,7 @@ import datajoint as dj
 
 def test_staged_insert_keeps_resolved_default_store(schema_obj, mock_object_storage):
     @schema_obj
-    class StagedDefault(dj.Manual):
+    class StagedDefault(dj.Entry):
         definition = """
         id: int
         ---

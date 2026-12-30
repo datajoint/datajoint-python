@@ -42,7 +42,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 
 def _build(schema):
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = "subject_id : int32"
 
     @schema
@@ -50,18 +50,18 @@ def _build(schema):
         definition = "param_id : int32"
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = "-> Subject\nsession_id : int32"
 
         class Note(dj.Part):
             definition = "-> master\nnote_id : int32"
 
     @schema
-    class Scan(dj.Imported):
+    class Scan(dj.Ingest):
         definition = "-> Session"  # 1:1 -> thick edge
 
     @schema
-    class Analysis(dj.Computed):
+    class Analysis(dj.Compute):
         definition = "-> Scan\n-> Params"  # composite -> thin edge
 
     # Return a context so the diagram resolves nodes to class names (the normal
@@ -157,7 +157,7 @@ def test_mermaid_matches_modernized_notation(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = "subject_id : int32"
 
     @schema
@@ -165,22 +165,32 @@ def test_mermaid_matches_modernized_notation(schema_by_backend):
         definition = "scanner_id : int32"
 
     @schema
-    class Scan(dj.Imported):
+    class Scan(dj.Ingest):
         definition = "-> Subject\n-> Scanner"  # composite PK -> thin edges
 
         class Field(dj.Part):
             definition = "-> master\nfield_id : int32"
 
     @schema
-    class Analysis(dj.Computed):
+    class Analysis(dj.Compute):
         definition = "-> Scan.proj(src_scanner='scanner_id')"  # renamed FK, whole PK -> thick amber
 
     ctx = dict(Subject=Subject, Scanner=Scanner, Scan=Scan, Analysis=Analysis)
     mmd = dj.Diagram(schema, context=ctx).make_mermaid()
 
     # shared light-theme palette (classDefs), not the old bright colors
-    assert "classDef manual fill:#E8F0E9,stroke:#3E7A52" in mmd
-    assert "classDef computed fill:#FFEDE5,stroke:#FF5113" in mmd
+    assert "classDef entry fill:#E8F0E9,stroke:#3E7A52" in mmd
+    assert "classDef compute fill:#FFEDE5,stroke:#FF5113" in mmd
+    assert "classDef ingest fill:#E0F4FC,stroke:#00A0DF" in mmd
+    assert "classDef lookup fill:#F0F0F1,stroke:#808285" in mmd
+    # classDefs carry the tier names; tables declared with the aliases get them too
+    for old in ("manual", "imported", "computed"):
+        assert f"classDef {old} " not in mmd
+        assert f":::{old}" not in mmd
+    # shapes: Entry a box, Ingest and Compute stadiums
+    assert "Subject[Subject]:::entry" in mmd
+    assert "Scan([Scan]):::ingest" in mmd
+    assert "Analysis([Analysis]):::compute" in mmd
     assert "#90EE90" not in mmd, "old bright palette must be gone"
 
     # cardinality edge weights via linkStyle: thick 1:1 and thin one-to-many both present

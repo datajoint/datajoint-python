@@ -21,7 +21,7 @@ def tables(connection_by_backend, db_creds_by_backend):
     schema = dj.Schema(schema_name, connection=connection_by_backend)
 
     @schema
-    class A(dj.Manual):
+    class A(dj.Entry):
         definition = """
         a : int32
         ---
@@ -29,7 +29,7 @@ def tables(connection_by_backend, db_creds_by_backend):
         """
 
     @schema
-    class B(dj.Manual):
+    class B(dj.Entry):
         definition = """
         -> A
         k : int32

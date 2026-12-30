@@ -27,13 +27,13 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def tables(schema_by_backend):
     @schema_by_backend
-    class Image(dj.Manual):
+    class Image(dj.Entry):
         definition = """
         image_id : int32
         """
 
     @schema_by_backend
-    class Segmentation(dj.Manual):
+    class Segmentation(dj.Entry):
         definition = """
         -> Image
         ---
@@ -42,7 +42,7 @@ def tables(schema_by_backend):
         """
 
     @schema_by_backend
-    class Profile(dj.Manual):
+    class Profile(dj.Entry):
         definition = """
         -> Image
         ---
@@ -51,7 +51,7 @@ def tables(schema_by_backend):
         """
 
     @schema_by_backend
-    class Label(dj.Manual):
+    class Label(dj.Entry):
         definition = """
         label_id : int32
         ---
