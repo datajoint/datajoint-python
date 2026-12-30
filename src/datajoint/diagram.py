@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import html
 import inspect
 import io
 import logging
@@ -178,6 +179,21 @@ def _adaptive_style_block() -> str:
     ]
     body = "\n".join("  " + r for r in rules)
     return "<style>\n@media (prefers-color-scheme: dark) {\n" + body + "\n}\n</style>"
+
+
+def _escape_backslashes(text: str) -> str:
+    """Double the backslashes of ``text``: pydot leaves them as they are when it quotes a value."""
+    return text.replace("\\", "\\\\")
+
+
+def _quote_node(name: str) -> str:
+    """Quote a node name for the DOT source."""
+    return '"' + _escape_backslashes(name).replace('"', '\\"') + '"'
+
+
+def _unquote_node(quoted: str) -> str:
+    """The node name that :func:`_quote_node` quoted."""
+    return re.sub(r"\\(.)", r"\1", quoted[1:-1])
 
 
 def _has_subquery(condition, backend="mysql"):
@@ -1407,6 +1423,17 @@ class Diagram:  # noqa: C901
     def __len__(self) -> int:
         return len(self._restrictions)
 
+    def _node_name(self, full_name: str) -> str:
+        """
+        The name that a table is drawn under.
+
+        This is its class name when the context has the class, otherwise its
+        ``schema.table`` name without quotes, the same on every backend.
+        """
+        return lookup_class_name(full_name, self.context) or ".".join(
+            self._connection.adapter.split_full_table_name(full_name)
+        )
+
     def _make_graph(self) -> nx.MultiDiGraph:
         """
         Build graph object ready for drawing.
@@ -1414,7 +1441,7 @@ class Diagram:  # noqa: C901
         Returns
         -------
         nx.MultiDiGraph
-            Graph with nodes relabeled to class names.
+            Graph with nodes relabeled as :meth:`_node_name` names them.
         """
         # Mark tables that introduce a new schema dimension, i.e. that add a
         # primary-key attribute of their own beyond what they inherit through
@@ -1456,8 +1483,7 @@ class Diagram:  # noqa: C901
             )
         )
         nx.set_node_attributes(graph, name="node_type", values={n: _get_tier(n) for n in graph})
-        # relabel nodes to class names
-        mapping = {node: lookup_class_name(node, self.context) or node for node in graph.nodes()}
+        mapping = {node: self._node_name(node) for node in graph.nodes()}
         new_names = list(mapping.values())
         if len(new_names) > len(set(new_names)):
             raise DataJointError("Some classes have identical names. The Diagram cannot be plotted.")
@@ -1491,7 +1517,7 @@ class Diagram:  # noqa: C901
             return graph, {}
 
         # Map full_table_names to class_names
-        full_to_class = {node: lookup_class_name(node, self.context) or node for node in valid_nodes}
+        full_to_class = {node: self._node_name(node) for node in valid_nodes}
         class_to_full = {v: k for k, v in full_to_class.items()}
 
         # Identify expanded class names
@@ -1702,7 +1728,7 @@ class Diagram:  # noqa: C901
         """
         nx.relabel_nodes(
             graph,
-            {node: '"{0}"'.format(node) for node in graph.nodes()},
+            {node: _quote_node(node) for node in graph.nodes()},
             copy=False,
         )
 
@@ -1747,7 +1773,7 @@ class Diagram:  # noqa: C901
         for full_name in sorted(self._restrictions):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
-                class_name = lookup_class_name(full_name, self.context) or full_name
+                class_name = self._node_name(full_name)
                 schema_map[class_name] = schema_name
 
                 # Collect all module names for this schema
@@ -1780,7 +1806,8 @@ class Diagram:  # noqa: C901
         # Assign collapsed nodes to their schema so they appear in the cluster
         for node, data in graph.nodes(data=True):
             if data.get("collapsed") and data.get("schema_name"):
-                schema_map[node] = data["schema_name"]
+                # popped, so that to_pydot() does not write it into the dot source
+                schema_map[node] = data.pop("schema_name")
 
         # Select the color theme (#1532). Structure (shape/size/rounded) is
         # theme-independent; only the fill/stroke/text colors change. `theme`
@@ -1828,8 +1855,9 @@ class Diagram:  # noqa: C901
         # ("Master.Part") when a context resolves them, or by raw table name
         # ("schema.master__part") otherwise, so the master is found by trying
         # both suffix conventions against the actual node keys. Everything here
-        # is keyed by the stripped node name (matching the loops below).
-        key_by_stripped = {k.strip('"'): k for k in graph.nodes()}
+        # is keyed by the unquoted node name (matching the loops below). A
+        # collapsed schema is no table, so it is never a master.
+        key_by_stripped = {_unquote_node(k): k for k, d in graph.nodes(data=True) if not d.get("collapsed")}
 
         def _master_of(part_stripped):
             candidates = set()
@@ -1845,7 +1873,7 @@ class Diagram:  # noqa: C901
         part_master = {}
         for gname, gdata in graph.nodes(data=True):
             if gdata.get("node_type") is Part:
-                part_stripped = gname.strip('"')
+                part_stripped = _unquote_node(gname)
                 master_stripped = _master_of(part_stripped)
                 if master_stripped is not None:
                     part_master[part_stripped] = master_stripped
@@ -1853,22 +1881,13 @@ class Diagram:  # noqa: C901
         depends_on_sibling = set()
         for part_stripped, master_stripped in part_master.items():
             for pred in graph.predecessors(key_by_stripped[part_stripped]):
-                pred_stripped = pred.strip('"')
+                pred_stripped = _unquote_node(pred)
                 if pred_stripped in part_names and part_master.get(pred_stripped) == master_stripped:
                     depends_on_sibling.add(part_stripped)
 
         for node in dot.get_nodes():
             node.set_shape("circle")
-            # Recover the original node key. `_encapsulate_node_names` wraps every
-            # key in one layer of double quotes; a plain strip('"') over-strips
-            # when the key is itself a quoted PostgreSQL table name
-            # (`"schema"."table"`), which previously raised a KeyError below
-            # (#1535). Try candidates and pick the one that is an actual key.
-            raw = node.get_name()
-            name = next(
-                (k for k in (raw, raw.strip('"'), raw[1:-1]) if k in node_props),
-                raw.strip('"'),
-            )
+            name = _unquote_node(node.get_name())
             props = node_props.get(name)
             if props is None:
                 continue  # unknown node — leave default styling rather than crash
@@ -1882,7 +1901,7 @@ class Diagram:  # noqa: C901
             node.set_margin("0.11,0.06")  # generous label padding (inches)
 
             # Handle collapsed nodes specially
-            node_data = graph.nodes.get(f'"{name}"', {})
+            node_data = graph.nodes.get(node.get_name(), {})
             if node_data.get("collapsed"):
                 table_count = node_data.get("table_count", 0)
                 label = f"({table_count} tables)" if table_count != 1 else "(1 table)"
@@ -1909,19 +1928,23 @@ class Diagram:  # noqa: C901
                     )
                     # backslashes doubled, as in the edge tooltip
                     node.set_tooltip("&#13;".join(description).replace("\\", "\\\\"))
-                # Strip module prefix from label if it matches the cluster label
+                # Strip module prefix from label if it matches the cluster label.
+                # A table without a class keeps its whole schema.table name.
                 display_name = name
-                if name in part_names:
+                if cls is not None and name in part_names:
                     # The entity cluster carries master membership, so a part
                     # shows only its own name (`Scan`, not `Acquisition.Scan`).
                     display_name = name.rsplit(".", 1)[-1]
-                else:
+                elif cls is not None:
                     schema_name = schema_map.get(name)
                     if schema_name and "." in name:
                         cluster_label = cluster_labels.get(schema_name)
                         if cluster_label and name.startswith(cluster_label + "."):
                             display_name = name[len(cluster_label) + 1 :]
-                node.set_label("<<u>" + display_name + "</u>>" if node.get("introduces_dimension") == "True" else display_name)
+                if node.get("introduces_dimension") == "True":
+                    node.set_label("<<u>" + html.escape(display_name, quote=False) + "</u>>")
+                else:
+                    node.set_label(_escape_backslashes(display_name))
             node.set_fillcolor(props["fill"])
             node.set_color(props["stroke"])
             node.set_style("rounded,filled" if props.get("rounded") else "filled")
@@ -1974,7 +1997,7 @@ class Diagram:  # noqa: C901
             # Group nodes by schema
             schemas = {}
             for node in list(dot.get_nodes()):
-                name = node.get_name().strip('"')
+                name = _unquote_node(node.get_name())
                 schema_name = schema_map.get(name)
                 if schema_name:
                     if schema_name not in schemas:
@@ -1991,8 +2014,7 @@ class Diagram:  # noqa: C901
                 label = cluster_labels.get(schema_name, schema_name)
                 sc_color, sc_fontcolor = theme["schema_cluster"]
                 cluster = pydot.Cluster(
-                    f"cluster_{schema_name}",
-                    label=label,
+                    label=_escape_backslashes(label),
                     labelloc="t",
                     labeljust="r",  # schema name in the top-right corner of the cluster
                     style="rounded,dashed",
@@ -2000,7 +2022,9 @@ class Diagram:  # noqa: C901
                     fontcolor=sc_fontcolor,
                     fontname=fontname,  # the node font, not Graphviz's Times default
                 )
-                node_by_name = {n.get_name().strip('"'): n for n in nodes}
+                # set quoted: pydot leaves some names that need quotes without them
+                cluster.set_name(_quote_node(f"cluster_{schema_name}"))
+                node_by_name = {_unquote_node(n.get_name()): n for n in nodes}
                 # masters in this schema that have at least one part present,
                 # in sorted order so the entity clusters are emitted in a fixed
                 # order (#1551)
@@ -2016,12 +2040,12 @@ class Diagram:  # noqa: C901
                     # entity grouping should read quietly, not compete with the
                     # schema box.
                     entity = pydot.Cluster(
-                        "cluster_entity_" + master_name.replace(".", "_"),
                         label="",
                         style="rounded,filled",
                         fillcolor=theme["entity_fill"],
                         color=theme["entity_fill"],
                     )
+                    entity.set_name(_quote_node(f"cluster_entity_{master_name}"))
                     entity.add_node(node_by_name[master_name])
                     grouped.add(master_name)
                     same_rank = [node_by_name[master_name].get_name()]
@@ -2132,7 +2156,7 @@ class Diagram:  # noqa: C901
         for full_name in sorted(self._restrictions):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
-                class_name = lookup_class_name(full_name, self.context) or full_name
+                class_name = self._node_name(full_name)
                 schema_map[class_name] = schema_name
 
                 # Collect all module names for this schema
@@ -2182,7 +2206,7 @@ class Diagram:  # noqa: C901
         }
 
         def safe(n):
-            return n.replace(".", "_").replace(" ", "_")
+            return re.sub(r"[^\w#$-]", "_", n)
 
         node_data = {n: d for n, d in graph.nodes(data=True)}
 
@@ -2193,7 +2217,7 @@ class Diagram:  # noqa: C901
                 part.rsplit(".", 1)[0] if "." in part else None,
                 part.rsplit("__", 1)[0] if "__" in part else None,
             ):
-                if cand is not None and cand in node_data:
+                if cand in node_data and not node_data[cand].get("collapsed"):
                     return cand
             return None
 
@@ -2211,7 +2235,9 @@ class Diagram:  # noqa: C901
             tier = data.get("node_type")
             left, right = shape_map.get(tier, ("[", "]"))
             cls = tier_class.get(tier, "other")
-            if node in part_master:
+            if self._resolve_class(node) is None:
+                display = f'"{node}"'  # the whole schema.table
+            elif node in part_master:
                 # part shows only its own name (entity subgraph carries the master)
                 display = node.rsplit(".", 1)[-1]
             else:
