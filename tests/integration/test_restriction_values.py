@@ -455,8 +455,6 @@ def test_delete_by_time_key(shift):
 @pytest.mark.parametrize("reserve_jobs", [False, True])
 def test_populate_below_time_key(shift, backend, reserve_jobs):
     Shift, _, Duty, _ = shift
-    if reserve_jobs and backend == "postgresql":
-        pytest.skip("the jobs table cannot yet be declared below a PostgreSQL time key (#1763)")
     Shift.insert([{"start_time": "01:02:03"}, {"start_time": "04:05:06"}])
     Duty.populate(reserve_jobs=reserve_jobs)
     assert Duty.keys(order_by="start_time") == Shift.keys(order_by="start_time")
