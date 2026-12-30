@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import datetime
-import functools
 import inspect
 import logging
 import multiprocessing as mp
-import operator
 import signal
 import traceback
 import uuid
@@ -23,10 +21,10 @@ from . import provenance
 from .condition import Not
 from .errors import DataJointError, LostConnectionError
 from .expression import AndList, QueryExpression
-from .table import Table
 
 if TYPE_CHECKING:
     from .jobs import Job
+    from .table import Table
 
 # noinspection PyExceptionInherit,PyCallingNonCallable
 
@@ -144,49 +142,6 @@ def _mapping_attributes(condition: Any) -> set[str]:
     return set().union(*map(_mapping_attributes, items))
 
 
-def _parents_read(query: Any, parents: list[tuple[Table, QueryExpression]]) -> set[int]:
-    """
-    Indices of the primary parents whose rows a query selects and joins, or none if it does anything else.
-
-    A query such as ``(Session & "quality = 'good'") * (Method & "method_id < 3")`` reads
-    ``Session`` and ``Method`` only. Each of its rows then has the key of a row of each of
-    them, under the names that the foreign keys give those keys.
-
-    Parameters
-    ----------
-    query : any
-        A restriction, as accepted by the ``&`` operator.
-    parents : list
-        The primary parents, each with its keys, renamed as in the foreign key.
-    """
-    if (
-        not (isinstance(query, Table) or type(query) is QueryExpression)  # not a query, or an aggregation or union
-        or query._top is not None
-        or query._distinct
-        or any(is_left for is_left, _ in query._joins)
-    ):
-        return set()
-    read = set()
-    for source in query.support:
-        subquery = not isinstance(source, str)
-        found = {
-            i
-            for i, (parent, keys) in enumerate(parents)
-            if subquery or parent.support == [source]
-            if all(
-                name in query.heading.names
-                and query.heading[name].attribute_expression == (None if subquery else keys.heading[name].attribute_expression)
-                for name in keys.primary_key
-            )
-        }
-        if subquery:
-            found &= _parents_read(source, parents)
-        if not found:
-            return set()
-        read |= found
-    return read
-
-
 class _KeyVanished(Exception):
     """
     A row that the key of a ``make()`` call references through its primary key is gone.
@@ -260,7 +215,6 @@ class AutoPopulate:
 
     key_scope: Any = None
     _key_source = None  # cached default key source, without key_scope
-    _key_source_parents = None  # cached parents of the default key source, each with its keys
     _key_source_override_warned = False  # set on each class that has been warned about
     _allow_insert = False
     _jobs = None
@@ -469,67 +423,30 @@ class AutoPopulate:
                 f"not found in the key source, which has only the key attributes: {', '.join(key_source.heading.names)}. "
                 "To select keys by another attribute, use a restricted table as the scope, " + _KEY_SCOPE_HINT
             )
-        return self._apply_scope(scope)
+        return key_source & scope
 
     def _default_key_source(self) -> QueryExpression:
         """
         Return the join of the parents referenced from the primary key.
 
         Each parent contributes its primary key, renamed as in the foreign key.
-
-        Raises
-        ------
-        DataJointError
-            If the primary key references no tables.
         """
+
+        def _rename_attributes(table, props):
+            return (
+                table.proj(**{attr: ref for attr, ref in props["attr_map"].items() if attr != ref})
+                if props["aliased"]
+                else table.proj()
+            )
+
         if self._key_source is None:
             parents = self.parents(primary=True, as_objects=True, foreign_key_info=True)
             if not parents:
                 raise DataJointError("A table must have dependencies from its primary key for auto-populate to work")
-            self._key_source_parents = [
-                (parent, parent.proj(**{a: ref for a, ref in props["attr_map"].items() if a != ref}))
-                for parent, props in parents
-            ]
-            self._key_source = functools.reduce(operator.mul, (keys for _, keys in self._key_source_parents))
+            self._key_source = _rename_attributes(*parents[0])
+            for q in parents[1:]:
+                self._key_source *= _rename_attributes(*q)
         return self._key_source
-
-    def _apply_scope(self, scope: Any) -> QueryExpression:
-        """
-        Return ``default_key_source & scope``, restricting the parents before the join where possible.
-
-        ``(Session.proj() * Method.proj()) & (Session & condition)`` makes the server look
-        up each selected session again. ``(Session & condition).proj() * Method.proj()``
-        has the same rows and does not. A condition that only selects and joins rows of
-        some of the parents therefore takes their place. The others restrict the join.
-        """
-        key_source = self._default_key_source()
-        key = key_source.heading.names
-        operands = {i: keys for i, (_, keys) in enumerate(self._key_source_parents)}
-        conditions = scope if isinstance(scope, AndList) else [scope]
-        remaining = AndList()
-        replaced = set()
-        for condition in conditions:
-            query = condition() if inspect.isclass(condition) and issubclass(condition, QueryExpression) else condition
-            read = _parents_read(query, self._key_source_parents)
-            if (
-                read
-                and read.isdisjoint(replaced)
-                and query.connection is self.connection
-                and set(query.primary_key) == {name for i in read for name in self._key_source_parents[i][1].primary_key}
-                and not set(key).intersection(query.heading.secondary_attributes)
-            ):
-                for i in read:
-                    del operands[i]
-                # A subquery keeps the condition to the columns of these parents, hidden ones included
-                operands[min(read)] = query.proj().make_subquery()
-                replaced |= read
-            else:
-                remaining.append(condition)
-        if not replaced:
-            return key_source & scope
-        result = functools.reduce(operator.mul, (operands[i] for i in sorted(operands)))
-        result._heading = result.heading.set_primary_key(key)
-        return result & remaining
 
     def make(self, key: dict[str, Any], **kwargs) -> None | Generator[Any, Any, None]:
         """
