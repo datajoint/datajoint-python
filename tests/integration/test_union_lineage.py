@@ -82,7 +82,7 @@ def test_key_only_operands(tables, recorded):
     assert "`id`" in message
     assert Mouse().heading["id"].lineage in message
     assert Probe().heading["id"].lineage in message
-    assert ".proj()" in message
+    assert "fetch A and B separately" in message
 
     # the result is unchanged, and using the union does not warn again
     assert ids(union) == [1, 2, 3]
