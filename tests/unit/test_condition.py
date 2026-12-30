@@ -400,7 +400,6 @@ def test_postgresql_values_without_standard_conforming_strings(value):
         ({"name": datetime.datetime(2020, 1, 2, 3, 4, 5)}, " ({name}='2020-01-02 03:04:05')"),
         ({"name": datetime.time(3, 4, 5)}, " ({name}='03:04:05')"),
         ({"car.tire_pressure": [34, 30, 27, 32]}, " ({tire_pressure}='[34, 30, 27, 32]')"),
-        ({"uid": uuid.UUID(int=255)}, " ({uid}=X'000000000000000000000000000000ff')"),
     ],
 )
 def test_ordinary_values_render_as_before(backend, restriction, expected):
@@ -408,7 +407,6 @@ def test_ordinary_values_render_as_before(backend, restriction, expected):
     adapter = get_adapter(backend)
     names = {
         "name": adapter.quote_identifier("name"),
-        "uid": adapter.quote_identifier("uid"),
         "tire_pressure": _json_lhs(backend, "tire_pressure"),
     }
     assert _condition(backend, restriction) == expected.format(**names)
@@ -710,10 +708,12 @@ def test_badly_formed_uuid_raises_datajoint_error(backend, value):
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_uuid_from_string(backend):
-    adapter = get_adapter(backend)
-    expected = f" ({adapter.quote_identifier('uid')}=X'000000000000000000000000000000ff')"
-    assert _condition(backend, {"uid": str(uuid.UUID(int=255))}) == expected
+@pytest.mark.parametrize("form", [uuid.UUID, str])
+def test_uuid(backend, form):
+    """A uuid is compared as MySQL's binary(16), or as text with a native uuid column."""
+    literal = "X'000000000000000000000000000000ff'" if backend == "mysql" else "'00000000-0000-0000-0000-0000000000ff'"
+    expected = f" ({get_adapter(backend).quote_identifier('uid')}={literal})"
+    assert _condition(backend, {"uid": form(str(uuid.UUID(int=255)))}) == expected
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
