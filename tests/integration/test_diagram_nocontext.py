@@ -188,3 +188,26 @@ def test_mermaid_names_tables_without_quotes(pipeline):
     assert f"{schema_name}_session --> {schema_name}_session__trial" in mermaid
     assert mermaid.count("subgraph entity_") == 2
     assert "`" not in mermaid and '""' not in mermaid
+
+
+def test_mermaid_ids_are_distinct(connection_by_backend):
+    """``lab.mouse_weight`` and ``lab_mouse.weight``, or a table and a schema, do not share a Mermaid id."""
+    lab = f"djtest_ids_{str(int(time.time() * 1000))[-8:]}"
+    schemas = [dj.Schema(name, connection=connection_by_backend) for name in (lab, f"{lab}_mouse")]
+
+    def declare(schema, name, definition):
+        schema(type(name, (dj.Entry,), {"definition": definition}))
+
+    try:
+        declare(schemas[0], "Mouse", "mouse_id : int32")
+        declare(schemas[0], "MouseWeight", "weight_id : int32")
+        declare(schemas[1], "Weight", "other_id : int32")
+        diagram = dj.Diagram(schemas[0], context={}) + dj.Diagram(schemas[1], context={})
+        mermaid = diagram.make_mermaid()
+        ids = re.findall(r"^ +(?:subgraph )?(\w+)\[", mermaid, re.M)
+        assert len(ids) == len(set(ids)) == 5, mermaid  # two schemas and three tables
+        for name in (f"{lab}.mouse", f"{lab}.mouse_weight", f"{lab}_mouse.weight"):
+            assert mermaid.count(f'["{name}"]') == 1
+    finally:
+        for schema in schemas:
+            schema.drop(prompt=False)

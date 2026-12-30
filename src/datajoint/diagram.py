@@ -25,6 +25,7 @@ import functools
 import html
 import inspect
 import io
+import itertools
 import logging
 import numbers
 import re
@@ -2205,8 +2206,17 @@ class Diagram:  # noqa: C901
             None: ("((", "))"),
         }
 
-        def safe(n):
-            return re.sub(r"[^\w#$-]", "_", n)
+        ids = {}  # (kind, name) -> Mermaid id
+
+        def id_of(kind, name):
+            """The Mermaid id of a node, schema or entity: its name in word characters, numbered if that is taken."""
+            if (kind, name) not in ids:
+                base = re.sub(r"\W", "_", name if kind != "entity" else f"entity_{name}")
+                taken = set(ids.values())
+                ids[kind, name] = next(
+                    i for i in itertools.chain([base], (f"{base}_{n}" for n in itertools.count(2))) if i not in taken
+                )
+            return ids[kind, name]
 
         node_data = {n: d for n, d in graph.nodes(data=True)}
 
@@ -2227,7 +2237,7 @@ class Diagram:  # noqa: C901
             parts_of.setdefault(m, []).append(p)
 
         def node_line(node, data, indent, label):
-            safe_id = safe(node)
+            safe_id = id_of("node", node)
             if data.get("collapsed"):
                 tc = data.get("table_count", 0)
                 txt = f"{tc} tables" if tc != 1 else "1 table"
@@ -2253,12 +2263,12 @@ class Diagram:  # noqa: C901
 
         for schema_name, nodes in schemas.items():
             label = cluster_labels.get(schema_name, schema_name)
-            lines.append(f'    subgraph {safe(schema_name)}["{label}"]')
+            lines.append(f'    subgraph {id_of("schema", schema_name)}["{label}"]')
             rendered = set()
             # masters in this schema with their parts nested in an entity subgraph
             for node, data in nodes:
                 if node in parts_of and node not in rendered:
-                    lines.append(f'        subgraph entity_{safe(node)}[" "]')
+                    lines.append(f'        subgraph {id_of("entity", node)}[" "]')
                     lines.append(node_line(node, data, "            ", label))
                     rendered.add(node)
                     for p in parts_of[node]:
@@ -2280,7 +2290,8 @@ class Diagram:  # noqa: C901
         # take the theme's amber. Arrows point parent -> child.
         link_styles = []
         for idx, (src, dest, data) in enumerate(graph.edges(data=True)):
-            lines.append(f"    {safe(src)} --> {safe(dest)}")
+            source, target = id_of("node", src), id_of("node", dest)
+            lines.append(f"    {source} --> {target}")
             # Bundle edges (see _apply_collapse) claim no cardinality, so they
             # all render alike.
             if data.get("bundle"):
