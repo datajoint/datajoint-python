@@ -181,6 +181,49 @@ def test_completion_barrier(schema):
     assert BatchSummary.keys(order_by="batch_id") == [{"batch_id": 0}, {"batch_id": 1}]
 
 
+TWO_PARENT_SCOPES = {
+    "list": lambda S, M: dj.AndList([S & "quality = 'good'", M & "method_id = 1"]),
+    "join of restricted parents": lambda S, M: (S & "quality = 'good'") * (M & "method_id = 1"),
+    "restricted join": lambda S, M: S * M & {"quality": "good", "method_id": 1},
+}
+
+
+@pytest.mark.parametrize("form", TWO_PARENT_SCOPES)
+def test_scope_on_two_parents(schema, parents, form):
+    """Conditions on two parents select the same keys, however the scope is written."""
+    Session, Method, _ = parents
+    Result = declare(schema, parents, key_scope=TWO_PARENT_SCOPES[form](Session, Method))
+    Result.populate()
+    assert Result.keys(order_by="session_id") == [{"session_id": 0, "method_id": 1}, {"session_id": 2, "method_id": 1}]
+
+
+def test_scope_that_shares_another_key_attribute(schema, parents):
+    """A session that names its own method is matched on the method too, as in any restriction."""
+    _, Method, _ = parents
+
+    @schema
+    class Recording(dj.Manual):
+        definition = """
+        recording_id : int32
+        ---
+        -> Method
+        quality : varchar(8)
+        """
+
+    @schema
+    class Score(dj.Computed):
+        definition = """
+        -> Recording
+        -> Method
+        """
+
+        key_scope = Recording & "quality = 'good'"
+
+    Recording.insert([(0, 1, "good"), (1, 0, "bad"), (2, 0, "good")])
+    keys = {(row["recording_id"], row["method_id"]) for row in Score().key_source.to_dicts()}
+    assert keys == {(0, 1), (2, 0)}
+
+
 def test_scope_with_renamed_key(schema, parents):
     """A scope for a renamed foreign key uses the names in the key source."""
     Session, _, _ = parents
