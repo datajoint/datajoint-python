@@ -19,16 +19,10 @@ from datajoint.settings import Role, prefix_to_role
 def tier_schema(connection_by_backend, db_creds_by_backend):
     backend = db_creds_by_backend["backend"]
     test_id = str(int(time.time() * 1000))[-8:]
-    schema_name = f"djtest_tiers_{backend}_{test_id}"[:64]
-    quoted = connection_by_backend.adapter.quote_identifier(schema_name)
-    connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
-    schema = dj.Schema(schema_name, connection=connection_by_backend)
+    schema = dj.Schema(f"djtest_tiers_{backend}_{test_id}", connection=connection_by_backend)
     yield schema
     if connection_by_backend.is_connected:
-        try:
-            connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
-        except Exception:
-            pass
+        schema.drop(prompt=False)
 
 
 def _declare_with_old_names(schema):
