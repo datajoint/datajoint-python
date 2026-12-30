@@ -115,20 +115,27 @@ def test_drop_removes_the_lineage(lab):
     assert not get_table_lineages(lab.connection, lab.database, "session")
 
 
-def test_drop_goes_on_when_the_lineage_cannot_be_deleted(lab, limited, caplog):
+@pytest.fixture
+def dropper(lab, limited):
+    """Connect as a user who can drop the tables but not change the schema's lineage."""
+    if lab.connection.adapter.backend == "mysql":
+        return limited("DROP")
+    connection = limited()
+    for table in ("subject", "session"):
+        lab.connection.query(f'ALTER TABLE "{lab.database}"."{table}" OWNER TO {USER}')
+    return connection
+
+
+def test_drop_goes_on_when_the_lineage_cannot_be_deleted(lab, dropper, caplog):
     """The table is gone by then, so the refusal is a warning, and a cascading drop reaches every table."""
-    connection = limited("DROP") if lab.connection.adapter.backend == "mysql" else limited()
-    if lab.connection.adapter.backend == "postgresql":
-        for table in ("subject", "session"):
-            lab.connection.query(f'ALTER TABLE "{lab.database}"."{table}" OWNER TO {USER}')
-    _, Subject, _ = _classes(lab, connection)
+    _, Subject, _ = _classes(lab, dropper)
     with caplog.at_level("WARNING"):
         Subject.drop(prompt=False)
     assert [r.levelname for r in caplog.records if "its lineage entries remain" in r.message] == ["WARNING"] * 2
     assert "~lineage" not in lab.list_tables() and lab.list_tables() == []
     assert get_table_lineages(lab.connection, lab.database, "subject")
 
-    # the entries left behind do no harm: a table declared under the name gets its own
+    # a table declared under the name by a user who can change the lineage gets its own
     @lab
     class Subject(dj.Manual):  # noqa: F811
         definition = """
@@ -136,6 +143,17 @@ def test_drop_goes_on_when_the_lineage_cannot_be_deleted(lab, limited, caplog):
         """
 
     assert list(get_table_lineages(lab.connection, lab.database, "subject")) == ["name"]
+
+
+def test_drop_in_a_transaction_raises_when_the_lineage_cannot_be_deleted(lab, dropper):
+    """The refusal ends the transaction on PostgreSQL, so the table is still there and must not be reported as dropped."""
+    _, _, Session = _classes(lab, dropper)
+    with pytest.raises(AccessError, match="Insufficient privileges"):
+        with dropper.transaction:
+            Session.drop_quick()
+    if lab.connection.adapter.backend == "postgresql":  # MySQL commits a DROP TABLE at once
+        assert "session" in lab.list_tables()
+        assert get_table_lineages(lab.connection, lab.database, "session")
 
 
 def test_refused_alter_raises(lab, limited):
