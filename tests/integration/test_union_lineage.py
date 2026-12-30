@@ -122,6 +122,27 @@ def test_homologous_operands(tables, recorded):
     assert not union_warnings(recorded)
 
 
+def test_key_sets_of_one_parent(schema_by_backend, tables, recorded):
+    """`dj.U` over references to one parent keeps the parent's lineage, in the key or outside it."""
+    Mouse, Probe, Weight = tables
+
+    @schema_by_backend
+    class Scan(dj.Entry):
+        definition = """
+        scan_id : int32
+        ---
+        -> Mouse
+        """
+
+    Scan.insert([(10, 1), (11, 1)])
+    assert ids((dj.U("id") & Scan) + (dj.U("id") & Weight)) == [1, 2]
+    assert ids((dj.U("id") & Scan) + Mouse.proj()) == [1, 2]
+    assert not union_warnings(recorded)
+
+    assert ids((dj.U("id") & Scan) + Probe.proj()) == [1, 2, 3]
+    assert len(union_warnings(recorded)) == 1
+
+
 def test_renamed_operands(tables, recorded):
     """A renamed attribute keeps its lineage, so renaming both to a common name still warns."""
     Mouse, Probe, Weight = tables
