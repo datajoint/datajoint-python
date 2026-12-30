@@ -338,10 +338,48 @@ def test_uuid_restricted_by_non_uuid_value(connection_by_backend, backend, prefi
                 Tagged & {"token": value}
         with pytest.raises(dj.DataJointError):
             Tagged.insert1(dict(tagged_id=1, token=uuid.UUID(int=1).bytes))
-        if backend == "mysql":
-            Tagged.insert1(dict(tagged_id=1, token=uuid.UUID(int=1)))
-            assert len(Tagged & {"token": str(uuid.UUID(int=1))}) == 1
-            assert len(Tagged & {"token": uuid.UUID(int=2)}) == 0
+    finally:
+        schema.drop(prompt=False)
+
+
+def test_restriction_by_uuid(connection_by_backend, backend, prefix):
+    """A uuid is stored, fetched, updated, and selects its row: alone, as text, in a list, and as a primary key."""
+    schema = dj.Schema(f"{prefix}_restriction_uuid_{backend}", connection=connection_by_backend)
+    first, second, third = (uuid.UUID(int=n) for n in (1, 2, 3))
+    try:
+
+        @schema
+        class Token(dj.Lookup):
+            definition = """
+            token : uuid
+            """
+            contents = [(first,), (second,)]
+
+        @schema
+        class Use(dj.Compute):
+            definition = """
+            -> Token
+            ---
+            copied : uuid
+            """
+
+            def make(self, key):
+                self.insert1(dict(key, copied=(Token & key).fetch1("token")))
+
+        Use.populate(reserve_jobs=True)
+        assert len(Use()) == 2
+        assert {row["copied"] for row in Use().to_dicts()} == {first, second}
+        Use.update1({"token": first, "copied": third})
+        assert (Use & {"copied": third}).fetch1("token") == first
+        Use.update1({"token": first, "copied": first})
+        for attribute in ("token", "copied"):
+            assert (Use & {attribute: first}).to_arrays("token").tolist() == [first]
+            assert (Use & {attribute: str(second)}).to_arrays("token").tolist() == [second]
+            assert len(Use & {attribute: third}) == 0
+            assert len(Use - {attribute: first}) == 1
+        assert len(Use & [{"token": first}, {"token": second}, {"token": third}]) == 2
+        (Use & Use.keys()[0]).delete(prompt=False)
+        assert len(Use()) == 1
     finally:
         schema.drop(prompt=False)
 
@@ -514,8 +552,6 @@ def test_delete_by_time_key(shift):
 @pytest.mark.parametrize("reserve_jobs", [False, True])
 def test_populate_below_time_key(shift, backend, reserve_jobs):
     Shift, _, Duty, _ = shift
-    if reserve_jobs and backend == "postgresql":
-        pytest.skip("the jobs table cannot yet be declared below a PostgreSQL time key (#1763)")
     Shift.insert([{"start_time": "01:02:03"}, {"start_time": "04:05:06"}])
     Duty.populate(reserve_jobs=reserve_jobs)
     assert Duty.keys(order_by="start_time") == Shift.keys(order_by="start_time")
