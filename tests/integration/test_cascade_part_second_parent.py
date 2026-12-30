@@ -465,30 +465,54 @@ def test_master_string_keys_with_sql_special_characters(schema_by_backend):
     assert sorted(M.P.to_arrays("name").tolist()) == sorted(kept)
 
 
-def test_master_key_that_does_not_round_trip_is_refused(schema_by_backend, db_creds_by_backend):
-    """R2: on PostgreSQL, a dict restriction doubles backslashes in strings,
-    so a master key containing a backslash selects no row when sent back. The
-    cascade is refused before anything is deleted. MySQL selects the row."""
+def test_master_key_with_backslash(schema_by_backend):
+    """R2: a master key containing a backslash selects its row when sent back."""
     S, M = _declare_string_master(schema_by_backend)
     S.insert([(1,), (2,)])
     M.insert([("a\\b",), ("c",)])
     M.P.insert([("a\\b", 1), ("c", 2)])
 
+    delete_matches_counts(S & {"s": 1}, [S, M, M.P])
+    assert M.to_arrays("name").tolist() == ["c"]
+
+
+def test_master_key_that_does_not_round_trip_is_refused(schema_by_backend):
+    """R2: a float32 key such as 0.1 selects no row when sent back. The
+    cascade is refused before anything is deleted."""
+
+    @schema_by_backend
+    class S(dj.Entry):
+        definition = """
+        s : int32
+        """
+
+    @schema_by_backend
+    class M(dj.Entry):
+        definition = """
+        x : float32
+        """
+
+        class P(dj.Part):
+            definition = """
+            -> master
+            -> S
+            """
+
+    S.insert1((1,))
+    M.insert1((0.1,))
+    M.P.insert1((0.1, 1))
+
     seed = S & {"s": 1}
     tables = [S, M, M.P]
-    if db_creds_by_backend["backend"] == "postgresql":
-        before = _rows(tables)
-        with pytest.raises(DataJointError) as error:
-            within(60, lambda: dj.Diagram.cascade(seed, part_integrity="cascade"))
-        message = str(error.value)
-        assert M.full_table_name in message
-        assert "match no row" in message and "backslash" in message and "Nothing was deleted" in message
-        with pytest.raises(DataJointError):
-            within(60, seed.delete, prompt=False, part_integrity="cascade")
-        assert _rows(tables) == before, "nothing may be deleted"
-    else:
-        delete_matches_counts(seed, tables)
-        assert M.to_arrays("name").tolist() == ["c"]
+    before = _rows(tables)
+    with pytest.raises(DataJointError) as error:
+        within(60, lambda: dj.Diagram.cascade(seed, part_integrity="cascade"))
+    message = str(error.value)
+    assert M.full_table_name in message
+    assert "match no row" in message and "Nothing was deleted" in message
+    with pytest.raises(DataJointError):
+        within(60, seed.delete, prompt=False, part_integrity="cascade")
+    assert _rows(tables) == before, "nothing may be deleted"
 
 
 def test_bulk_planning_sends_each_master_key_at_most_once(schema_by_backend):

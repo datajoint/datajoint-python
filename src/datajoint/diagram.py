@@ -575,8 +575,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
             With ``part_integrity="enforce"``, if the cascade reaches a part
             row whose master row it does not also reach. With
             ``part_integrity="cascade"``, if the master rows cannot be selected
-            by their key values (for example, floating-point key values or, on
-            PostgreSQL, strings containing backslashes).
+            by their key values (for example, floating-point key values).
         DataJointError
             If ``table_expr`` is a query expression that is not a table.
 
@@ -690,8 +689,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
         DataJointError
             If the key values of new master rows, read from the database,
             select no row when sent back (for example, floating-point key
-            values or, on PostgreSQL, strings containing backslashes). Nothing
-            has been deleted.
+            values). Nothing has been deleted.
         """
         from .table import FreeTable
 
@@ -717,8 +715,7 @@ class Diagram(nx.MultiDiGraph):  # noqa: C901
                     f"part_integrity='cascade' cannot select the rows of {master} that own the "
                     f"reached rows of its part {part}: the key values read from the database "
                     f"match no row when sent back as a restriction (for example, floating-point "
-                    f"key values or, on PostgreSQL, strings containing backslashes). "
-                    f"Nothing was deleted."
+                    f"key values). Nothing was deleted."
                 )
             master_seeds.setdefault(master, {}).update(new)
             changed = True
