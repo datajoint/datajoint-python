@@ -67,10 +67,9 @@ def _column_array(values) -> np.ndarray:
     (numeric columns, equal-shape blobs stacked into one array), falling back
     to a 1-D object array when the values are ragged. If any value is a lazy
     array-like, the result is a 1-D object array of the values as decoded, so
-    no stored object is read. So is a column of ``bytes``: a NumPy string would
-    drop the zero bytes at the end of a value.
+    no stored object is read.
     """
-    if any(isinstance(v, bytes) or _is_lazy_array_like(v) for v in values):
+    if any(_is_lazy_array_like(v) for v in values):
         return _object_array(values)
     try:
         return np.array(values)

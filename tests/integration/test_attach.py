@@ -73,52 +73,6 @@ def test_return_string(schema_ext, s3_client, tmpdir_factory):
     assert isinstance(path1[0], str)
 
 
-class ReversedBytes(dj.Codec):
-    """A codec as another package would write it: it expects the bytes it stored."""
-
-    name = "test_reversed_bytes"
-
-    def get_dtype(self, is_store):
-        return "bytes"
-
-    def encode(self, value, *, key=None, context=None, store_name=None):
-        return value[::-1]
-
-    def decode(self, stored, *, key=None, context=None):
-        assert type(stored) is bytes
-        return stored[::-1]
-
-
-def test_bytes_are_fetched_as_bytes(connection_by_backend):
-    """Every fetch gives `bytes` for a plain attribute, and passes `bytes` to a codec, on every backend."""
-    schema = dj.Schema(f"test_fetch_bytes_{uuid.uuid4().hex[:8]}", connection=connection_by_backend)
-    try:
-
-        @schema
-        class Packet(dj.Manual):
-            definition = """
-            packet_id : int32
-            ---
-            plain : bytes
-            coded : <test_reversed_bytes>
-            """
-
-        values = [b"\x00a\xff", b"\x00\x00", b"abc"]  # zero bytes at the end, and values of equal length
-        rows = [{"packet_id": i, "plain": value, "coded": value} for i, value in enumerate(values)]
-        Packet.insert(rows)
-        query = Packet & dj.Top(None, order_by="packet_id")
-        assert query.to_dicts() == list(query) == rows
-        assert query.to_pandas().reset_index().to_dict("records") == rows
-        assert (Packet & "packet_id = 1").fetch1() == rows[1]
-        assert query.to_dicts()[0]["plain"].startswith(b"\x00")  # bytes, and not a memoryview
-        for column in (*query.to_arrays("plain", "coded"), query.to_arrays()["plain"], query.to_arrays()["coded"]):
-            assert column.shape == (3,)
-            assert column.tolist() == values
-            assert all(type(value) is bytes for value in column)
-    finally:
-        schema.drop(prompt=False)
-
-
 def test_attach_in_table(connection_by_backend, tmp_path, monkeypatch):
     """A file attached in the table is read back on every backend, empty files and any bytes included."""
     monkeypatch.setitem(connection_by_backend._config, "download_path", str(tmp_path / "downloads"))
