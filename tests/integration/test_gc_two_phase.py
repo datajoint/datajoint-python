@@ -1123,7 +1123,7 @@ def test_scan_through_replica_is_a_scan_error(schemas, monkeypatch):
 
 @pytest.fixture
 def limited_login(schemas, backend, db_creds_by_backend):
-    """Open a MySQL connection of a new user with the given access; ``{db}`` names the source schema."""
+    """Open a MySQL connection of a new user with only the given access."""
     if backend != "mysql":
         pytest.skip("PostgreSQL lists every column and reports an unreadable table as a scan error")
     root = schemas[0].connection
