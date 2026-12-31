@@ -151,9 +151,7 @@ def test_refresh_keeps_success_records_of_existing_rows(schema_by_backend):
         w : float32
         """
 
-        @property
-        def key_source(self):
-            return Raw & "v >= 0"
+        key_scope = Raw & "v >= 0"
 
         def make(self, key):
             self.insert1(dict(key, w=2 * (Raw & key).fetch1("v")))
@@ -273,7 +271,7 @@ def test_refresh_keeps_completed_jobs_with_namesake_target_attributes(schema_by_
 
 
 def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema_by_backend):
-    """A custom key_source whose secondary attribute shares a name with a jobs column."""
+    """An overridden key_source whose secondary attribute shares a name with a jobs column."""
 
     @schema_by_backend
     class Raw(dj.Manual):
@@ -290,7 +288,7 @@ def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema
         """
 
         @property
-        def key_source(self):
+        def key_source(self):  # not a key_scope: only an override can have secondary attributes
             return Raw & "raw_id >= 0"
 
         def make(self, key):
@@ -298,7 +296,8 @@ def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema
 
     with dj.config.override(jobs={"keep_completed": True}):
         Raw.insert([dict(raw_id=i, user="someone-else") for i in range(3)])
-        Owned.populate(reserve_jobs=True)
+        with pytest.warns(DeprecationWarning, match="Owned overrides `key_source`"):
+            Owned.populate(reserve_jobs=True)
         (Owned & "raw_id = 0").delete_quick()
 
         result = Owned.jobs.refresh()

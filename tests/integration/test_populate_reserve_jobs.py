@@ -61,9 +61,7 @@ def gated(schema_by_backend):
 
         made = []
 
-        @property
-        def key_source(self):
-            return Raw & "v >= 0"
+        key_scope = Raw & "v >= 0"
 
         def make(self, key):
             type(self).made.append(key["raw_id"])

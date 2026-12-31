@@ -69,9 +69,7 @@ def tables(schema_by_backend):
         n_sessions : int32
         """
 
-        @property
-        def key_source(self):
-            return Subject - (Session & "session = 0 AND tag LIKE 'y%'")
+        key_scope = dj.Not(Session & "session = 0 AND tag LIKE 'y%'")
 
         def make(self, key):
             self.insert1(dict(key, n_sessions=len(Session & key)))

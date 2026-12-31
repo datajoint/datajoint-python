@@ -18,6 +18,7 @@ _base_regexp = r"[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*"
 
 
 supported_class_attrs = {
+    "key_scope",
     "cascade",
     "trace",
     "key_source",

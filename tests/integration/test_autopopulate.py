@@ -190,7 +190,7 @@ def test_populate_pending_keys_overlapping_attrs(prefix, connection_test):
         """
 
         @property
-        def key_source(self):
+        def key_source(self):  # not a key_scope: only an override can have secondary attributes
             return Sensor()  # returns sensor_id + num_samples + quality
 
         def make(self, key):
@@ -210,7 +210,8 @@ def test_populate_pending_keys_overlapping_attrs(prefix, connection_test):
 
     try:
         # Partially populate (2 out of 4)
-        ProcessedSensor().populate(max_calls=2)
+        with pytest.warns(DeprecationWarning, match="ProcessedSensor overrides `key_source`"):
+            ProcessedSensor().populate(max_calls=2)
         assert len(ProcessedSensor()) == 2
 
         total_keys = len(ProcessedSensor().key_source)
