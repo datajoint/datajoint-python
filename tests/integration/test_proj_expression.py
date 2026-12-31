@@ -21,6 +21,7 @@ TABLE_METHODS = (
     "insert",
     "insert1",
     "delete",
+    "delete_iter",
     "delete_quick",
     "drop",
     "describe",
