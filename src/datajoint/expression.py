@@ -2,6 +2,7 @@ import copy
 import inspect
 import logging
 import re
+import warnings
 from itertools import count
 
 from .condition import (
@@ -12,6 +13,7 @@ from .condition import (
     assert_join_compatibility,
     extract_column_names,
     make_condition,
+    nonhomologous_namesakes,
     translate_attribute,
 )
 from .declare import CONSTANT_LITERALS, SINGLETON_ATTRIBUTE
@@ -751,7 +753,14 @@ class QueryExpression:
         return self.join(other, semantic_check=semantic_check, left=True)
 
     def __add__(self, other):
-        """union e.g. ``q1 + q2``."""
+        """
+        Union, e.g. ``q1 + q2``.
+
+        The operands must have the same primary key and no secondary attributes in
+        common. The primary key attributes should also have the same lineage in both
+        operands. If they do not, a ``FutureWarning`` names them and the result is
+        unchanged; a later release will raise an error.
+        """
         return Union.create(self, other)
 
     def proj(self, *attributes, **named_attributes):
@@ -1901,6 +1910,19 @@ class Union(QueryExpression):
             raise DataJointError("The operands of a union must share the same primary key.")
         if set(arg1.heading.secondary_attributes) & set(arg2.heading.secondary_attributes):
             raise DataJointError("The operands of a union must not share any secondary attributes.")
+        unrelated = nonhomologous_namesakes(arg1, arg2)
+        if unrelated:
+            described = ", ".join(
+                f"`{name}` ({lineage1 or 'no lineage'} vs {lineage2 or 'no lineage'})"
+                for name, lineage1, lineage2 in unrelated
+            )
+            warnings.warn(
+                f"The union A + B matches attributes that do not share a lineage: {described}. "
+                f"It may merge unrelated entities. Reference the same parent table in both, "
+                f"or fetch A and B separately. A later release will raise an error.",
+                FutureWarning,
+                stacklevel=3,  # the caller of `+`: each __add__ calls this method directly
+            )
         result = cls()
         result._connection = arg1.connection
         result._heading = arg1.heading.join(arg2.heading)

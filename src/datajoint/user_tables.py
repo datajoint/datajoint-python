@@ -9,6 +9,7 @@ from .declare import SINGLETON_ATTRIBUTE
 from .dependencies import CHAIN_LEGEND, extract_master, group_cycle
 from .errors import DataJointError
 from .expand import TraversalSchema, anchor_through
+from .expression import Union
 from .table import FreeTable, Table
 from .utils import from_camel_case
 
@@ -89,7 +90,7 @@ class TableMeta(type):
         return cls() @ arg
 
     def __add__(cls, arg):
-        return cls() + arg
+        return Union.create(cls(), arg)  # not cls() + arg, so that a warning points at the caller
 
     def __iter__(cls):
         return iter(cls())
