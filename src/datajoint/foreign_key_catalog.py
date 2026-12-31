@@ -17,9 +17,9 @@ write they guard, so a refused write leaves an open transaction usable:
   attributes include a NULL is not checked, as on the servers. A reference to
   a singleton table, whose hidden attribute inserts never name, is checked
   against the singleton table's one row.
-- ``delete_quick`` raises ``IntegrityError`` when rows elsewhere refer to the
-  rows it would remove. ``delete`` removes the referring rows first, so its
-  cascade passes the check.
+- ``delete_quick`` and each step of ``delete`` raise ``IntegrityError`` when rows
+  elsewhere refer to the rows they would remove. ``delete`` removes the
+  referring rows first, so its cascade passes the check.
 - ``drop_quick`` and ``Schema.drop`` raise ``IntegrityError`` when a table
   elsewhere refers to what they would remove.
 """
@@ -281,36 +281,43 @@ def check_update(table, where: str, changes: dict[str, tuple[str, Any]]) -> None
             _check_values(table.connection, fk, [tuple(key)])
 
 
-def _parent_foreign_keys(table) -> list[dict[str, Any]]:
-    """Recorded foreign keys of other tables that refer to ``table``."""
+def _parent_foreign_keys(connection, schema_name: str, table_name: str) -> list[dict[str, Any]]:
+    """Recorded foreign keys of other tables that refer to a table."""
     return [
         fk
-        for fk in _foreign_keys(
-            table.connection, "f.parent_schema = %s AND f.parent_table = %s", (table.database, table.table_name)
-        )
-        if fk["child"] != (table.database, table.table_name)  # a table cannot refer to itself in DataJoint
+        for fk in _foreign_keys(connection, "f.parent_schema = %s AND f.parent_table = %s", (schema_name, table_name))
+        if fk["child"] != (schema_name, table_name)  # a table cannot refer to itself in DataJoint
     ]
 
 
-def _referring_row_sql(adapter, fk: dict[str, Any], source: str) -> str:
-    """SQL returning a row when a row of the child table refers to a row of ``source`` (aliased d)."""
+def referring_rows(connection, full_table_name: str):
+    """
+    Queries for the rows elsewhere that refer to rows of a table, one per foreign key.
+
+    Yields
+    ------
+    tuple[IntegrityError, str, str]
+        The error to raise if the query returns a row, and the query's SQL before
+        and after the WHERE clause that selects the rows of the table.
+    """
+    adapter = connection.adapter
     q = adapter.quote_identifier
-    match = " AND ".join(f"d.{q(ref)} = c.{q(col)}" for col, ref in zip(fk["columns"], fk["ref_columns"]))
-    return (
-        f"SELECT 1 FROM {_full_name(adapter, fk['child'])} AS c WHERE EXISTS ("
-        f"SELECT 1 FROM {source} AS d WHERE {match}) LIMIT 1"
-    )
+    for fk in _parent_foreign_keys(connection, *adapter.split_full_table_name(full_table_name)):
+        selected = ", ".join(q(ref) for ref in fk["ref_columns"])
+        match = " AND ".join(f"d.{q(ref)} = c.{q(col)}" for col, ref in zip(fk["columns"], fk["ref_columns"]))
+        yield (
+            _violation(adapter, fk, "Cannot delete or update a parent row"),
+            f"SELECT 1 FROM {_full_name(adapter, fk['child'])} AS c WHERE EXISTS ("
+            f"SELECT 1 FROM (SELECT {selected} FROM {full_table_name}",
+            f") AS d WHERE {match}) LIMIT 1",
+        )
 
 
 def check_delete(table) -> None:
     """Raise if rows elsewhere refer to the rows that ``delete_quick`` would remove."""
-    adapter = table.adapter
-    q = adapter.quote_identifier
-    for fk in _parent_foreign_keys(table):
-        selected = ", ".join(q(ref) for ref in fk["ref_columns"])
-        source = f"(SELECT {selected} FROM {table.full_table_name}{table.where_clause()})"
-        if table.connection.query(_referring_row_sql(adapter, fk, source)).fetchone():
-            raise _violation(adapter, fk, "Cannot delete or update a parent row")
+    for violation, head, tail in referring_rows(table.connection, table.full_table_name):
+        if table.connection.query(head + table.where_clause() + tail).fetchone():
+            raise violation
 
 
 def check_drop_table(connection, schema_name: str, table_name: str) -> None:

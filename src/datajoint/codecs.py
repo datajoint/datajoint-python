@@ -733,8 +733,10 @@ def decode_attribute(attr, data, squeeze: bool = False, connection=None):
         return data
 
     if attr.uuid:
-        # MySQL returns the 16 bytes; a native uuid column returns the UUID itself
-        return data if isinstance(data, uuid_module.UUID) else uuid_module.UUID(bytes=data)
+        # MySQL returns the 16 bytes; a native uuid column returns text or the UUID itself
+        if isinstance(data, uuid_module.UUID):
+            return data
+        return uuid_module.UUID(data) if isinstance(data, str) else uuid_module.UUID(bytes=data)
 
     if attr.is_blob:
         return data  # Raw bytes

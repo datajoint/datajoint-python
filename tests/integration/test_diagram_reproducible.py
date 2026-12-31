@@ -132,7 +132,7 @@ class Pairing(dj.Manual):
 
 diagrams = {
     "schema": dj.Diagram(schema),
-    "neighborhood": dj.Diagram(Scan) + 1,
+    "neighborhood": dj.Diagram.expand(Scan, "down", max_steps=1),
     "collapsed": dj.Diagram(schema).collapse() + dj.Diagram(Segmentation),
 }
 rendered = {

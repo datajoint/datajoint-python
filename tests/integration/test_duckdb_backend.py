@@ -394,6 +394,27 @@ def test_unloaded_schema_blocks_delete(lab):
     assert len(Session()) == 0
 
 
+def test_delete_checks_the_foreign_keys_of_every_batch(lab, monkeypatch):
+    """A delete that would leave a row without its parent raises, whichever batch of keys holds the parent."""
+    from datajoint import delete, foreign_key_catalog
+    from datajoint.expand import Keys
+
+    Subject, Session, *_ = lab
+    monkeypatch.setattr(delete, "KEY_BATCH_SIZE", 2)
+    Subject.insert([dict(subject_id=i, species="mouse") for i in range(5)])
+    Session.insert1(dict(subject_id=4, session=1))
+    name = Subject.full_table_name
+    lists = delete.KeyLists(Subject.connection)
+    keys = lists.materialize(name, ["subject_id"], True)
+    assert isinstance(keys, Keys)
+    with pytest.raises(IntegrityError, match="Cannot delete or update a parent row"):
+        lists.delete(name, keys)
+    assert len(Subject()) == 5  # checked before the first batch is deleted
+    assert len(list(foreign_key_catalog.referring_rows(Subject.connection, name))) == 2
+    Subject.delete(prompt=False)
+    assert len(Subject()) == len(Session()) == 0
+
+
 # ---------------------------------------------------------------------------
 # Object storage
 # ---------------------------------------------------------------------------

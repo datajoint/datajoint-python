@@ -715,9 +715,24 @@ class Connection:
         logger.debug("Transaction cancelled. Rolling back ...")
 
     def commit_transaction(self) -> None:
-        """Commit all changes and close the transaction."""
-        self.query(self.adapter.commit_sql())
+        """
+        Commit all changes and close the transaction.
+
+        Raises
+        ------
+        DataJointError
+            If the database rolled the transaction back instead. PostgreSQL and
+            DuckDB do this, without an error, when an earlier statement of the transaction
+            failed, even if the caller caught that error.
+        """
+        cursor = self.query(self.adapter.commit_sql())
         self._in_transaction = False
+        if getattr(cursor, "statusmessage", None) == "ROLLBACK":
+            raise errors.DataJointError(
+                "The transaction was not committed: an earlier statement in it failed, so the database rolled back "
+                "all of its changes. On PostgreSQL and DuckDB, a transaction cannot continue after a failed statement, "
+                "even if the error was caught."
+            )
         logger.debug("Transaction committed and closed.")
 
     # -------- context manager for transactions

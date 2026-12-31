@@ -42,7 +42,7 @@ from .base import (
     JsonType,
     parse_json_type,
 )
-from .postgres import PostgreSQLAdapter
+from .postgres import _DATE_OR_TIME, PostgreSQLAdapter
 
 #: Hidden table, in DuckDB's ``main`` schema, that records every foreign key of
 #: the database: one row per column pair.
@@ -235,6 +235,7 @@ class DuckDBCursor:
         self._position = 0
         self.rowcount = -1
         self.description: Any = None
+        self.statusmessage: str | None = None  # "ROLLBACK" after a COMMIT that did not commit, as in psycopg2
 
     def execute(self, query: str, args: Any = ()) -> None:
         duckdb = _import_duckdb()
@@ -254,8 +255,22 @@ class DuckDBCursor:
             raise errors.DataJointError(
                 "The in-memory backend keeps one database per connection: ATTACH, DETACH, and USE are refused."
             )
+        self.statusmessage = None
+        if statement_type == duckdb.StatementType.TRANSACTION and sql.strip().upper().startswith("COMMIT"):
+            try:
+                con.execute("SELECT 1")
+            except duckdb.TransactionException:
+                # An earlier statement failed, so DuckDB would roll back on COMMIT without saying so
+                sql = "ROLLBACK"
+                self.statusmessage = "ROLLBACK"
         params = [_convert_parameter(v) for v in (args or ())]
-        result = con.execute(sql, params) if params else con.execute(sql)
+        try:
+            result = con.execute(sql, params) if params else con.execute(sql)
+        except duckdb.TransactionException as error:
+            # The servers accept a ROLLBACK when no transaction is open, and so does this backend
+            if sql.strip().upper() == "ROLLBACK" and "no transaction is active" in str(error):
+                return
+            raise
         self.description = result.description
         rows = result.fetchall() if result.description else []
         floats = [i for i, column in enumerate(self.description or ()) if column[1] == "FLOAT"]
@@ -460,12 +475,24 @@ class DuckDBAdapter(DatabaseAdapter):
         """Quote a string literal, doubling single quotes; a backslash is an ordinary character."""
         return "'" + value.replace("'", "''") + "'"
 
+    def exact_key_column(self, column: str, sql_type: str) -> str:
+        """
+        Read a key column so that its value compares equal when sent back.
+
+        A date or time column is read as text, as on PostgreSQL: DuckDB returns
+        ``'infinity'`` and ``'-infinity'`` as the largest and smallest Python date
+        or datetime, which are other values.
+        """
+        if _DATE_OR_TIME.match(sql_type):
+            return f"CAST({column} AS text)"
+        return super().exact_key_column(column, sql_type)
+
     split_full_table_name = PostgreSQLAdapter.split_full_table_name
     get_master_table_name = PostgreSQLAdapter.get_master_table_name
 
     def quote_comment(self, comment: str) -> str:
-        """DuckDB reads a backslash as an ordinary character, so the comment is quoted as a string."""
-        return self.quote_string(comment)
+        """DuckDB reads a backslash as an ordinary character, so the comment is quoted as a string, with ``%`` doubled."""
+        return self.quote_string(comment).replace("%", "%%")
 
     @property
     def parameter_placeholder(self) -> str:

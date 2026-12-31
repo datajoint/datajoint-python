@@ -499,7 +499,9 @@ def make_condition(
                     v = uuid.UUID(v)
                 except (AttributeError, TypeError, ValueError):
                     raise DataJointError(f"Badly formed UUID {v!r} in restriction by `{key}`.")
-            return f"{k}=X'{v.bytes.hex()}'"
+            if adapter.backend == "mysql":  # stored as binary(16)
+                return f"{k}=X'{v.bytes.hex()}'"
+            return f"{k}={literal(str(v))}"
         if isinstance(
             v,
             (
