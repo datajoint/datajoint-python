@@ -330,6 +330,8 @@ class TestPostgreSQLAdapter:
         assert adapter.quote_string("test") == "'test'"
         # PostgreSQL doubles single quotes for escaping
         assert adapter.quote_string("It's a test") == "'It''s a test'"
+        # A backslash is written so that it reads the same under every setting
+        assert adapter.quote_string("a\\b'c") == "E'a\\\\b''c'"
 
     def test_core_type_to_sql_simple(self, adapter):
         """Test core type mapping for simple types."""
