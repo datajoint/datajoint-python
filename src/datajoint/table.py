@@ -1775,7 +1775,15 @@ class Table(QueryExpression):
             # refuses to drop it, the table still needs its lineage.
             from .lineage import delete_table_lineages
 
-            delete_table_lineages(self.connection, self.database, self.table_name)
+            try:
+                delete_table_lineages(self.connection, self.database, self.table_name)
+            except AccessError as error:
+                if self.connection.in_transaction:
+                    raise  # PostgreSQL then rolls back the drop too
+                logger.warning(
+                    f"Dropped table {self.full_table_name}, but its lineage entries remain. {error}. Before declaring "
+                    "a table of the same name, run schema.rebuild_lineage() as a user who can change them."
+                )
 
             # For PostgreSQL, clean up enum types after dropping the table. An enum
             # type is named by its values and shared by every column in the schema
