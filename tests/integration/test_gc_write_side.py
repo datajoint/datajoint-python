@@ -439,11 +439,14 @@ def test_copy_of_claimed_unit_raises_and_rolls_back(schemas, backend):
     assert len(GcwObjectTwin()) == 0
     assert _labels(conn, source.database) == {path: True}
 
-    # Inside a caller's transaction, the raise leaves the rollback to the caller
-    with pytest.raises(DataJointError, match="interrupted"):
-        with conn.transaction:
+    # Inside a caller's transaction, the copy alone is undone: the caller may handle the error and commit
+    with conn.transaction:
+        GcwBlob.insert1(dict(rid=1, payload=np.arange(3)))
+        with pytest.raises(DataJointError, match="interrupted"):
             GcwObjectTwin.insert(GcwObject)
+        GcwBlob.insert1(dict(rid=2, payload=np.arange(3)))
     assert len(GcwObjectTwin()) == 0
+    assert len(GcwBlob()) == 2
 
 
 def test_copy_from_outer_join_on_postgresql(schemas, backend):

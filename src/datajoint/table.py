@@ -1199,8 +1199,8 @@ class Table(QueryExpression):
 
         - PostgreSQL: the copy returns the copied values, and each unit they
           reference has its label cleared and is checked to exist, as for an
-          ``<object>`` value given as metadata. Any failure raises, and a copy
-          made outside a transaction is rolled back.
+          ``<object>`` value given as metadata. Any failure raises and undoes
+          the copy, also inside a transaction that the caller goes on to commit.
         - MySQL: InnoDB holds shared locks on the source rows until the copy's
           transaction ends, at ``REPEATABLE READ`` or ``SERIALIZABLE``. The copy
           raises at ``READ COMMITTED`` or ``READ UNCOMMITTED``, where it takes
@@ -1245,6 +1245,8 @@ class Table(QueryExpression):
         own_transaction = not connection.in_transaction
         if own_transaction:
             connection.start_transaction()
+        else:
+            connection.query("SAVEPOINT dj_copy_references")
         try:
             copied = connection.query(f"{query} RETURNING {returning}").fetchall()
             units = set()
@@ -1258,9 +1260,13 @@ class Table(QueryExpression):
         except BaseException:
             if own_transaction:
                 connection.cancel_transaction()
+            elif connection.is_connected:
+                connection.query("ROLLBACK TO SAVEPOINT dj_copy_references")
             raise
         if own_transaction:
             connection.commit_transaction()
+        else:
+            connection.query("RELEASE SAVEPOINT dj_copy_references")
 
     def _mysql_transaction_isolation(self) -> str:
         """

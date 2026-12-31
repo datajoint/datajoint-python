@@ -76,7 +76,7 @@ def _share_files(target, source):
     """
     Copy rows with their references on the server, so that both tables use the same files.
 
-    Earlier versions did this for ``insert(query_expression)``, which now raises: such rows exist.
+    Earlier versions did this for ``insert(query_expression)``, which now raises between schemas: such rows exist.
     """
     target, source = target(), source if isinstance(source, dj.expression.QueryExpression) else source()
     fields = target.heading.names
