@@ -197,6 +197,8 @@ def ensure_gc_mark_table(connection, database: str) -> None:
         The schema name.
     """
     adapter = connection.adapter
+    if not adapter.connects_to_server:
+        return  # an in-memory database has no labels: see clear_label
     columns = [
         adapter.format_column_definition("path_hash", "CHAR(32)", comment="MD5 of path"),
         adapter.format_column_definition("path", "TEXT", comment="hash file or object root"),
@@ -396,6 +398,9 @@ def clear_label(connection, database: str, path: str, *, refuse_claimed: bool) -
     4. Deletes the label.
     5. Releases the lock.
 
+    An in-memory database has no labels, and this does nothing: garbage
+    collection does not run on one, and no other process can see it.
+
     Parameters
     ----------
     connection : Connection
@@ -415,6 +420,8 @@ def clear_label(connection, database: str, path: str, *, refuse_claimed: bool) -
         If the lock cannot be taken, the session fails, or the unit is claimed
         and ``refuse_claimed`` is set.
     """
+    if not connection.adapter.connects_to_server:
+        return
     digest = path_hash(path)
     try:
         session = connection._gc_session()

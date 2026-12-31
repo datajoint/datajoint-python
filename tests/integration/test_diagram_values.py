@@ -336,6 +336,7 @@ def test_all_rows_propagate_down_along_required_foreign_keys(k):
     assert up.counts()[Subject.full_table_name] == 3  # not subject 4, which has no sessions
 
 
+@pytest.mark.requires_server(reason="the test opens a second session on the same database")
 def test_bounded_expansion_loads_only_the_schemas_its_steps_reach(connection_by_backend, db_creds_by_backend):
     """dj.Diagram.expand(..., max_steps=n) loads the schemas within n foreign keys; without it, all reachable ones."""
     backend = db_creds_by_backend["backend"]

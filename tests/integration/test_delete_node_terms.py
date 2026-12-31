@@ -26,12 +26,11 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
     backend = db_creds_by_backend["backend"]
     test_id = str(int(time.time() * 1000))[-8:]
     schema_name = f"djtest_dterm_{backend}_{test_id}"[:64]
-    quoted = connection_by_backend.adapter.quote_identifier(schema_name)
-    connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
+    connection_by_backend.query(connection_by_backend.adapter.drop_schema_sql(schema_name))
     schema = dj.Schema(schema_name, connection=connection_by_backend)
     yield schema
     if connection_by_backend.is_connected:
-        connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
+        connection_by_backend.query(connection_by_backend.adapter.drop_schema_sql(schema_name))
 
 
 def _keys(table):
@@ -353,6 +352,7 @@ def test_split_check_over_an_anti_restriction(schema_by_backend, caplog):
     assert len(Session.Trial()) == 3
 
 
+@pytest.mark.requires_server(reason="the test adds a foreign key to a declared table")
 @pytest.mark.parametrize("column", ["other_session", "zz_session"])
 def test_part_declared_before_2_4_with_a_second_reference_to_its_master(schema_by_backend, column):
     """

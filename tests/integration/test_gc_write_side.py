@@ -19,6 +19,8 @@ from datajoint import gc_lock
 from datajoint.hash_registry import get_store_backend
 from datajoint.errors import DataJointError
 
+pytestmark = pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
+
 
 class GcwBlob(dj.Entry):
     definition = """

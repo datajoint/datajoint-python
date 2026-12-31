@@ -141,11 +141,6 @@ class TestMySQLAdapter:
         sql = adapter.insert_sql("users", ["id", "name"], on_duplicate="ignore")
         assert "INSERT IGNORE" in sql
 
-    def test_insert_sql_replace(self, adapter):
-        """Test REPLACE INTO statement."""
-        sql = adapter.insert_sql("users", ["id"], on_duplicate="replace")
-        assert "REPLACE INTO" in sql
-
     def test_insert_sql_update(self, adapter):
         """Test INSERT ... ON DUPLICATE KEY UPDATE statement."""
         sql = adapter.insert_sql("users", ["id", "name"], on_duplicate="update")

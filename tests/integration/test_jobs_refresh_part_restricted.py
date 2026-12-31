@@ -251,11 +251,12 @@ def test_refresh_master_with_two_parts(one_master):
 def _negated_subqueries(sql):
     """The text of every ``NOT IN (...)`` or ``NOT EXISTS (...)`` subquery in ``sql``.
 
-    Both forms are matched: #1663 (v2.4) negates with ``NOT EXISTS``.
+    Both forms are matched: #1663 (v2.4) negates with ``NOT EXISTS``. DuckDB negates with
+    ``NOT COALESCE(... IN (...), FALSE)``.
     """
     found = []
     lowered = sql.lower()
-    for match in re.finditer(r"\bnot\s+(?:in|exists)\s*\(", lowered):
+    for match in re.finditer(r"\bnot\s+(?:in|exists|coalesce)\s*\(", lowered):
         start = end = match.end()
         depth = 1
         while depth and end < len(sql):

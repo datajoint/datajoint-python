@@ -35,7 +35,10 @@ from .test_gc_two_phase import (  # noqa: F401, F811 - fixtures are used by name
     settle,
 )
 
-pytestmark = pytest.mark.filterwarnings("ignore:grace_seconds=0")
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:grace_seconds=0"),
+    pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database"),
+]
 
 
 def test_purge_of_another_store_keeps_a_claimed_label_it_has_no_files_for(schemas, settle):

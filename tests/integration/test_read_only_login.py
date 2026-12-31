@@ -12,6 +12,8 @@ import pytest
 
 import datajoint as dj
 
+pytestmark = pytest.mark.requires_server(reason="an in-memory database has no logins or privileges")
+
 READER = "djreadonly"
 TABLES = ("Rig", "Subject", "Session", "Pairing", "Analysis")
 

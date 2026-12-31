@@ -23,7 +23,10 @@ from datajoint import gc, gc_lock
 from datajoint.errors import DataJointError
 from datajoint.hash_registry import get_store_backend
 
-pytestmark = pytest.mark.filterwarnings("ignore:grace_seconds=0")
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:grace_seconds=0"),
+    pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database"),
+]
 
 
 class Gc2Blob(dj.Entry):

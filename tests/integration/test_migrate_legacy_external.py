@@ -662,7 +662,7 @@ def test_copy_table_data_from_a_copy(schema014, copy014, raw_store):
 
 
 def _014_files(legacy_store, db):
-    return {str(path.relative_to(legacy_store)) for path in (legacy_store / db).rglob("*") if path.is_file()}
+    return {path.relative_to(legacy_store).as_posix() for path in (legacy_store / db).rglob("*") if path.is_file()}
 
 
 def test_gc_root_level_layout_skips_schema_with_tracking_tables(schema014, legacy_store):
@@ -736,6 +736,7 @@ def test_gc_root_level_layout_keeps_files_a_copy_references(schema014, copy014, 
     assert Path((recording & {"recording_id": 1}).fetch1("report")).read_bytes() == REPORT
 
 
+@pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
 def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backend, prefix, legacy_store):
     """
     A copy's migrated values point under the original's name. Collecting the
@@ -825,6 +826,7 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
         original.drop(prompt=False)
 
 
+@pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
 def test_gc_root_level_layout_normalizes_filepath_references(connection_by_backend, backend, prefix, legacy_store):
     """<filepath@> values stored with ./ or // still count as references to the files they read."""
     dj.config.stores["legacy"]["schema_prefix"] = ""
