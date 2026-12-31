@@ -999,26 +999,28 @@ class Table(QueryExpression):
         """
         return _staged_insert1(self._plain())
 
-    def _refuse_shared_files(self, fields: list[str]) -> None:
+    def _refuse_shared_files(self, rows: QueryExpression, fields: list[str]) -> None:
         """
-        Refuse an insert from a query that fills attributes kept in object storage.
+        Refuse an insert from a query on other schemas that fills attributes kept in object storage.
 
-        The server would copy the stored references, not the files. The new rows
-        would then depend on files that belong to the source rows, and that garbage
-        collection may delete with them.
+        The server copies the stored references, not the files. Garbage collection
+        of a schema reads the references in that schema, so rows of one schema can
+        share a file, but a file used from another schema could be deleted.
 
         Raises
         ------
         DataJointError
-            If any of the fields is hash-addressed or schema-addressed in this table.
+            If any of the fields is hash-addressed or schema-addressed in this
+            table, and the query selects from a table of another schema.
         """
-        stored = {*self.heading.hash_objects, *self.heading.schema_objects}
-        shared = [name for name in fields if name in stored]
-        if shared:
+        shared = self._store_backed_fields(fields)
+        others = sorted(rows._source_schemas() - {self.database}) if shared else []
+        if others:
             raise DataJointError(
-                f"Cannot insert into {self.full_table_name} from a query: the values of "
+                f"Cannot insert into {self.full_table_name} from a query on another schema "
+                f"({', '.join(f'`{name}`' for name in others)}): the values of "
                 f"{', '.join(f'`{name}`' for name in shared)} are files in object storage, and the new rows would "
-                "share the files of the source rows. Fetch the rows and insert them instead, so that they get files "
+                "share the files of that schema. Fetch the rows and insert them instead, so that they get files "
                 "of their own. First load the values that are fetched as references, "
                 "such as `.load()` for <npy@> and `.read()` or `.download()` for <object@>."
             )
@@ -1043,8 +1045,9 @@ class Table(QueryExpression):
             sequence, or a query expression with the same heading as self, or
             (b) a pathlib.Path object specifying a path relative to the current
             directory with a CSV file, the contents of which will be inserted.
-            A query expression is inserted on the server and cannot fill an attribute
-            that keeps its values in object storage, such as ``<blob@>`` or ``<npy@>``.
+            A query expression is inserted on the server. If it selects from another
+            schema, it cannot fill an attribute that keeps its values in object
+            storage, such as ``<blob@>`` or ``<npy@>``.
         replace : bool, optional
             If True, replaces the existing tuple.
         skip_duplicates : bool, optional
@@ -1130,7 +1133,7 @@ class Table(QueryExpression):
                         f"Attribute {extra} not found. To ignore extra attributes in insert, " "set ignore_extra_fields=True."
                     )
             fields = list(name for name in rows.heading if name in self.heading)
-            self._refuse_shared_files(fields)
+            self._refuse_shared_files(rows, fields)
             # Carry provenance across rather than leaving the copies NULL. A row
             # copied from another table did not originate here, so the source's
             # record is the true one; re-stamping it with this moment would claim
@@ -1154,8 +1157,12 @@ class Table(QueryExpression):
 
             command = "REPLACE" if replace else "INSERT"
             query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {rows.make_sql(fields)}{duplicate}"
+            store_fields = self._store_backed_fields(fields)
             try:
-                self.connection.query(query)
+                if store_fields:
+                    self._copy_store_references(query, store_fields)
+                else:
+                    self.connection.query(query)
             except IntegrityError as err:
                 raise self._explain_missing_singleton_row(err)
             return
@@ -1172,6 +1179,112 @@ class Table(QueryExpression):
 
         # Single batch insert (original behavior)
         self._insert_rows(rows, replace, skip_duplicates, ignore_extra_fields)
+
+    def _store_backed_fields(self, fields):
+        """The fields among ``fields`` whose values reference hash-addressed or schema-addressed store units."""
+        attributes = self.heading._attributes or self.heading.attributes
+        return [
+            name
+            for name in fields
+            if (attr := attributes.get(name)) is not None and attr.codec and (attr.is_hash_object or attr.is_schema_object)
+        ]
+
+    def _copy_store_references(self, query, store_fields):
+        """
+        Run an ``INSERT ... SELECT`` that copies store references, keeping them safe from garbage collection.
+
+        The copy references store units on the server, from rows that exist when
+        it runs. Garbage collection may have labeled those units, and a source
+        row may be deleted before the copy commits.
+
+        - PostgreSQL: the copy returns the copied values, and each unit they
+          reference has its label cleared and is checked to exist, as for an
+          ``<object>`` value given as metadata. Any failure raises, and a copy
+          made outside a transaction is rolled back.
+        - MySQL: InnoDB holds shared locks on the source rows until the copy's
+          transaction ends, at ``REPEATABLE READ`` or ``SERIALIZABLE``. The copy
+          raises at ``READ COMMITTED`` or ``READ UNCOMMITTED``, where it takes
+          no such locks.
+        """
+        from .gc_lock import check_unit
+
+        connection = self.connection
+        if self.adapter.backend == "mysql":
+            own_transaction = not connection.in_transaction
+            if own_transaction:
+                level = str(connection.query("SELECT @@transaction_isolation").fetchone()[0])
+            else:
+                level = self._mysql_transaction_isolation()
+            if level.upper().replace(" ", "-") in ("READ-COMMITTED", "READ-UNCOMMITTED"):
+                raise DataJointError(
+                    f"Copying store-backed attributes ({', '.join(store_fields)}) with insert(query_expression) "
+                    f"requires the REPEATABLE READ or SERIALIZABLE isolation level; the transaction uses {level}. "
+                    "At lower levels the copied files are not protected from garbage collection."
+                )
+            if own_transaction:
+                # Run the copy in a transaction at the level just checked: a
+                # pending SET TRANSACTION (next transaction only, invisible to
+                # @@transaction_isolation) would otherwise apply to it.
+                sql_level = level.upper().replace("-", " ")
+                if sql_level not in ("REPEATABLE READ", "SERIALIZABLE"):
+                    raise DataJointError(f"Unexpected transaction isolation level {level!r}.")
+                connection.query(f"SET TRANSACTION ISOLATION LEVEL {sql_level}")
+                connection.start_transaction()
+            try:
+                connection.query(query)
+            except BaseException:
+                if own_transaction:
+                    connection.cancel_transaction()
+                raise
+            if own_transaction:
+                connection.commit_transaction()
+            return
+
+        attributes = self.heading._attributes or self.heading.attributes
+        returning = ", ".join(self.adapter.quote_identifier(f) for f in store_fields)
+        own_transaction = not connection.in_transaction
+        if own_transaction:
+            connection.start_transaction()
+        try:
+            copied = connection.query(f"{query} RETURNING {returning}").fetchall()
+            units = set()
+            for row in copied:
+                for name, value in zip(store_fields, row):
+                    for path, store in attributes[name].codec.referenced_paths(value):
+                        units.add((path, store))
+            config = connection._config
+            for path, store in sorted(units, key=lambda unit: (unit[0], unit[1] or "")):
+                check_unit(connection, path, store, config)
+        except BaseException:
+            if own_transaction:
+                connection.cancel_transaction()
+            raise
+        if own_transaction:
+            connection.commit_transaction()
+
+    def _mysql_transaction_isolation(self) -> str:
+        """
+        The isolation level of the MySQL transaction in progress.
+
+        Read from the server's record of the current transaction
+        (``performance_schema.events_transactions_current``; InnoDB's own
+        ``INNODB_TRX`` is refreshed only every 0.1 s, so it can describe an
+        earlier transaction). ``@@transaction_isolation``, the session's level,
+        is the fallback when that record cannot be read; it misses a level set
+        with ``SET TRANSACTION`` for this transaction only.
+        """
+        connection = self.connection
+        try:
+            row = connection.query(
+                "SELECT ISOLATION_LEVEL FROM performance_schema.events_transactions_current "
+                "WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'"
+            ).fetchone()
+        except DataJointError as err:
+            logger.debug(f"Could not read the transaction's isolation level: {err}")
+            row = None
+        if row is not None and row[0]:
+            return str(row[0])
+        return str(connection.query("SELECT @@transaction_isolation").fetchone()[0])
 
     def _insert_rows(self, rows, replace, skip_duplicates, ignore_extra_fields):
         """
