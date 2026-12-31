@@ -635,6 +635,48 @@ class Diagram:  # noqa: C901
         """The tables in the diagram, its nodes, as full table names in topological order."""
         return tuple(self._order())
 
+    def is_closed(self, direction: str) -> bool:
+        """
+        Whether the diagram is closed downward or upward.
+
+        A diagram closed downward holds, with each row, the rows that reference it,
+        so deleting its rows leaves no reference to a deleted row. ``delete()``
+        accepts only such diagrams. A diagram closed upward holds, with each row,
+        the rows it references, so every foreign key resolves within the diagram.
+
+        The answer follows from how the diagram was built, and no rows are read.
+        False means that closure is not guaranteed: the rows may happen to be
+        closed. ``delete()`` can still refuse a diagram closed downward for
+        another reason, such as ``part_integrity="enforce"`` or ``verify``.
+
+        The answer assumes a schema that follows the declaration rules of 2.4. A part
+        declared before 2.4 can have a foreign key to another part of its master that
+        these rules refuse; an expansion with ``part_integrity="cascade"`` may then
+        leave out a row that this foreign key connects to another master row.
+
+        Parameters
+        ----------
+        direction : {"down", "up"}
+            As in ``Diagram.expand()``.
+
+        Returns
+        -------
+        bool
+            True if the diagram is closed in this direction.
+
+        Examples
+        --------
+        >>> (Session & key).cascade().is_closed("down")
+        True
+        >>> (Session & key).trace().is_closed("up")
+        True
+        >>> (Session & key).cascade().prune().is_closed("down")
+        False
+        """
+        if direction not in DIRECTIONS:
+            raise ValueError(f'direction must be "down" or "up", not {direction!r}')
+        return self._closed_down if direction == "down" else self._closed_up
+
     @property
     def _graph(self):
         """The connection's dependency graph, with every node of this diagram loaded."""
@@ -1124,7 +1166,7 @@ class Diagram:  # noqa: C901
 
     def _check_deletable(self) -> None:
         """Raise unless the diagram is closed downward."""
-        if self._closed_down:
+        if self.is_closed("down"):
             return
         raise DataJointError(
             f"This diagram cannot be deleted: it is not closed downward, because {self._down_reason}. "
