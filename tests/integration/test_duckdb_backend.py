@@ -454,9 +454,9 @@ def test_store_writes_without_garbage_collection(conn, safemode_off, tmp_path):
 
         Trace.insert([dict(trace_id=i, signal=[1, 2, 3]) for i in range(2)])
         Trace.insert1(dict(trace_id=2, signal=[1, 2, 3]))  # reuses the stored file
-        with pytest.raises(DataJointError, match="files in object storage"):
-            TraceCopy.insert(Trace)
-        TraceCopy.insert(Trace.to_dicts())
+        TraceCopy.insert(Trace & "trace_id > 0")  # copied within the schema
+        TraceCopy.insert((Trace & "trace_id = 0").to_dicts())
+        assert len(TraceCopy()) == 3
         assert (TraceCopy & "trace_id = 2").fetch1("signal") == [1, 2, 3]
         assert "~gc_mark" not in {row[0] for row in conn.query(conn.adapter.list_tables_sql("stored")).fetchall()}
         with pytest.raises(DataJointError, match="does not run on an in-memory database"):
