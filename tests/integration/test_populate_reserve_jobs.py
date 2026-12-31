@@ -75,7 +75,7 @@ def gated(schema_by_backend):
 
 def _statuses(jobs):
     """Map raw_id to job status."""
-    return {row["raw_id"]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row["raw_id"]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 @pytest.mark.parametrize("restricted", [False, True])
@@ -186,7 +186,7 @@ def test_max_calls_counts_only_jobs_to_do(gated):
     Raw.update1(dict(raw_id=0, v=-1.0))
     Raw.update1(dict(raw_id=1, v=-1.0))
     for raw_id in (0, 1):  # put the stale jobs first in the queue
-        Gated.jobs.update1(dict(raw_id=raw_id, priority=0))
+        Gated.jobs.update1(dict(raw_id=raw_id, _priority=0))
 
     result = Gated.populate(reserve_jobs=True, max_calls=2, refresh=False)
 

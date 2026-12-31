@@ -572,7 +572,9 @@ class _Schema:
         table exists.
 
         A table whose jobs table cannot be declared is reported with a warning
-        and skipped, so the others are still declared.
+        and skipped, so the others are still declared. A jobs table that does not
+        match (see ``Job.check_heading``) is reported too: drop it
+        first, or drop them all with ``for jobs in schema.jobs: jobs.drop()``.
 
         Returns
         -------
@@ -587,8 +589,11 @@ class _Schema:
         for table_name in self.list_tables():
             full_name = adapter.make_full_table_name(self.database, table_name)
             if _get_tier(full_name) in (Computed, Imported):
+                table = FreeTable(self.connection, full_name)
                 try:
-                    jobs = declare_jobs_table(FreeTable(self.connection, full_name))
+                    jobs = declare_jobs_table(table)
+                    if jobs is None:
+                        Job(table).check_heading()
                 except DataJointError as error:
                     logger.warning(f"The jobs table of {full_name} could not be declared: {error}")
                     continue

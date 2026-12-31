@@ -1037,10 +1037,11 @@ def prepare_declare(
             )
         elif re.match(r"^(unique\s+)?index\s*\(.*\)\s*(#.*)?$", line, re.I):  # index
             compile_index(re.sub(r"\s*#.*$", "", line), index_sql, adapter)
-        elif line.startswith("_"):
+        elif line.startswith("_") and not (table_name or "").startswith("~~"):
             # Policy, not grammar: the parser accepts the name so that
             # DataJoint can declare its own columns in the same notation. Only
-            # user lines reach here -- DataJoint's are added after the loop.
+            # user lines reach here -- DataJoint's are added after the loop, or
+            # belong to a jobs table (~~name).
             raise DataJointError(
                 f'Attribute name in line "{line}" starts with an underscore. '
                 "Names with a leading underscore are reserved for hidden attributes "

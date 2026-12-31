@@ -622,7 +622,8 @@ class Heading:
                 codec=None,
                 store=None,
                 attribute_expression=None,
-                is_hidden=attr["name"].startswith("_"),
+                # the attributes of a jobs table (~~name) start with an underscore and are visible
+                is_hidden=attr["name"].startswith("_") and not table_name.startswith("~~"),
                 original_type=None,  # May be set later for core type aliases
             )
 
