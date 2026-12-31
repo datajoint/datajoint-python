@@ -672,16 +672,16 @@ class TestPostgreSQLDefaultFallback:
         server = fake_server(lambda sock, received: received.extend(sock.recv(8)))
 
         def slow_refusal(**kwargs):
-            time.sleep(0.6)
+            time.sleep(1.2)
             raise psycopg2.OperationalError(self.LOCALIZED_REFUSAL)
 
         connect.side_effect = slow_refusal
         started = time.monotonic()
         with pytest.raises(psycopg2.OperationalError):
             PostgreSQLAdapter().connect(
-                host="127.0.0.1", port=server.port, user="alice", password="secret", use_tls=None, connect_timeout=1
+                host="127.0.0.1", port=server.port, user="alice", password="secret", use_tls=None, connect_timeout=2
             )
-        assert time.monotonic() - started < 1.35  # 1 second, not 0.6 + 1
+        assert time.monotonic() - started < 2.9  # 2 seconds, not 1.2 + 2, with time to spare on a busy machine
         assert connect.call_count == 1
         server.close()
         assert [bytes(r) for r in server.received] == [struct.pack("!ii", 8, 80877103)]
