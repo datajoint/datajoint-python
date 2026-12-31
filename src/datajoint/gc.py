@@ -48,8 +48,8 @@ Every managed path embeds its schema name, so a collector lists, labels and
 deletes only its own schemas' files, and reads references from the same schemas.
 Rows elsewhere do not normally point to these files. Where some do, name their
 schemas in ``reference_schemas``, or files that only they use are deleted: rows
-copied on the server (by ``insert(query_expression)`` before 2.4, or by
-``datajoint.migrate``), and ``<object>`` values given as metadata with a ``path``.
+copied on the server from another schema (by ``insert(query_expression)`` before
+2.4, by ``datajoint.migrate``, or by SQL written by hand), and ``<object>`` values given as metadata with a ``path``.
 References are matched to the collector's store by location, not by store name.
 
 Root-level layout (``schema_prefix=""``). Files migrated from DataJoint 0.14

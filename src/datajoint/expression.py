@@ -178,6 +178,16 @@ class QueryExpression:
     def primary_key(self):
         return self.heading.primary_key
 
+    def _source_schemas(self) -> set[str]:
+        """The schemas of the tables this query selects from. A table used only in a restriction does not count."""
+        schemas = set()
+        for src in self.support:
+            if isinstance(src, QueryExpression):
+                schemas |= src._source_schemas()
+            else:
+                schemas.add(self.connection.adapter.split_full_table_name(src)[0])
+        return schemas
+
     def _built_from_keyed_tables(self):
         """
         Whether every table this query is built from has a primary key.
