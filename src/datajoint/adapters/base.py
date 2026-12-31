@@ -77,6 +77,10 @@ JSON_BINARY_TYPES = frozenset(("binary", "varbinary", "bytea"))
 JSON_JSON_TYPES = frozenset(("json", "jsonb"))
 JSON_TIME_TYPES = frozenset(("date", "time", "timetz", "datetime", "timestamp", "timestamptz", "interval"))
 JSON_OTHER_TYPES = frozenset(("bit", "uuid"))
+
+# A single-precision float column, as the server reports its type
+_SINGLE_PRECISION = re.compile(r"\s*(float|float4|real)\s*(\([^)]*\))?(\s+unsigned)?\s*$", re.IGNORECASE)
+
 _JSON_TYPE_NAMES = (
     JSON_INTEGER_TYPES
     | JSON_FLOAT_TYPES
@@ -396,9 +400,10 @@ class DatabaseAdapter(ABC):
         Quote a table or column comment as a string literal for this backend.
 
         The comment is stored exactly as given: quotes and backslashes in it are
-        part of the comment and cannot end the literal. One exception: on MySQL
-        with NO_BACKSLASH_ESCAPES set, each backslash is stored doubled (see
-        ``MySQLAdapter.quote_comment``).
+        part of the comment and cannot end the literal. A percent sign is
+        doubled, because ``Connection.query`` always formats the statement with
+        its arguments. One exception: on MySQL with NO_BACKSLASH_ESCAPES set,
+        each backslash is stored doubled (see ``MySQLAdapter.quote_comment``).
 
         Parameters
         ----------
@@ -410,7 +415,7 @@ class DatabaseAdapter(ABC):
         str
             Quoted string literal.
         """
-        return self.quote_string(comment)
+        return self.quote_string(comment).replace("%", "%%")
 
     @abstractmethod
     def get_master_table_name(self, part_table: str) -> str | None:
@@ -1151,6 +1156,35 @@ class DatabaseAdapter(ABC):
         """
         ...
 
+    def load_nullable_columns_sql(self, schemas_list: str, like_pattern: str) -> str:
+        """
+        Generate query to load the nullable columns of all tables across schemas.
+
+        Used by the dependency graph to tell nullable foreign keys from required ones.
+
+        Parameters
+        ----------
+        schemas_list : str
+            Comma-separated, quoted schema names for an IN clause.
+        like_pattern : str
+            SQL LIKE pattern to exclude (e.g., "'~%%'" for internal tables).
+
+        Returns
+        -------
+        str
+            SQL query returning rows with columns:
+            - tab: fully qualified table name (quoted)
+            - column_name: nullable column name
+        """
+        q = self.quote_identifier("x")[0]
+        return (
+            f"SELECT concat('{q}', table_schema, '{q}.{q}', table_name, '{q}') as tab, column_name "
+            f"FROM information_schema.columns "
+            f"WHERE table_name NOT LIKE {like_pattern} "
+            f"AND table_schema in ({schemas_list}) "
+            f"AND is_nullable = 'YES'"
+        )
+
     @abstractmethod
     def load_foreign_keys_sql(self, schemas_list: str, like_pattern: str) -> str:
         """
@@ -1370,6 +1404,50 @@ class DatabaseAdapter(ABC):
             ROLLBACK SQL statement.
         """
         ...
+
+    # =========================================================================
+    # Key lists
+    # =========================================================================
+
+    def exact_key_column(self, column: str, sql_type: str) -> str:
+        """
+        The expression that reads a key column so that its value compares equal when sent back.
+
+        A delete reads keys into client memory and sends them back as query
+        parameters. A single-precision float is read as double precision: the
+        server prints it with the fewest digits of its own precision, which read
+        back as a double would not equal the stored value.
+
+        Parameters
+        ----------
+        column : str
+            The quoted column name.
+        sql_type : str
+            The column's database type.
+        """
+        if _SINGLE_PRECISION.match(sql_type):
+            return f"CAST({column} AS {self.double_precision_cast})"
+        return column
+
+    @property
+    def double_precision_cast(self) -> str:
+        """The type name that casts to a double-precision float."""
+        return "double precision"
+
+    def count_distinct_sql(self, table: str, columns: str, where: str) -> str:
+        """
+        Count the distinct values of ``columns`` among the rows of ``table`` that ``where`` selects.
+
+        Parameters
+        ----------
+        table : str
+            The full table name.
+        columns : str
+            Comma-separated, quoted column names.
+        where : str
+            A WHERE clause, or an empty string for all rows.
+        """
+        return f"SELECT COUNT(*) FROM (SELECT DISTINCT {columns} FROM {table}{where}) AS _distinct"
 
     # =========================================================================
     # Functions and Expressions
