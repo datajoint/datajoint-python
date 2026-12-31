@@ -700,7 +700,7 @@ def decode_attribute(attr, data, squeeze: bool = False, connection=None):
                 data = json.loads(data)
         elif final_dtype.lower() in ("longblob", "blob", "mediumblob", "tinyblob"):
             pass  # Blob data is already bytes
-        elif final_dtype.lower() == "binary(16)":
+        elif final_dtype.lower() == "binary(16)" and not isinstance(data, uuid_module.UUID):
             data = uuid_module.UUID(bytes=data)
 
         # Build decode key with config if connection is available. The
@@ -733,9 +733,10 @@ def decode_attribute(attr, data, squeeze: bool = False, connection=None):
         return data
 
     if attr.uuid:
-        import uuid as uuid_module
-
-        return uuid_module.UUID(bytes=data)
+        # MySQL returns the 16 bytes; a native uuid column returns text or the UUID itself
+        if isinstance(data, uuid_module.UUID):
+            return data
+        return uuid_module.UUID(data) if isinstance(data, str) else uuid_module.UUID(bytes=data)
 
     if attr.is_blob:
         return data  # Raw bytes

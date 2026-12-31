@@ -129,7 +129,7 @@ def test_complement_nullable_namesake(tables):
 def test_null_in_operand(tables):
     """The operand's NULL tag must not empty the anti-restriction (NOT IN returned no rows)."""
     _, Subject, Session, _, _ = tables
-    B = dj.U("tag") & (Session & "subject_id < 4")  # every tag, and NULL
+    B = (Session & "subject_id < 4").proj("tag", id="subject_id")  # every tag, and NULL
     assert None in B.fetch("tag")
     check_complement(Subject, B, ["tag"])
     assert len(Subject - B) > 0
@@ -281,7 +281,7 @@ def test_complement_left_join(tables):
     assert rows(E - red, keys) == expected
     assert len(E & red) + len(E - red) == len(E)
     # match on the left-joined, nullable `color` (no lineage, so without semantic check)
-    colors = dj.U("color") & Tag
+    colors = Tag.proj("color", name="tag")
     assert None in colors.fetch("color")
     q = E.restrict(dj.Not(colors), semantic_check=False)
     assert rows(q, keys) == rows(E & "color IS NULL", keys)

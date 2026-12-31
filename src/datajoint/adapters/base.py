@@ -39,6 +39,10 @@ JSON_BINARY_TYPES = frozenset(("binary", "varbinary", "bytea"))
 JSON_JSON_TYPES = frozenset(("json", "jsonb"))
 JSON_TIME_TYPES = frozenset(("date", "time", "timetz", "datetime", "timestamp", "timestamptz", "interval"))
 JSON_OTHER_TYPES = frozenset(("bit", "uuid"))
+
+# A single-precision float column, as the server reports its type
+_SINGLE_PRECISION = re.compile(r"\s*(float|float4|real)\s*(\([^)]*\))?(\s+unsigned)?\s*$", re.IGNORECASE)
+
 _JSON_TYPE_NAMES = (
     JSON_INTEGER_TYPES
     | JSON_FLOAT_TYPES
@@ -358,9 +362,10 @@ class DatabaseAdapter(ABC):
         Quote a table or column comment as a string literal for this backend.
 
         The comment is stored exactly as given: quotes and backslashes in it are
-        part of the comment and cannot end the literal. One exception: on MySQL
-        with NO_BACKSLASH_ESCAPES set, each backslash is stored doubled (see
-        ``MySQLAdapter.quote_comment``).
+        part of the comment and cannot end the literal. A percent sign is
+        doubled, because ``Connection.query`` always formats the statement with
+        its arguments. One exception: on MySQL with NO_BACKSLASH_ESCAPES set,
+        each backslash is stored doubled (see ``MySQLAdapter.quote_comment``).
 
         Parameters
         ----------
@@ -372,7 +377,7 @@ class DatabaseAdapter(ABC):
         str
             Quoted string literal.
         """
-        return self.quote_string(comment)
+        return self.quote_string(comment).replace("%", "%%")
 
     @abstractmethod
     def get_master_table_name(self, part_table: str) -> str | None:
@@ -923,18 +928,44 @@ class DatabaseAdapter(ABC):
         if index_name is None:
             # Extract table name from full_table_name for index naming
             _, table_part = self.split_full_table_name(full_table_name)
-            col_part = "_".join(columns)[:30]  # Truncate for long column lists
             if any(col.startswith("(") for col in columns):
                 # Expressions are not valid in an identifier: keep the word
                 # characters and add a hash so distinct expressions get distinct names.
                 # Cut before adding the hash, so it survives the 63-character limit.
                 digest = hashlib.md5("_".join(columns).encode()).hexdigest()[:8]
-                col_part = re.sub(r"\W+", "_", col_part).strip("_")
+                col_part = re.sub(r"\W+", "_", "_".join(columns)[:30]).strip("_")
                 index_name = f"idx_{table_part}_{col_part}"[:54] + "_" + digest
             else:
-                index_name = f"idx_{table_part}_{col_part}"[:63]
+                index_name = self._column_index_name(table_part, columns)
         unique_clause = "UNIQUE " if unique else ""
         return f"CREATE {unique_clause}INDEX {self.quote_identifier(index_name)} ON {full_table_name} ({quoted_cols})"
+
+    @staticmethod
+    def _column_index_name(table_name: str, columns: list[str]) -> str:
+        """
+        Name an index on plain columns.
+
+        The name is ``idx_<table>_<columns>`` when it fits in 63 characters,
+        PostgreSQL's limit. A longer name is cut to 54 characters and ends in
+        ``_`` and a hash of the table name and the full column list. Cutting
+        alone gave two indexes the same name when their column lists differed
+        only after the cut (#1825).
+
+        Names used to keep only the first 30 characters of the column list,
+        which also made such pairs collide. Names with at most 30 characters
+        of columns that fit in 63 are as before.
+
+        The name is not guaranteed unique within the schema. Joining names
+        with ``_`` can make different indexes read the same: ``(a, b_c)`` and
+        ``(a_b, c)`` on one table, or ``c`` on table ``a_b`` and ``(b, c)`` on
+        table ``a``. Such a pair still fails on PostgreSQL. Names that fit are
+        left without a hash so that existing names do not change.
+        """
+        index_name = f"idx_{table_name}_{'_'.join(columns)}"
+        if len(index_name) <= 63:
+            return index_name
+        digest = hashlib.md5(f"{table_name}.{','.join(columns)}".encode()).hexdigest()[:8]
+        return index_name[:54] + "_" + digest
 
     # =========================================================================
     # Introspection
@@ -1086,6 +1117,35 @@ class DatabaseAdapter(ABC):
             - column_name: primary key column name
         """
         ...
+
+    def load_nullable_columns_sql(self, schemas_list: str, like_pattern: str) -> str:
+        """
+        Generate query to load the nullable columns of all tables across schemas.
+
+        Used by the dependency graph to tell nullable foreign keys from required ones.
+
+        Parameters
+        ----------
+        schemas_list : str
+            Comma-separated, quoted schema names for an IN clause.
+        like_pattern : str
+            SQL LIKE pattern to exclude (e.g., "'~%%'" for internal tables).
+
+        Returns
+        -------
+        str
+            SQL query returning rows with columns:
+            - tab: fully qualified table name (quoted)
+            - column_name: nullable column name
+        """
+        q = self.quote_identifier("x")[0]
+        return (
+            f"SELECT concat('{q}', table_schema, '{q}.{q}', table_name, '{q}') as tab, column_name "
+            f"FROM information_schema.columns "
+            f"WHERE table_name NOT LIKE {like_pattern} "
+            f"AND table_schema in ({schemas_list}) "
+            f"AND is_nullable = 'YES'"
+        )
 
     @abstractmethod
     def load_foreign_keys_sql(self, schemas_list: str, like_pattern: str) -> str:
@@ -1306,6 +1366,50 @@ class DatabaseAdapter(ABC):
             ROLLBACK SQL statement.
         """
         ...
+
+    # =========================================================================
+    # Key lists
+    # =========================================================================
+
+    def exact_key_column(self, column: str, sql_type: str) -> str:
+        """
+        The expression that reads a key column so that its value compares equal when sent back.
+
+        A delete reads keys into client memory and sends them back as query
+        parameters. A single-precision float is read as double precision: the
+        server prints it with the fewest digits of its own precision, which read
+        back as a double would not equal the stored value.
+
+        Parameters
+        ----------
+        column : str
+            The quoted column name.
+        sql_type : str
+            The column's database type.
+        """
+        if _SINGLE_PRECISION.match(sql_type):
+            return f"CAST({column} AS {self.double_precision_cast})"
+        return column
+
+    @property
+    def double_precision_cast(self) -> str:
+        """The type name that casts to a double-precision float."""
+        return "double precision"
+
+    def count_distinct_sql(self, table: str, columns: str, where: str) -> str:
+        """
+        Count the distinct values of ``columns`` among the rows of ``table`` that ``where`` selects.
+
+        Parameters
+        ----------
+        table : str
+            The full table name.
+        columns : str
+            Comma-separated, quoted column names.
+        where : str
+            A WHERE clause, or an empty string for all rows.
+        """
+        return f"SELECT COUNT(*) FROM (SELECT DISTINCT {columns} FROM {table}{where}) AS _distinct"
 
     # =========================================================================
     # Functions and Expressions
