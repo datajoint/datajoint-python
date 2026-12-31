@@ -4,9 +4,7 @@ Schema-addressed storage base class.
 
 from __future__ import annotations
 
-import warnings
-
-from ..codecs import Codec
+from ..codecs import Codec, _require_config
 from ..errors import DataJointError
 
 
@@ -31,22 +29,12 @@ class SchemaCodec(Codec, register=False):
         - ``_build_path()``: Construct storage path from context
         - ``_get_backend()``: Get storage backend by name
 
-    ``_build_path`` and ``_get_backend`` take a ``config`` and fall back to the
-    global ``dj.config`` without one. Always pass the calling connection's
-    config: in a process holding connections for several users, the global one
-    belongs to none of them, and the fallback resolves a different store
-    silently rather than raising.
-
-    Since 2.3.4 that config arrives in an explicit ``context`` argument rather
-    than hidden among the primary key values. **Declare ``context=None`` in
-    ``encode`` and ``decode`` and pass it to the helpers**, as the example below
-    does.
-
-    The old underscore keys in ``key`` still work and are still populated, so a
-    codec written before 2.3.4 keeps running. They are removed in 2.4.
-    ``_extract_context`` warns when it falls back to them; ``_codec_config`` and
-    a direct ``key["_config"]`` do not, so the warning is a prompt rather than a
-    complete inventory of what still reads them.
+    ``_build_path`` and ``_get_backend`` require the ``config`` of the calling
+    connection and never use the global ``dj.config``, which can define
+    different stores. The config arrives in the ``context`` argument that
+    DataJoint passes to every codec. **Declare ``context=None`` in ``encode``
+    and ``decode`` and pass it to the helpers**, as the example below does.
+    ``key`` holds the primary key values only.
 
     Comparison with Hash-addressed:
         - **Schema-addressed** (this): Path from schema structure, no dedup
@@ -103,17 +91,14 @@ class SchemaCodec(Codec, register=False):
             raise DataJointError(f"<{self.name}> requires @ (store only)")
         return "json"
 
-    def _extract_context(self, key: dict | None, context: dict | None = None) -> tuple[str, str, str, dict]:
+    def _extract_context(self, key: dict | None, context: dict | None) -> tuple[str, str, str, dict]:
         """
         Extract schema, table, field, and primary key.
 
         Parameters
         ----------
         key : dict or None
-            Primary key values. Before 2.3.4 this also carried connection
-            context under ``_schema``, ``_table``, ``_field`` and ``_config``;
-            those keys are still populated and still read, with a
-            ``DeprecationWarning``, when ``context`` is not supplied.
+            Primary key values.
         context : dict or None
             Connection context with ``schema``, ``table``, ``field`` and
             ``config``. Pass the ``context`` argument your ``encode``/``decode``
@@ -124,22 +109,13 @@ class SchemaCodec(Codec, register=False):
         tuple[str, str, str, dict]
             ``(schema, table, field, primary_key)``
         """
-        key = dict(key) if key else {}
-        if context is None and any(k.startswith("_") for k in key):
-            warnings.warn(
-                "Reading connection context from the `key` dict is deprecated and will "
-                "be removed in DataJoint 2.4. Accept a `context` argument in encode()/decode() "
-                "and pass it to _extract_context(key, context). See "
-                "https://github.com/datajoint/datajoint-python/issues/1550",
-                DeprecationWarning,
-                stacklevel=2,
-            )
         context = context or {}
-        schema = context.get("schema", key.pop("_schema", "unknown"))
-        table = context.get("table", key.pop("_table", "unknown"))
-        field = context.get("field", key.pop("_field", "data"))
-        primary_key = {k: v for k, v in key.items() if not k.startswith("_")}
-        return schema, table, field, primary_key
+        return (
+            context.get("schema", "unknown"),
+            context.get("table", "unknown"),
+            context.get("field", "data"),
+            dict(key or {}),
+        )
 
     def _build_path(
         self,
@@ -149,7 +125,8 @@ class SchemaCodec(Codec, register=False):
         primary_key: dict,
         ext: str | None = None,
         store_name: str | None = None,
-        config=None,
+        *,
+        config,
     ) -> tuple[str, str]:
         """
         Build schema-addressed storage path.
@@ -173,22 +150,24 @@ class SchemaCodec(Codec, register=False):
             File extension (e.g., ".npy", ".zarr").
         store_name : str, optional
             Store name for retrieving partition configuration.
-        config : Config, optional
-            Config instance. If None, falls back to global settings.config.
+        config : Config
+            The calling connection's config, from ``_codec_config()``.
 
         Returns
         -------
         tuple[str, str]
             ``(path, token)`` where path is the storage path and token
             is a unique identifier.
+
+        Raises
+        ------
+        DataJointError
+            If ``config`` is None.
         """
         from ..storage import build_object_path
 
-        if config is None:
-            from ..settings import config
-
         # Get store configuration for partition_pattern and token_length
-        spec = config.get_store_spec(store_name)
+        spec = _require_config(config).get_store_spec(store_name)
         partition_pattern = spec.get("partition_pattern")
         token_length = spec.get("token_length", 8)
         schema_prefix = spec["schema_prefix"]  # always present: settings applies the default
@@ -204,22 +183,27 @@ class SchemaCodec(Codec, register=False):
             schema_prefix=schema_prefix,
         )
 
-    def _get_backend(self, store_name: str | None = None, config=None):
+    def _get_backend(self, store_name: str | None, config):
         """
         Get storage backend by name.
 
         Parameters
         ----------
-        store_name : str, optional
+        store_name : str or None
             Store name. If None, returns default store.
-        config : Config, optional
-            Config instance. If None, falls back to global settings.config.
+        config : Config
+            The calling connection's config, from ``_codec_config()``.
 
         Returns
         -------
         StorageBackend
             Storage backend instance.
+
+        Raises
+        ------
+        DataJointError
+            If ``config`` is None.
         """
         from ..hash_registry import get_store_backend
 
-        return get_store_backend(store_name, config=config)
+        return get_store_backend(store_name, config=_require_config(config))

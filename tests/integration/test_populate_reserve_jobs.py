@@ -44,7 +44,7 @@ def gated(schema_by_backend):
     """A table whose key_source is restricted by a condition on its parent."""
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -52,7 +52,7 @@ def gated(schema_by_backend):
         """
 
     @schema_by_backend
-    class Gated(dj.Computed):
+    class Gated(dj.Compute):
         definition = """
         -> Raw
         ---
@@ -61,9 +61,7 @@ def gated(schema_by_backend):
 
         made = []
 
-        @property
-        def key_source(self):
-            return Raw & "v >= 0"
+        key_scope = Raw & "v >= 0"
 
         def make(self, key):
             type(self).made.append(key["raw_id"])
@@ -75,7 +73,7 @@ def gated(schema_by_backend):
 
 def _statuses(jobs):
     """Map raw_id to job status."""
-    return {row["raw_id"]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row["raw_id"]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 @pytest.mark.parametrize("restricted", [False, True])
@@ -186,7 +184,7 @@ def test_max_calls_counts_only_jobs_to_do(gated):
     Raw.update1(dict(raw_id=0, v=-1.0))
     Raw.update1(dict(raw_id=1, v=-1.0))
     for raw_id in (0, 1):  # put the stale jobs first in the queue
-        Gated.jobs.update1(dict(raw_id=raw_id, priority=0))
+        Gated.jobs.update1(dict(raw_id=raw_id, _priority=0))
 
     result = Gated.populate(reserve_jobs=True, max_calls=2, refresh=False)
 

@@ -2,6 +2,7 @@ import copy
 import inspect
 import logging
 import re
+import warnings
 from itertools import count
 
 from .condition import (
@@ -12,6 +13,7 @@ from .condition import (
     assert_join_compatibility,
     extract_column_names,
     make_condition,
+    nonhomologous_namesakes,
     translate_attribute,
 )
 from .declare import CONSTANT_LITERALS, SINGLETON_ATTRIBUTE
@@ -175,6 +177,16 @@ class QueryExpression:
     @property
     def primary_key(self):
         return self.heading.primary_key
+
+    def _source_schemas(self) -> set[str]:
+        """The schemas of the tables this query selects from. A table used only in a restriction does not count."""
+        schemas = set()
+        for src in self.support:
+            if isinstance(src, QueryExpression):
+                schemas |= src._source_schemas()
+            else:
+                schemas.add(self.connection.adapter.split_full_table_name(src)[0])
+        return schemas
 
     def _built_from_keyed_tables(self):
         """
@@ -587,10 +599,10 @@ class QueryExpression:
         left : bool, optional
             If True, perform a left join (retain all rows from self). Default False.
         allow_nullable_pk : bool, optional
-            If True, bypass the left join constraint that requires self to determine other.
-            When bypassed, the result PK is the union of both operands' PKs, and PK
-            attributes from the right operand could be NULL.
-            Used internally by aggregation when exclude_nonmatching=False. Default False.
+            If True, allow a left join in which self does not determine other. SQL allows
+            such joins, but DataJoint refuses them by default, because the result can break
+            entity integrity: its primary key is the union of both operands' primary keys,
+            and the attributes from the right operand can be NULL. Default False.
 
         Returns
         -------
@@ -677,6 +689,10 @@ class QueryExpression:
         if both_hide:
             need_subquery1 = need_subquery1 or _restriction_mentions(self, both_hide)
             need_subquery2 = need_subquery2 or _restriction_mentions(other, both_hide)
+        # A table that both operands read, as in `T * T`, may be named only once in the
+        # FROM clause: other reads it in a subquery, unless self already does.
+        if not need_subquery1 and any(isinstance(src, str) and src in other.support for src in self.support):
+            need_subquery2 = True
         if need_subquery1:
             self = self.make_subquery()
         if need_subquery2:
@@ -751,7 +767,14 @@ class QueryExpression:
         return self.join(other, semantic_check=semantic_check, left=True)
 
     def __add__(self, other):
-        """union e.g. ``q1 + q2``."""
+        """
+        Union, e.g. ``q1 + q2``.
+
+        The operands must have the same primary key and no secondary attributes in
+        common. The primary key attributes should also have the same lineage in both
+        operands. If they do not, a ``FutureWarning`` names them and the result is
+        unchanged; a later release will raise an error.
+        """
         return Union.create(self, other)
 
     def proj(self, *attributes, **named_attributes):
@@ -970,12 +993,12 @@ class QueryExpression:
 
         A computation that uses an attribute of ``self`` outside the primary key must wrap
         it in ``ANY_VALUE(...)``, which states that it has one value per group. PostgreSQL
-        requires this; MySQL accepts it too.
+        and DuckDB require this; MySQL accepts it too.
 
         To order the result with ``dj.Top``, order by the name of a computed attribute,
         such as ``order_by="n DESC"``, which works on every backend. Its expression, such as
         ``order_by="count(session_idx) DESC"``, fails on MySQL and, when the result is also
-        restricted, on PostgreSQL.
+        restricted, on PostgreSQL and DuckDB.
 
         Examples
         --------
@@ -1825,6 +1848,9 @@ class Aggregation(QueryExpression):
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
         distinct = self._distinct
+        # DuckDB, like PostgreSQL, refuses a selected attribute that is neither grouped nor
+        # aggregated. The kept attributes of a keyed grouping operand are selected as
+        # ANY_VALUE, so the GROUP BY lists the grouping attributes alone on every backend.
         # Without grouping attributes (``dj.U().aggr(...)``), the whole input is one group.
         group_by = (
             " GROUP BY {}".format(", ".join(adapter.quote_identifier(col) for col in self._grouping_attributes))
@@ -1838,11 +1864,12 @@ class Aggregation(QueryExpression):
 
         # PostgreSQL doesn't allow column aliases in HAVING clause (SQL standard).
         # For PostgreSQL with restrictions, wrap aggregation in subquery and use WHERE.
+        # DuckDB takes the same form.
         # dj.Top uses the same wrapper when its ORDER BY names a kept attribute, so that it,
         # like the WHERE, refers to the selected ANY_VALUE: in the grouped query it would
         # name the ungrouped input column.
         top_outside = self._top is not None and self._orders_by_kept_attribute(selected)
-        if adapter.backend == "postgresql" and (self.restriction or top_outside):
+        if adapter.backend in ("postgresql", "duckdb") and (self.restriction or top_outside):
             # Generate the inner query without the restriction, which goes in the outer WHERE
             inner_sql = "SELECT {distinct}{fields} FROM {from_}{where}{group_by}".format(
                 distinct="DISTINCT " if distinct else "",
@@ -1856,8 +1883,8 @@ class Aggregation(QueryExpression):
             where = f" WHERE ({conditions})" if self.restriction else ""
             return f"SELECT * FROM ({inner_sql}) AS {subquery_alias}{where}{self.sorting_clauses()}"
         else:
-            # MySQL, or PostgreSQL with neither a restriction nor a dj.Top ordered by a kept
-            # attribute: use HAVING directly, which both accept without GROUP BY
+            # MySQL, or PostgreSQL and DuckDB with neither a restriction nor a dj.Top ordered
+            # by a kept attribute: use HAVING directly, which all accept without GROUP BY
             having = ([f"({conditions})"] if self.restriction else []) + nonempty
             return "SELECT {distinct}{fields} FROM {from_}{where}{group_by}{having}{sorting}".format(
                 distinct="DISTINCT " if distinct else "",
@@ -1901,6 +1928,19 @@ class Union(QueryExpression):
             raise DataJointError("The operands of a union must share the same primary key.")
         if set(arg1.heading.secondary_attributes) & set(arg2.heading.secondary_attributes):
             raise DataJointError("The operands of a union must not share any secondary attributes.")
+        unrelated = nonhomologous_namesakes(arg1, arg2)
+        if unrelated:
+            described = ", ".join(
+                f"`{name}` ({lineage1 or 'no lineage'} vs {lineage2 or 'no lineage'})"
+                for name, lineage1, lineage2 in unrelated
+            )
+            warnings.warn(
+                f"The union A + B matches attributes that do not share a lineage: {described}. "
+                f"It may merge unrelated entities. Reference the same parent table in both, "
+                f"or fetch A and B separately. A later release will raise an error.",
+                FutureWarning,
+                stacklevel=3,  # the caller of `+`: each __add__ calls this method directly
+            )
         result = cls()
         result._connection = arg1.connection
         result._heading = arg1.heading.join(arg2.heading)

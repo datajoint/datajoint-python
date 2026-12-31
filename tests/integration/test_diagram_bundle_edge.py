@@ -81,19 +81,19 @@ def test_bundle_edges_are_uniform(two_schemas):
     upstream, downstream = two_schemas
 
     @upstream
-    class Root(dj.Manual):
+    class Root(dj.Entry):
         definition = """
         root_id : int32
         """
 
     @upstream
-    class Tag(dj.Manual):
+    class Tag(dj.Entry):
         definition = """
         tag_id : int32
         """
 
     @downstream
-    class Mixed(dj.Manual):
+    class Mixed(dj.Entry):
         # The bundle upstream -> downstream deliberately contains one primary,
         # 1:1-eligible foreign key and one secondary (nullable) one, so an
         # order-sensitive implementation could pick either style.
@@ -104,7 +104,7 @@ def test_bundle_edges_are_uniform(two_schemas):
         """
 
     @downstream
-    class Leaf(dj.Manual):
+    class Leaf(dj.Entry):
         definition = """
         -> Mixed
         leaf_id : int32
@@ -134,13 +134,13 @@ def test_bundle_style_is_order_independent(two_schemas):
     upstream, downstream = two_schemas
 
     @upstream
-    class Root(dj.Manual):
+    class Root(dj.Entry):
         definition = """
         root_id : int32
         """
 
     @upstream
-    class Tag(dj.Manual):
+    class Tag(dj.Entry):
         definition = """
         tag_id : int32
         """
@@ -148,7 +148,7 @@ def test_bundle_style_is_order_independent(two_schemas):
     # Secondary reference declared on the table created *first* this time, so the
     # two foreign keys in the bundle are reached in the opposite order.
     @downstream
-    class SecondaryFirst(dj.Manual):
+    class SecondaryFirst(dj.Entry):
         definition = """
         -> Tag
         ---
@@ -156,7 +156,7 @@ def test_bundle_style_is_order_independent(two_schemas):
         """
 
     @downstream
-    class PrimaryLater(dj.Manual):
+    class PrimaryLater(dj.Entry):
         definition = """
         -> Root
         """
@@ -184,13 +184,13 @@ def test_one_collapsed_end_preserves_edge_style(two_schemas):
     upstream, downstream = two_schemas
 
     @upstream
-    class Root(dj.Manual):
+    class Root(dj.Entry):
         definition = """
         root_id : int32
         """
 
     @downstream
-    class Multi(dj.Manual):
+    class Multi(dj.Entry):
         # Adds its own key attribute -> multi-valued -> thin, which differs from the
         # uniform bundle weight, so a bundle rule leaking in here would show up.
         definition = """

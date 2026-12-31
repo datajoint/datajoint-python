@@ -19,6 +19,8 @@ from datajoint import gc_lock
 from datajoint.hash_registry import get_store_backend
 from datajoint.errors import DataJointError
 
+pytestmark = pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
+
 
 class GcwBlob(dj.Entry):
     definition = """
@@ -45,6 +47,22 @@ class GcwObjectCopy(dj.Entry):
 
 
 class GcwBlobCopy(dj.Entry):
+    definition = """
+    rid : int32
+    ---
+    payload : <blob@local>
+    """
+
+
+class GcwObjectTwin(dj.Entry):
+    definition = """
+    rid : int32
+    ---
+    results : <object@local>
+    """
+
+
+class GcwBlobTwin(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -119,12 +137,16 @@ def settle(monkeypatch):
 def schemas(connection_by_backend, backend, prefix, mock_stores):
     """Two schemas on one connection: a source and a copy target."""
     dj.config.stores["default"] = "local"  # restored by mock_stores
-    context = {cls.__name__: cls for cls in (GcwBlob, GcwObject, GcwObjectCopy, GcwBlobCopy, GcwPlain)}
+    context = {
+        cls.__name__: cls for cls in (GcwBlob, GcwObject, GcwObjectCopy, GcwBlobCopy, GcwObjectTwin, GcwBlobTwin, GcwPlain)
+    }
     source = dj.Schema(f"{prefix}_test_gcw_src_{backend}", context=context, connection=connection_by_backend)
     target = dj.Schema(f"{prefix}_test_gcw_dst_{backend}", context=context, connection=connection_by_backend)
     source(GcwBlob)
     source(GcwObject)
     source(GcwPlain)
+    source(GcwObjectTwin)
+    source(GcwBlobTwin)
     target(GcwObjectCopy)
     target(GcwBlobCopy)
     yield source, target
@@ -382,9 +404,9 @@ def test_unit_schema_with_equals_in_the_schema_name():
 # --------------------------------------------------------------------------- #
 # insert(query_expression)
 # --------------------------------------------------------------------------- #
-def test_copy_into_another_schema(schemas, backend):
-    """On PostgreSQL, a copy clears the copied units' labels, in the source schema's ~gc_mark."""
-    source, target = schemas
+def test_copy_clears_labels(schemas, backend):
+    """On PostgreSQL, a copy clears the copied units' labels."""
+    source, _ = schemas
     conn = source.connection
     GcwObject.insert1(dict(rid=1, results=b"copied object"))
     GcwBlob.insert1(dict(rid=1, payload=np.arange(12)))
@@ -393,10 +415,10 @@ def test_copy_into_another_schema(schemas, backend):
     _set_label(conn, source.database, object_path)
     _set_label(conn, source.database, blob_path)
 
-    GcwObjectCopy.insert(GcwObject)
-    GcwBlobCopy.insert(GcwBlob)
+    GcwObjectTwin.insert(GcwObject)
+    GcwBlobTwin.insert(GcwBlob)
 
-    assert len(GcwObjectCopy()) == 1 and len(GcwBlobCopy()) == 1
+    assert len(GcwObjectTwin()) == 1 and len(GcwBlobTwin()) == 1
     labels = _labels(conn, source.database)
     if backend == "postgresql":
         assert labels == {}
@@ -415,15 +437,18 @@ def test_copy_of_claimed_unit_raises_and_rolls_back(schemas, backend):
         pytest.skip("MySQL copies rely on InnoDB source-row locks, not label checks")
 
     with pytest.raises(DataJointError, match="interrupted"):
-        GcwObjectCopy.insert(GcwObject)
-    assert len(GcwObjectCopy()) == 0
+        GcwObjectTwin.insert(GcwObject)
+    assert len(GcwObjectTwin()) == 0
     assert _labels(conn, source.database) == {path: True}
 
-    # Inside a caller's transaction, the raise leaves the rollback to the caller
-    with pytest.raises(DataJointError, match="interrupted"):
-        with conn.transaction:
-            GcwObjectCopy.insert(GcwObject)
-    assert len(GcwObjectCopy()) == 0
+    # Inside a caller's transaction, the copy alone is undone: the caller may handle the error and commit
+    with conn.transaction:
+        GcwBlob.insert1(dict(rid=1, payload=np.arange(3)))
+        with pytest.raises(DataJointError, match="interrupted"):
+            GcwObjectTwin.insert(GcwObject)
+        GcwBlob.insert1(dict(rid=2, payload=np.arange(3)))
+    assert len(GcwObjectTwin()) == 0
+    assert len(GcwBlob()) == 2
 
 
 def test_copy_from_outer_join_on_postgresql(schemas, backend):
@@ -432,8 +457,8 @@ def test_copy_from_outer_join_on_postgresql(schemas, backend):
         pytest.skip("RETURNING applies to PostgreSQL")
     GcwObject.insert([dict(rid=1, results=b"one"), dict(rid=2, results=b"two")])
     GcwPlain.insert1(dict(rid=1, note="only one"))
-    GcwObjectCopy.insert((GcwObject.join(GcwPlain, left=True)).proj("results"))
-    assert len(GcwObjectCopy()) == 2
+    GcwObjectTwin.insert((GcwObject.join(GcwPlain, left=True)).proj("results"))
+    assert len(GcwObjectTwin()) == 2
 
 
 def test_copy_at_read_committed_raises_on_mysql(schemas, backend):
@@ -445,14 +470,14 @@ def test_copy_at_read_committed_raises_on_mysql(schemas, backend):
     conn.query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
     try:
         with pytest.raises(DataJointError, match="REPEATABLE READ"):
-            GcwObjectCopy.insert(GcwObject)
-        assert len(GcwObjectCopy()) == 0
+            GcwObjectTwin.insert(GcwObject)
+        assert len(GcwObjectTwin()) == 0
         # A copy without store-backed columns is not affected
         GcwPlain.insert1(dict(rid=1, note="x"))
     finally:
         conn.query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-    GcwObjectCopy.insert(GcwObject)
-    assert len(GcwObjectCopy()) == 1
+    GcwObjectTwin.insert(GcwObject)
+    assert len(GcwObjectTwin()) == 1
 
 
 def test_copy_in_transaction_set_to_read_committed_raises_on_mysql(schemas, backend):
@@ -467,10 +492,10 @@ def test_copy_in_transaction_set_to_read_committed_raises_on_mysql(schemas, back
     conn.start_transaction()
     try:
         with pytest.raises(DataJointError, match="REPEATABLE READ"):
-            GcwObjectCopy.insert(GcwObject)
+            GcwObjectTwin.insert(GcwObject)
     finally:
         conn.cancel_transaction()
-    assert len(GcwObjectCopy()) == 0
+    assert len(GcwObjectTwin()) == 0
 
 
 def test_copy_outside_transaction_runs_at_the_checked_level_on_mysql(schemas, backend):
@@ -494,11 +519,40 @@ def test_copy_outside_transaction_runs_at_the_checked_level_on_mysql(schemas, ba
     conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
     conn.query = spy
     try:
-        GcwObjectCopy.insert(GcwObject)
+        GcwObjectTwin.insert(GcwObject)
     finally:
         del conn.query
     assert "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ" in seen
-    assert len(GcwObjectCopy()) == 1
+    assert len(GcwObjectTwin()) == 1
+
+
+def test_copy_survives_a_purge_while_it_is_open(schemas, backend, db_creds_by_backend):
+    """The source row is deleted and an expired label purged before the copy commits: the file stays."""
+    source, _ = schemas
+    conn = source.connection
+    GcwObject.insert1(dict(rid=1, results=b"copied object"))
+    path = _stored(GcwObject, "results", rid=1)["path"]
+    _set_label(conn, source.database, path)
+    other = _new_connection(db_creds_by_backend)
+    try:
+        delete = f"DELETE FROM {GcwObject.full_table_name}"
+        with conn.transaction:
+            GcwObjectTwin.insert(GcwObject)
+            if backend == "mysql":  # the copy holds a lock on the source row
+                other.query("SET SESSION innodb_lock_wait_timeout = 1")
+                with pytest.raises(Exception, match="Lock wait timeout"):
+                    other.query(delete)
+            else:
+                other.query(delete)
+            collector = dj.gc.GarbageCollector(dj.Schema(source.database, connection=other), store="local")
+            assert collector.collect(dry_run=False)["deleted"] == 0
+        if backend == "mysql":
+            other.query(delete)
+        assert collector.collect(dry_run=False)["deleted"] == 0
+        assert len(GcwObject()) == 0
+        assert GcwObjectTwin.fetch1("results").read() == b"copied object"
+    finally:
+        other.close()
 
 
 def test_hash_write_without_gc_mark_reads_no_missing_table(schemas, monkeypatch):

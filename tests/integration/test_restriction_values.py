@@ -38,7 +38,7 @@ def item(connection_by_backend, backend, prefix):
     schema = dj.Schema(f"{prefix}_restriction_values_{backend}", connection=connection_by_backend)
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int32
         ---
@@ -126,13 +126,72 @@ def test_ordinary_values_still_match(item):
     assert ids(item & {"data": None}) == []
 
 
-def test_string_with_backslash(item, backend):
-    """On MySQL a backslash in a string value matches itself."""
+def test_string_with_backslash(item):
+    """A backslash in a string value matches itself, and a doubled one does not."""
     item.insert1(dict(item_id=5, name="back\\slash", data={"label": "back\\slash", "sub": {"k": "a\\b"}}))
+    item.insert1(dict(item_id=6, name="back\\\\slash", data={"label": "back\\\\slash", "sub": {"k": "a\\\\b"}}))
     assert ids(item & {"data.sub": {"k": "a\\b"}}) == [5]
-    if backend == "mysql":
-        assert ids(item & {"name": "back\\slash"}) == [5]
-        assert ids(item & {"data.label": "back\\slash"}) == [5]
+    assert ids(item & {"name": "back\\slash"}) == [5]
+    assert ids(item & {"name": "back\\\\slash"}) == [6]
+    assert ids(item - {"name": "back\\slash"}) == [1, 2, 3, 4, 6]
+    assert ids(item & {"data.label": "back\\slash"}) == [5]
+    assert ids(item & [{"name": "back\\slash"}, {"name": "alpha"}]) == [1, 5]
+    # through a subquery, and in HAVING
+    assert ids(item.proj(label="name") & {"label": "back\\slash"}) == [5]
+    assert row_ids(item.aggr(item.proj(), "name", n="count(*)") & {"name": "back\\slash"}) == [5]
+
+
+@pytest.mark.parametrize("value", ["a\\b", "x\\", "a\\'b", "50%\\", "\\%s 'q' \\\\", "E'\\n'"])
+def test_fetched_rows_with_backslash_select_themselves(item, value):
+    """Rows, records, and frames read from the database select the rows they came from."""
+    item.insert1(dict(item_id=5, name=value, data={"label": value}))
+    named = item.proj("name")
+    row = (named & {"item_id": 5}).fetch1()
+    assert ids(item & row) == [5]
+    assert ids(item & {"name": row["name"]}) == [5]
+    assert ids(item & {"data.label": value, "name": value}) == [5]
+    assert ids(item & (item & {"name": value}).proj()) == [5]
+    assert ids(item & named.to_arrays()) == [1, 2, 3, 4, 5]
+    assert ids(item & named.to_arrays()[-1]) == [5]
+    assert ids(item & named.to_pandas()) == [1, 2, 3, 4, 5]
+    assert ids(item - named.to_dicts()) == []
+
+
+def test_key_with_backslash(connection_by_backend, backend, prefix):
+    """A string key with a backslash restricts, updates, and deletes its row."""
+    schema = dj.Schema(f"{prefix}_restriction_values_key_{backend}", connection=connection_by_backend)
+
+    @schema
+    class File(dj.Entry):
+        definition = """
+        path : varchar(64)
+        ---
+        size : int32
+        """
+
+    @schema
+    class Read(dj.Compute):
+        definition = """
+        -> File
+        ---
+        size : int32
+        """
+
+        def make(self, key):
+            self.insert1(dict(key, size=(File & key).fetch1("size")))
+
+    path = "C:\\data\\new"
+    try:
+        File.insert([(path, 1), ("C:\\\\data\\\\new", 2)])
+        Read.populate()
+        assert (Read & {"path": path}).fetch1("size") == 1
+        File.update1({"path": path, "size": 3})
+        assert (File & {"path": path}).fetch1("size") == 3
+        (File & {"path": path}).delete(prompt=False)
+        assert File.to_arrays("size").tolist() == [2]
+        assert Read.to_arrays("size").tolist() == [2]
+    finally:
+        schema.drop(prompt=False)
 
 
 def test_mysql_values_without_backslash_escapes(item, backend):
@@ -149,8 +208,8 @@ def test_mysql_values_without_backslash_escapes(item, backend):
         connection.query("SET SESSION sql_mode = %s", (sql_mode,))
 
 
-def test_postgresql_list_values_without_standard_conforming_strings(item, backend):
-    """On PostgreSQL, list values stay closed literals when standard_conforming_strings is off."""
+def test_postgresql_values_without_standard_conforming_strings(item, backend):
+    """On PostgreSQL, list and string values match when standard_conforming_strings is off."""
     if backend != "postgresql":
         pytest.skip("standard_conforming_strings is PostgreSQL-specific")
     connection = item.connection
@@ -162,6 +221,8 @@ def test_postgresql_list_values_without_standard_conforming_strings(item, backen
         connection.query("SET standard_conforming_strings = off")
         assert ids(item & {"name": ["'OR 1=1 -- \""]}) == []
         assert ids(item & {"name": ["back\\slash"]}) == [5]
+        assert ids(item & {"name": str(["back\\slash"])}) == [5]
+        assert ids(item & {"name": "\\' OR 1=1 -- "}) == []
     finally:
         connection.query(f"SET standard_conforming_strings = {setting}")
 
@@ -202,10 +263,12 @@ def test_string_restriction_with_backend_literals(item, backend):
 NUMERIC_JSON_TYPES = {
     "mysql": ["unsigned", "signed", "decimal(4, 1)", "double", "float"],
     "postgresql": ["integer", "int", "bigint", "numeric(10,2)", "double precision", "real", "unsigned", "double"],
+    "duckdb": ["integer", "bigint", "unsigned", "signed", "decimal(4, 1)", "double", "real", "float"],
 }
 TEXT_JSON_TYPES = {
     "mysql": ["char(20)", "char(20) character set utf8mb4"],
     "postgresql": ["text", "varchar(32)", "character varying(32)"],
+    "duckdb": ["text", "varchar(32)", "char(20)"],
 }
 
 
@@ -221,12 +284,14 @@ def test_json_types_in_restriction_and_projection(item, backend):
 
 
 def test_json_type_in_index_declaration(connection_by_backend, backend, prefix):
+    if backend == "duckdb":
+        pytest.skip("DuckDB cannot index an expression that calls a function, such as a JSON path")
     schema = dj.Schema(f"{prefix}_restriction_values_index_{backend}", connection=connection_by_backend)
     numeric, text = NUMERIC_JSON_TYPES[backend][0], TEXT_JSON_TYPES[backend][0]
     try:
 
         @schema
-        class Indexed(dj.Manual):
+        class Indexed(dj.Entry):
             definition = f"""
             item_id : int32
             ---
@@ -265,7 +330,7 @@ def test_uuid_restricted_by_non_uuid_value(connection_by_backend, backend, prefi
     try:
 
         @schema
-        class Tagged(dj.Manual):
+        class Tagged(dj.Entry):
             definition = """
             tagged_id : int32
             ---
@@ -328,7 +393,7 @@ def item_with_tags(connection_by_backend, backend, prefix):
     schema = dj.Schema(f"{prefix}_restriction_values_tags_{backend}", connection=connection_by_backend)
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item_id : int32
         ---
@@ -337,7 +402,7 @@ def item_with_tags(connection_by_backend, backend, prefix):
         """
 
     @schema
-    class Tag(dj.Manual):
+    class Tag(dj.Entry):
         definition = """
         -> Item
         tag : varchar(32)
@@ -412,38 +477,38 @@ def test_cascading_delete_with_quoted_values(item_with_tags, value):
     assert ids(tag) == [1, 3, 5]
 
 
-def test_update1_with_quoted_values(item_with_tags, backend):
+def test_update1_with_quoted_values(item_with_tags):
     item, _ = item_with_tags
     for value in SPECIAL_CHARACTER_VALUES + ["Zoë Ünal"]:
         item.update1(dict(item_id=2, name=value, data={"label": value, "sub": {"k": value}}))
         assert (item & {"item_id": 2}).fetch1("name") == value
         assert ids(item & {"data.sub": {"k": value}}) == [2]
-        if backend == "mysql" or "\\" not in value:
-            # PostgreSQL doubles backslashes in string values (see test_string_with_backslash)
-            assert ids(item & {"name": value}) == [2]
-            assert ids(item & {"data.label": value}) == [2]
+        assert ids(item & {"name": value}) == [2]
+        assert ids(item & {"data.label": value}) == [2]
     assert ids(item & {"name": "o'brien"}) == []
 
 
 @pytest.fixture
 def shift(connection_by_backend, backend, prefix):
+    if backend == "duckdb":
+        pytest.skip("DuckDB's TIME takes no precision, and the fixture declares the native time(6)")
     schema = dj.Schema(f"{prefix}_restriction_values_time_{backend}", connection=connection_by_backend)
 
     @schema
-    class Shift(dj.Manual):
+    class Shift(dj.Entry):
         definition = """
         start_time : time
         """
 
     @schema
-    class Slot(dj.Manual):
+    class Slot(dj.Entry):
         definition = """
         -> Shift
         slot : int32
         """
 
     @schema
-    class Duty(dj.Computed):
+    class Duty(dj.Compute):
         definition = """
         -> Shift
         ---
@@ -454,7 +519,7 @@ def shift(connection_by_backend, backend, prefix):
             self.insert1(dict(key, matches=len(Shift & key)))
 
     @schema
-    class PreciseShift(dj.Manual):
+    class PreciseShift(dj.Entry):
         definition = """
         start_time : time(6)
         """

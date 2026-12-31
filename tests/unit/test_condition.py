@@ -273,14 +273,12 @@ class TestRestrictionLiterals:
     @pytest.mark.parametrize("value", SPECIAL_CHARACTER_STRINGS)
     def test_string_value(self, backend, value):
         cond = _condition(backend, {"name": value})
-        expected = value if backend == "mysql" else value.replace("\\", "\\\\")
-        assert _literal_value(backend, cond, _quoted(backend, "name")) == expected
+        assert _literal_value(backend, cond, _quoted(backend, "name")) == value
 
     @pytest.mark.parametrize("value", SPECIAL_CHARACTER_STRINGS)
     def test_json_path_string_value(self, backend, value):
         cond = _condition(backend, {"car.name": value})
-        expected = value if backend == "mysql" else value.replace("\\", "\\\\")
-        assert _literal_value(backend, cond, _json_lhs(backend, "name")) == expected
+        assert _literal_value(backend, cond, _json_lhs(backend, "name")) == value
 
     @pytest.mark.parametrize("value", SPECIAL_CHARACTER_STRINGS)
     def test_list_value(self, backend, value):
@@ -375,8 +373,10 @@ def test_mysql_literal_closed_without_backslash_escapes(key, value):
 
 @pytest.mark.skipif(importlib.util.find_spec("psycopg2") is None, reason="psycopg2 not installed")
 @pytest.mark.parametrize("value", SPECIAL_CHARACTER_STRINGS)
-def test_postgresql_list_value_without_standard_conforming_strings(value):
-    """PostgreSQL list values read back exactly when standard_conforming_strings is off."""
+def test_postgresql_values_without_standard_conforming_strings(value):
+    """PostgreSQL string and list values read back exactly when standard_conforming_strings is off."""
+    cond = _condition("postgresql", {"name": value})
+    assert _literal_value("postgresql", cond, _quoted("postgresql", "name"), backslash_escapes=True) == value
     items = [value, 1, 'a"b', "c'd"]
     cond = _condition("postgresql", {"car.tags": items})
     assert _literal_value("postgresql", cond, _json_lhs("postgresql", "tags"), backslash_escapes=True) == str(items)

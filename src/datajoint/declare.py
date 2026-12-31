@@ -899,13 +899,13 @@ PROV_DEFINITION = "_prov = null : json # extrinsic provenance for a row that ent
 
 def _tier_attributes(table_name: str | None, config) -> tuple[str, ...]:
     """The hidden attributes DataJoint maintains for a tier, in DataJoint notation."""
-    from .user_tables import Computed, Imported, Manual, is_tier
+    from .user_tables import Compute, Entry, Ingest, is_tier
 
     if table_name is None:  # `alter` compares two definitions; neither declares these
         return ()
-    if config.jobs.add_job_metadata and (is_tier(table_name, Computed) or is_tier(table_name, Imported)):
+    if config.jobs.add_job_metadata and (is_tier(table_name, Compute) or is_tier(table_name, Ingest)):
         return JOB_METADATA_DEFINITION
-    if config.provenance.capture and is_tier(table_name, Manual):
+    if config.provenance.capture and is_tier(table_name, Entry):
         return (PROV_DEFINITION,)
     return ()
 
@@ -1037,10 +1037,11 @@ def prepare_declare(
             )
         elif re.match(r"^(unique\s+)?index\s*\(.*\)\s*(#.*)?$", line, re.I):  # index
             compile_index(re.sub(r"\s*#.*$", "", line), index_sql, adapter)
-        elif line.startswith("_"):
+        elif line.startswith("_") and not (table_name or "").startswith("~~"):
             # Policy, not grammar: the parser accepts the name so that
             # DataJoint can declare its own columns in the same notation. Only
-            # user lines reach here -- DataJoint's are added after the loop.
+            # user lines reach here -- DataJoint's are added after the loop, or
+            # belong to a jobs table (~~name).
             raise DataJointError(
                 f'Attribute name in line "{line}" starts with an underscore. '
                 "Names with a leading underscore are reserved for hidden attributes "

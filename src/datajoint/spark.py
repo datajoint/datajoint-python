@@ -80,8 +80,7 @@ class SparkAdapter(Protocol):
         decoded : Any
             The Python value produced by the codec's ``decode()``.
         key : dict, optional
-            Optional context dict — same shape as ``Codec.encode``'s
-            ``key`` parameter. Most codecs ignore it.
+            Primary key values, as in ``Codec.encode``. Most codecs ignore it.
 
         Returns
         -------

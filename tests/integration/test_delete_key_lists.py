@@ -27,12 +27,11 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
     backend = db_creds_by_backend["backend"]
     test_id = str(int(time.time() * 1000))[-8:]
     schema_name = f"djtest_dkeys_{backend}_{test_id}"[:64]
-    quoted = connection_by_backend.adapter.quote_identifier(schema_name)
-    connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
+    connection_by_backend.query(connection_by_backend.adapter.drop_schema_sql(schema_name))
     schema = dj.Schema(schema_name, connection=connection_by_backend)
     yield schema
     if connection_by_backend.is_connected:
-        connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
+        connection_by_backend.query(connection_by_backend.adapter.drop_schema_sql(schema_name))
 
 
 @pytest.fixture
@@ -155,7 +154,7 @@ def test_keys_of_each_type_round_trip(schema_by_backend, monkeypatch, name):
 
 @pytest.mark.parametrize("name", ["bigint_unsigned", "time"])
 def test_native_keys_round_trip(schema_by_backend, db_creds_by_backend, monkeypatch, name):
-    native = NATIVE_KEY_TYPES[db_creds_by_backend["backend"]]
+    native = NATIVE_KEY_TYPES.get(db_creds_by_backend["backend"], {})
     if name not in native:
         pytest.skip(f"{name} is not a key type on {db_creds_by_backend['backend']}")
     monkeypatch.setattr(delete, "KEY_BATCH_SIZE", 2)
@@ -163,10 +162,10 @@ def test_native_keys_round_trip(schema_by_backend, db_creds_by_backend, monkeypa
     _check_key_type(schema_by_backend, key_type, values)
 
 
-# (type, the selected values, the unselected values) as PostgreSQL literals. psycopg2
+# (type, the selected values, the unselected values) as PostgreSQL and DuckDB literals. psycopg2
 # reads infinity as the largest datetime or date, -infinity as the smallest, 24:00 as
 # midnight, and cannot read years outside 1..9999; each pair below would collide.
-POSTGRES_DATE_TIME_EDGES = [
+DATE_TIME_EDGES = [
     (
         "datetime(6)",
         ["'infinity'", "'-infinity'", "'0044-03-15 12:00 BC'", "'12000-01-01'"],
@@ -177,13 +176,19 @@ POSTGRES_DATE_TIME_EDGES = [
 ]
 
 
-@pytest.mark.parametrize("key_type,selected,unselected", POSTGRES_DATE_TIME_EDGES)
-def test_postgres_date_time_values_python_cannot_hold(
+@pytest.mark.parametrize("key_type,selected,unselected", DATE_TIME_EDGES)
+def test_date_time_values_python_cannot_hold(
     schema_by_backend, db_creds_by_backend, monkeypatch, key_type, selected, unselected
 ):
     """Dates and times outside Python's range, or that Python reads as other values, delete exactly."""
-    if db_creds_by_backend["backend"] != "postgresql":
-        pytest.skip("PostgreSQL date and time values")
+    backend = db_creds_by_backend["backend"]
+    if backend == "mysql":
+        pytest.skip("MySQL has no such date and time values")
+    if backend == "duckdb":  # stores microseconds since 1970, and writes years before 1 as '... (BC)'
+        selected = [
+            v.replace("'0044-03-15 12:00 BC'", "'0044-03-15 (BC) 12:00:00'").replace("'0044-03-15 BC'", "'0044-03-15 (BC)'")
+            for v in selected
+        ]
     monkeypatch.setattr(delete, "KEY_BATCH_SIZE", 2)
     schema = schema_by_backend
 
@@ -482,6 +487,7 @@ def deleter(subjects, schema_by_backend, connection_by_backend, db_creds_by_back
         _drop_deleter(owner, backend, database_name)
 
 
+@pytest.mark.requires_server(reason="an in-memory database has no logins")
 def test_a_login_without_temporary_tables_can_delete(deleter, subjects):
     conn, database = deleter
     # the login really lacks the privilege (PostgreSQL keeps temporary tables in a schema of their own)

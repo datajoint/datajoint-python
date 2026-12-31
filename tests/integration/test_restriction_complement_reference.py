@@ -136,7 +136,7 @@ def matrix(schema_by_backend, nulls):
         contents = [("r",), ("g",)]
 
     @schema
-    class Left(dj.Manual):
+    class Left(dj.Entry):
         definition = """
         left_id : int32
         ---
@@ -145,7 +145,7 @@ def matrix(schema_by_backend, nulls):
         """
 
     @schema
-    class Right(dj.Manual):
+    class Right(dj.Entry):
         definition = """
         right_id : int32
         ---
@@ -154,14 +154,14 @@ def matrix(schema_by_backend, nulls):
         """
 
     @schema
-    class Note(dj.Manual):
+    class Note(dj.Entry):
         definition = """
         -> Right
         note : int32
         """
 
     @schema
-    class Mark(dj.Manual):
+    class Mark(dj.Entry):
         definition = """
         mark_id : int32
         ---
@@ -251,37 +251,35 @@ def test_matches_reference(matrix, nulls, operand):
 
 
 def _statuses(jobs, attr):
-    return {row[attr]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row[attr]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 def test_populate_reserved_aggregation_key_source(schema_by_backend):
-    """Jobs refresh removes jobs whose key left an aggregated key_source."""
+    """Jobs refresh removes jobs whose key left a key_source restricted by an aggregation."""
     schema = schema_by_backend
 
     @schema
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         """
 
     @schema
-    class Sample(dj.Manual):
+    class Sample(dj.Entry):
         definition = """
         -> Raw
         sample : int32
         """
 
     @schema
-    class Summary(dj.Computed):
+    class Summary(dj.Compute):
         definition = """
         -> Raw
         ---
         n : int32
         """
 
-        @property
-        def key_source(self):
-            return Raw.aggr(Sample, n="count(*)", exclude_nonmatching=True) & "n > 1"
+        key_scope = Raw.aggr(Sample, n="count(*)", exclude_nonmatching=True) & "n > 1"
 
         def make(self, key):
             self.insert1(dict(key, n=len(Sample & key)))
@@ -325,7 +323,7 @@ def test_populate_reserved_nullable_key_source(schema_by_backend):
         contents = [("a", "red"), ("b", None), ("c", "red")]
 
     @schema
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -333,15 +331,13 @@ def test_populate_reserved_nullable_key_source(schema_by_backend):
         """
 
     @schema
-    class Proc(dj.Computed):
+    class Proc(dj.Compute):
         definition = """
         -> Raw
         """
 
-        @property
-        def key_source(self):
-            # raws whose tag has no color, by a complement matched on the nullable tag
-            return Raw - (Tag & "color IS NULL")
+        # raws whose tag has no color, by a complement matched on the nullable tag
+        key_scope = Raw - (Tag & "color IS NULL")
 
         def make(self, key):
             self.insert1(key)
@@ -385,7 +381,7 @@ def lab(schema_by_backend):
         contents = [("a", "red"), ("b", None)]
 
     @schema
-    class Animal(dj.Manual):
+    class Animal(dj.Entry):
         definition = """
         animal_id : int32
         ---
@@ -393,7 +389,7 @@ def lab(schema_by_backend):
         """
 
     @schema
-    class Site(dj.Manual):
+    class Site(dj.Entry):
         definition = """
         site_id : int32
         ---
@@ -401,14 +397,14 @@ def lab(schema_by_backend):
         """
 
     @schema
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = """
         -> Animal
         rec : int32
         """
 
     @schema
-    class Unit(dj.Manual):
+    class Unit(dj.Entry):
         definition = """
         -> Recording
         -> Site
@@ -416,7 +412,7 @@ def lab(schema_by_backend):
         """
 
     @schema
-    class Batch(dj.Manual):
+    class Batch(dj.Entry):
         definition = """
         batch_id : int32
         ---
@@ -430,7 +426,7 @@ def lab(schema_by_backend):
             """
 
     @schema
-    class Label(dj.Manual):
+    class Label(dj.Entry):
         definition = """
         -> Batch.Item
         label : int32
@@ -515,7 +511,7 @@ def test_insert_missing_rows(schema_by_backend):
         contents = [("a",), ("b",)]
 
     @schema
-    class Src(dj.Manual):
+    class Src(dj.Entry):
         definition = """
         src_id : int32
         ---
@@ -523,7 +519,7 @@ def test_insert_missing_rows(schema_by_backend):
         """
 
     @schema
-    class Copy(dj.Manual):
+    class Copy(dj.Entry):
         definition = """
         -> Src
         ---

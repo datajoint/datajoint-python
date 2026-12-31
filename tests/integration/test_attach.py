@@ -1,6 +1,8 @@
 import os
+import uuid
 from pathlib import Path
 
+import datajoint as dj
 
 from tests.schema_external import Attach
 
@@ -69,3 +71,29 @@ def test_return_string(schema_ext, s3_client, tmpdir_factory):
         path1, path2 = table.to_arrays("img", "txt", order_by="KEY")
 
     assert isinstance(path1[0], str)
+
+
+def test_attach_in_table(connection_by_backend, tmp_path, monkeypatch):
+    """A file attached in the table is read back on every backend, empty files and any bytes included."""
+    monkeypatch.setitem(connection_by_backend._config, "download_path", str(tmp_path / "downloads"))
+    schema = dj.Schema(f"test_attach_in_table_{uuid.uuid4().hex[:8]}", connection=connection_by_backend)
+    try:
+
+        @schema
+        class Report(dj.Entry):
+            definition = """
+            report_id : int32
+            ---
+            report : <attach>
+            """
+
+        contents = [b"report", b"", b"\x00\xff\x00"]
+        for i, content in enumerate(contents):
+            source = tmp_path / f"report{i}.bin"
+            source.write_bytes(content)
+            Report.insert1((i, source))
+        paths = Report.to_arrays("report", order_by="report_id")
+        assert [Path(path).name for path in paths] == ["report0.bin", "report1.bin", "report2.bin"]
+        assert [Path(path).read_bytes() for path in paths] == contents
+    finally:
+        schema.drop(prompt=False)

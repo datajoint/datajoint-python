@@ -48,7 +48,7 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def pipeline(schema_by_backend):
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -56,7 +56,7 @@ def pipeline(schema_by_backend):
         """
 
     @schema_by_backend
-    class Proc(dj.Computed):
+    class Proc(dj.Compute):
         definition = """
         -> Raw
         ---
@@ -71,13 +71,13 @@ def pipeline(schema_by_backend):
 
 def _statuses(jobs):
     """Map raw_id to job status."""
-    return {row["raw_id"]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row["raw_id"]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 def _backdate(jobs):
     """Make every job older than the default stale_timeout."""
     for key in jobs.keys():
-        jobs.update1({**key, "created_time": datetime(2000, 1, 1)})
+        jobs.update1({**key, "_created_time": datetime(2000, 1, 1)})
 
 
 def test_restricted_refresh_keeps_jobs_outside_restriction(pipeline):
@@ -136,7 +136,7 @@ def test_refresh_keeps_success_records_of_existing_rows(schema_by_backend):
     """A fresh success record stays while its row exists, even if its key leaves key_source."""
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -144,16 +144,14 @@ def test_refresh_keeps_success_records_of_existing_rows(schema_by_backend):
         """
 
     @schema_by_backend
-    class Gated(dj.Computed):
+    class Gated(dj.Compute):
         definition = """
         -> Raw
         ---
         w : float32
         """
 
-        @property
-        def key_source(self):
-            return Raw & "v >= 0"
+        key_scope = Raw & "v >= 0"
 
         def make(self, key):
             self.insert1(dict(key, w=2 * (Raw & key).fetch1("v")))
@@ -231,13 +229,13 @@ def test_refresh_keeps_completed_jobs_with_namesake_target_attributes(schema_by_
     """
     Refresh with keep_completed matches the target by primary key only.
 
-    The target's secondary attributes duration and version share names with jobs
-    columns. Matched on them, a completed job looked missing from the target and
+    The target's secondary attributes duration and version had the names of
+    jobs columns before 2.4. Matched on them, a completed job looked missing from the target and
     was re-pended.
     """
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -245,7 +243,7 @@ def test_refresh_keeps_completed_jobs_with_namesake_target_attributes(schema_by_
         """
 
     @schema_by_backend
-    class Timed(dj.Computed):
+    class Timed(dj.Compute):
         definition = """
         -> Raw
         ---
@@ -273,10 +271,10 @@ def test_refresh_keeps_completed_jobs_with_namesake_target_attributes(schema_by_
 
 
 def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema_by_backend):
-    """A custom key_source whose secondary attribute shares a name with a jobs column."""
+    """An overridden key_source whose secondary attribute had the name of a jobs column before 2.4."""
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -284,13 +282,13 @@ def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema
         """
 
     @schema_by_backend
-    class Owned(dj.Computed):
+    class Owned(dj.Compute):
         definition = """
         -> Raw
         """
 
         @property
-        def key_source(self):
+        def key_source(self):  # not a key_scope: only an override can have secondary attributes
             return Raw & "raw_id >= 0"
 
         def make(self, key):
@@ -298,7 +296,8 @@ def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema
 
     with dj.config.override(jobs={"keep_completed": True}):
         Raw.insert([dict(raw_id=i, user="someone-else") for i in range(3)])
-        Owned.populate(reserve_jobs=True)
+        with pytest.warns(DeprecationWarning, match="Owned overrides `key_source`"):
+            Owned.populate(reserve_jobs=True)
         (Owned & "raw_id = 0").delete_quick()
 
         result = Owned.jobs.refresh()
@@ -310,15 +309,15 @@ def test_refresh_keeps_completed_jobs_with_namesake_key_source_attributes(schema
 
 def test_refresh_keeps_completed_jobs_with_varchar_status_in_target(schema_by_backend):
     """
-    The target's NOT NULL secondary attributes status, user, host and priority share
-    names with jobs columns, and its status is a varchar where the jobs status is an enum.
+    The target's NOT NULL secondary attributes status, user, host and priority had
+    the names of jobs columns before 2.4, and its status is a varchar where the jobs status is an enum.
 
     Matched on them, PostgreSQL could not compare varchar with the enum, and MySQL
     found no match and re-pended every completed job.
     """
 
     @schema_by_backend
-    class Raw(dj.Manual):
+    class Raw(dj.Entry):
         definition = """
         raw_id : int32
         ---
@@ -326,7 +325,7 @@ def test_refresh_keeps_completed_jobs_with_varchar_status_in_target(schema_by_ba
         """
 
     @schema_by_backend
-    class Reviewed(dj.Computed):
+    class Reviewed(dj.Compute):
         definition = """
         -> Raw
         ---

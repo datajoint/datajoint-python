@@ -3,7 +3,7 @@ import inspect
 import datajoint as dj
 
 
-class Experiment(dj.Imported):
+class Experiment(dj.Ingest):
     original_definition = """  # information about experiments
     -> Subject
     experiment_id  :int16  # experiment number for this subject
@@ -27,7 +27,7 @@ class Experiment(dj.Imported):
     """
 
 
-class Parent(dj.Manual):
+class Parent(dj.Entry):
     definition = """
     parent_id: int32
     """

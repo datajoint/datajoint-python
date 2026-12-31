@@ -45,10 +45,12 @@ connection::
     stats = collector.collect(dry_run=False)  # mark, then purge expired labels
 
 Every managed path embeds its schema name, so a collector lists, labels and
-deletes only its own schemas' files. References, however, are read from every
-DataJoint schema on the server, since rows of one schema can point to files of
-another (``reference_schemas`` narrows this, with a warning). References are
-matched to the collector's store by location, not by store name.
+deletes only its own schemas' files, and reads references from the same schemas.
+Rows elsewhere do not normally point to these files. Where some do, name their
+schemas in ``reference_schemas``, or files that only they use are deleted: rows
+copied on the server from another schema (by ``insert(query_expression)`` before
+2.4, by ``datajoint.migrate``, or by SQL written by hand), and ``<object>`` values given as metadata with a ``path``.
+References are matched to the collector's store by location, not by store name.
 
 Root-level layout (``schema_prefix=""``). Files migrated from DataJoint 0.14
 stay where 0.14 stored them, ``{database}/...``, which is then inside the schema
@@ -89,7 +91,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from . import gc_lock
-from .errors import DataJointError
+from .errors import AccessError, DataJointError, MissingTableError
 from .gc_lock import (
     GcSession,
     acquire_lock,
@@ -120,11 +122,6 @@ _TEMP_FILE = re.compile(r"^\.[0-9a-f]{16}\.tmp$")
 
 _MANIFEST = ".manifest.json"
 
-# Schemas that never hold DataJoint tables.
-_SYSTEM_SCHEMAS = {
-    "mysql": ("mysql", "information_schema", "performance_schema", "sys"),
-    "postgresql": ("pg_catalog", "information_schema", "pg_toast"),
-}
 
 #: Idle limit of the collector's session, in seconds. None means twice the
 #: settle time. A collector host that disappears without closing its
@@ -350,12 +347,10 @@ class GarbageCollector:
     config : Config, optional
         Config that defines the store. Defaults to the connection's config.
     reference_schemas : list, optional
-        Schemas (objects or names) whose rows are read for references. By
-        default every DataJoint schema on the server is read. Narrowing it
-        emits a warning: a file referenced only from an unread schema is
-        collected. On MySQL, a connection that cannot read every schema on
-        the server is a scan error, since MySQL's catalog leaves out the
-        columns it cannot read.
+        Other schemas (objects or names) whose rows also point to files of
+        ``schemas``. Their references are read along with those of ``schemas``;
+        their own files are not collected. A schema that the connection cannot
+        read in full is a scan error, and no file is deleted.
 
     Raises
     ------
@@ -378,6 +373,11 @@ class GarbageCollector:
         connection = schemas[0].connection
         if any(s.connection is not connection for s in schemas[1:]):
             raise DataJointError("All schemas given to a garbage collector must share one connection.")
+        if not connection.adapter.connects_to_server:
+            raise DataJointError(
+                "Garbage collection does not run on an in-memory database: it would delete files that "
+                "schemas on a database server still reference."
+            )
         self.schemas = schemas
         self.connection = connection
         # An empty name (the bare ``@`` form) means the default store, as None does.
@@ -394,15 +394,8 @@ class GarbageCollector:
         self._schema_prefix = spec["schema_prefix"].strip("/")  # ... "_schema" default
         self._location = store_location(spec)
         self._check_filesystem()
-        if reference_schemas is not None:
-            self.reference_schemas = [getattr(s, "database", s) for s in reference_schemas]
-            warnings.warn(
-                "reference_schemas narrows the reference scan: a file referenced only from a schema "
-                "outside it is treated as unreferenced and collected.",
-                stacklevel=2,
-            )
-        else:
-            self.reference_schemas = None
+        # Names of the schemas whose references are read
+        self.reference_schemas = list(dict.fromkeys(getattr(s, "database", s) for s in (*schemas, *(reference_schemas or ()))))
         # Errors of the current run: schemas, tables or columns whose references
         # could not be read, values that could not be parsed, store names that
         # are not configured, and store listings that failed. Non-empty blocks
@@ -520,7 +513,7 @@ class GarbageCollector:
         """
         Paths of hash-addressed files that rows reference in this collector's store.
 
-        Reads every DataJoint schema on the server (or ``reference_schemas``).
+        Reads the collector's schemas and ``reference_schemas``.
         A failure is recorded in the collector's scan errors rather than
         skipped silently; the affected references are missing from the set.
         """
@@ -562,30 +555,24 @@ class GarbageCollector:
         return False
 
     @staticmethod
-    def _reads_every_schema(session: GcSession) -> bool:
+    def _reads_schema(session: GcSession, name: str) -> bool:
         """
-        True if a MySQL session can read every schema on the server.
+        True if a MySQL session can read every table of a schema.
 
-        MySQL's catalog lists only the columns the session can read, so a scan
-        that cannot read some schemas would miss their references without an
-        error. ``SHOW GRANTS`` of the current user includes its active roles.
+        MySQL's catalog leaves out the columns the session cannot read, so a scan
+        of a schema read in part would miss references without an error. The
+        server is asked with a query on a table that does not exist: it answers
+        that the table is missing only to a session that can read the whole
+        schema, and otherwise that access is denied.
         """
-        system = _SYSTEM_SCHEMAS["mysql"]
-        reads_all = False
-        for (line,) in session.query("SHOW GRANTS").fetchall():
-            line = line.decode() if isinstance(line, bytes) else str(line)
-            match = re.match(r"(GRANT|REVOKE) (.+?) ON (\*|`(?:[^`]|``)+`)\.\* (TO|FROM) ", line)
-            if not match:
-                continue
-            command, privileges = match.group(1), match.group(2)
-            database = match.group(3)[1:-1].replace("``", "`") if match.group(3) != "*" else "*"
-            if not any(p.strip().upper() in ("SELECT", "ALL", "ALL PRIVILEGES") for p in privileges.split(",")):
-                continue
-            if command == "GRANT" and database == "*":
-                reads_all = True
-            elif command == "REVOKE" and database not in system:
-                return False  # a partial revoke hides a schema
-        return reads_all
+        q = session.adapter.quote_identifier
+        try:
+            session.query(f"SELECT 1 FROM {q(name)}.{q('~gc_no_such_table')}")
+        except MissingTableError:
+            return True
+        except AccessError:
+            pass
+        return False
 
     def _store_columns(self, session: GcSession) -> list[tuple[str, str, str, str | None, str]]:
         """
@@ -594,7 +581,6 @@ class GarbageCollector:
         Hidden (``_``-prefixed) columns are included. One catalog query covers
         every schema read by the scan.
         """
-        names = self.reference_schemas
         if session.backend == "postgresql":
             sql = (
                 "SELECT n.nspname, c.relname, a.attname, col_description(c.oid, a.attnum), "
@@ -611,17 +597,10 @@ class GarbageCollector:
                 "WHERE COLUMN_COMMENT LIKE ':<%%'"
             )
             column = "TABLE_SCHEMA"
-        if names is not None:
-            if not names:
-                return []
-            sql += f" AND {column} IN ({', '.join(['%s'] * len(names))})"
-            args = tuple(names)
-        else:
-            system = _SYSTEM_SCHEMAS.get(session.backend, ())
-            sql += f" AND {column} NOT IN ({', '.join(['%s'] * len(system))})"
-            args = tuple(system)
+        names = self.reference_schemas
+        sql += f" AND {column} IN ({', '.join(['%s'] * len(names))})"
         sql += " ORDER BY 1, 2, 3"
-        return [tuple(row) for row in session.query(sql, args).fetchall()]
+        return [tuple(row) for row in session.query(sql, tuple(names)).fetchall()]
 
     def _column_values(self, session: GcSession, database: str, table: str, column: str) -> Iterable:
         """The raw stored values of one column, NULLs left out."""
@@ -672,16 +651,18 @@ class GarbageCollector:
             return refs
 
         if session.backend == "mysql":
-            try:
-                reads_all = self._reads_every_schema(session)
-            except Exception as err:
-                self._scan_errors.append(f"references: {err}")
-                return refs
-            if not reads_all:
-                self._scan_errors.append(
-                    "references: the reference scan cannot read every schema on the server, "
-                    "so it could miss references; files are kept."
-                )
+            errors = []
+            for name in self.reference_schemas:
+                try:
+                    if not self._reads_schema(session, name):
+                        errors.append(
+                            f"references({name}): the connection cannot read every table of the schema, "
+                            "so the scan could miss references; files are kept."
+                        )
+                except Exception as err:
+                    errors.append(f"references({name}): {err}")
+            if errors:
+                self._scan_errors.extend(errors)
                 return refs
 
         pg = session.backend == "postgresql"
@@ -703,16 +684,15 @@ class GarbageCollector:
                 logger.warning(f"Error listing store-backed columns: {err}")
                 self._scan_errors.append(f"references: {err}")
                 columns = []
-            if self.reference_schemas:
-                found = {c[0] for c in columns}
-                for name in self.reference_schemas:
-                    try:
-                        exists = session.query(session.adapter.schema_exists_sql(name)).fetchone()
-                    except Exception as err:
-                        exists = None
-                        logger.debug(f"{err}")
-                    if name not in found and not exists:
-                        self._scan_errors.append(f"references({name}): the schema does not exist")
+            found = {c[0] for c in columns}
+            for name in self.reference_schemas:
+                try:
+                    exists = session.query(session.adapter.schema_exists_sql(name)).fetchone()
+                except Exception as err:
+                    exists = None
+                    logger.debug(f"{err}")
+                if name not in found and not exists:
+                    self._scan_errors.append(f"references({name}): the schema does not exist")
             for row in columns:
                 database, table, column, comment = row[:4]
                 sql_type = row[4] if len(row) > 4 else None

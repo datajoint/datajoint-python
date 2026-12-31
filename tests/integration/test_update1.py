@@ -8,7 +8,7 @@ import datajoint as dj
 from datajoint import DataJointError
 
 
-class Thing(dj.Manual):
+class Thing(dj.Entry):
     definition = """
     thing   :   int
     ---

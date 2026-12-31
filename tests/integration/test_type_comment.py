@@ -29,6 +29,11 @@ def _plant_column_comment(table, column, sql_type, comment):
     """Set a column comment through SQL and reload the table's heading."""
     conn = table.connection
     adapter = conn.adapter
+    if adapter.backend == "duckdb":
+        # DuckDB takes no parameter in COMMENT ON
+        conn.query(adapter.column_comment_ddl(table.full_table_name, column, comment).replace("%", "%%"))
+        table.__class__._heading = dj.heading.Heading(table_info=table.heading.table_info)
+        return
     if adapter.backend == "postgresql":
         sql = f"COMMENT ON COLUMN {table.full_table_name}.{adapter.quote_identifier(column)} IS %s"
     else:
@@ -55,19 +60,19 @@ def test_line_break_in_comment_type(schema_by_backend, comment):
     schema = schema_by_backend
 
     @schema
-    class Other(dj.Manual):
+    class Other(dj.Entry):
         definition = """
         other : int32
         """
 
     @schema
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -105,7 +110,7 @@ def test_declared_types_round_trip(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32   # subject number
         ---
@@ -113,7 +118,7 @@ def test_declared_types_round_trip(schema_by_backend):
         """
 
     @schema
-    class Sample(dj.Manual):
+    class Sample(dj.Entry):
         definition = """
         -> Subject
         sample_id : uuid
@@ -128,7 +133,7 @@ def test_declared_types_round_trip(schema_by_backend):
         """
 
     @schema
-    class Analysis(dj.Computed):
+    class Analysis(dj.Compute):
         definition = """
         -> Sample
         ---
@@ -161,6 +166,8 @@ def test_declared_types_round_trip(schema_by_backend):
 
     assert _attribute_lines(Job(Analysis()).definition) == ["subject_id : int32", "sample_id : uuid"]
 
+    if not Sample.connection.adapter.supports_alter:
+        return  # the in-memory backend refuses alter()
     Sample.definition = Sample.definition.replace(
         "note = null : varchar(255)", "note = null : varchar(255)\n        size = 0 : int16"
     )
@@ -177,7 +184,7 @@ def test_enum_with_colon_in_values(schema_by_backend):
     schema = schema_by_backend
 
     @schema
-    class Slot(dj.Manual):
+    class Slot(dj.Entry):
         definition = """
         slot_id : int32
         ---

@@ -8,10 +8,11 @@ Semantic matching is applied to all binary operations that match attributes by n
 - Join (A * B): matches on homologous namesakes
 - Restriction (A & B, A - B): matches on homologous namesakes
 - Aggregation (A.aggr(B, ...)): requires homologous namesakes for grouping
-- Union (A + B): requires all namesakes to have matching lineage
+- Union (A + B): matches primary keys, whose attributes should be homologous
 
 If namesake attributes have different lineages (including either being None),
-a DataJointError is raised.
+a join, restriction or aggregation raises a DataJointError. A union issues a
+FutureWarning and returns its result unchanged; a later release will raise an error.
 
 If the ~lineage table doesn't exist for a schema, a warning is issued and
 semantic checking is disabled for operations involving that schema.

@@ -63,7 +63,7 @@ class IdB(dj.Lookup):
     contents = [(i,) for i in range(4)]
 
 
-class B(dj.Computed):
+class B(dj.Compute):
     definition = """
     -> A
     -> IdB
@@ -106,7 +106,7 @@ class IdD(dj.Lookup):
     contents = [(i,) for i in range(4)]
 
 
-class D(dj.Computed):
+class D(dj.Compute):
     definition = """
     -> A
     -> IdD
@@ -121,7 +121,7 @@ class D(dj.Computed):
         self.insert1(dict(key, **random.choice(lookup)))
 
 
-class E(dj.Computed):
+class E(dj.Compute):
     definition = """
     -> B
     -> D
@@ -175,7 +175,7 @@ class E(dj.Computed):
         part_m.insert(dict(key, id_m=m, **random.choice(h_inserts)) for m in range(4))
 
 
-class F(dj.Manual):
+class F(dj.Entry):
     definition = """
     id: int
     ----
@@ -183,7 +183,7 @@ class F(dj.Manual):
     """
 
 
-class G(dj.Computed):
+class G(dj.Compute):
     definition = """ # test downstream of complex master/parts
     -> E
     """
@@ -225,7 +225,7 @@ class Website(dj.Lookup):
         return url_hash
 
 
-class Profile(dj.Manual):
+class Profile(dj.Entry):
     definition = """
     ssn : char(11)
     ---
@@ -290,7 +290,7 @@ class ArgmaxTest(dj.Lookup):
         )
 
 
-class ReservedWord(dj.Manual):
+class ReservedWord(dj.Entry):
     definition = """
     # Test of SQL reserved words
     key : int

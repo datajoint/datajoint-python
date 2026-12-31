@@ -50,23 +50,23 @@ EXPECTED_DESCRIBE = [
 ]
 
 
-class Parent(dj.Manual):
+class Parent(dj.Entry):
     definition = """
     parent_id : int32
     """
 
 
-class Other(dj.Manual):
+class Other(dj.Entry):
     definition = """
     other_id : int32
     """
 
 
-class Child(dj.Manual):
+class Child(dj.Entry):
     definition = CHILD_DEFINITION
 
 
-class ChildCopy(dj.Manual):
+class ChildCopy(dj.Entry):
     definition = CHILD_DEFINITION  # replaced by Child().describe() in the test
 
 
@@ -76,7 +76,7 @@ def schema_indexes(connection_by_backend, db_creds_by_backend):
     test_id = str(int(time.time() * 1000))[-8:]
     schema_name = f"djtest_indexes_{backend}_{test_id}"
     adapter = connection_by_backend.adapter
-    connection_by_backend.query(f"DROP DATABASE IF EXISTS {adapter.quote_identifier(schema_name)}")
+    connection_by_backend.query(adapter.drop_schema_sql(schema_name))
     schema = dj.Schema(schema_name, context=dict(Parent=Parent, Other=Other), connection=connection_by_backend)
     schema(Parent)
     schema(Other)
@@ -131,6 +131,7 @@ def test_redeclare_from_describe(schema_indexes):
         ChildCopy.definition = CHILD_DEFINITION
 
 
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 def test_alter_unchanged_definition(schema_indexes, monkeypatch):
     """alter() with an unchanged definition runs no statement."""
     connection = Child.connection
@@ -170,7 +171,7 @@ def test_expression_index_is_skipped(schema_indexes):
     assert lines == EXPECTED_DESCRIBE
 
 
-class Ordered(dj.Manual):
+class Ordered(dj.Entry):
     # The order of index names differs between backends: MySQL lists INDEX (a, c)
     # first and PostgreSQL lists INDEX (a_b) first. On PostgreSQL, index-name
     # order also differs from declared order.
@@ -185,7 +186,7 @@ class Ordered(dj.Manual):
     """
 
 
-class Unsorted(dj.Manual):
+class Unsorted(dj.Entry):
     # Declared index order differs from index-name order on both backends:
     # index(z) is declared first, and its name sorts after that of index(a).
     definition = """
@@ -198,6 +199,7 @@ class Unsorted(dj.Manual):
     """
 
 
+@pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
 @pytest.mark.parametrize(
     "table, expected",
     [
@@ -225,7 +227,7 @@ def test_alter_ignores_index_order(schema_indexes, monkeypatch, table, expected)
     assert not [s for s in statements if s.lstrip().upper().startswith(("ALTER", "COMMENT", "CREATE", "DROP"))]
 
 
-class ProbeInsertionCurationSessionWithLongTableName(dj.Manual):
+class ProbeInsertionCurationSessionWithLongTableName(dj.Entry):
     # A long table name: idx_<table>_ and the shared "status_" fill PostgreSQL's
     # 63 characters, so both indexes used to get the same name (#1825).
     definition = """

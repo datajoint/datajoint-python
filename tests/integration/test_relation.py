@@ -49,7 +49,7 @@ def test_extra_attribute2(user):
 
 
 def test_missing_definition(schema_any):
-    class MissingDefinition(dj.Manual):
+    class MissingDefinition(dj.Entry):
         definitions = """  # misspelled definition
         id : int
         ---
@@ -168,9 +168,9 @@ def test_skip_duplicates(clean_test_tables, test_no_extra, test):
     test_no_extra.insert(test, ignore_extra_fields=True, skip_duplicates=True)
 
 
-def test_replace(subject):
+def test_skip_duplicates_keeps_row(subject):
     """
-    Test replacing or ignoring duplicate entries
+    skip_duplicates=True keeps the stored row rather than overwriting it
     """
     key = dict(subject_id=7)
     date = "2015-01-01"
@@ -181,9 +181,7 @@ def test_replace(subject):
         dict(key, real_id=7, date_of_birth=date, subject_notes=""),
         skip_duplicates=True,
     )
-    assert date != str((subject & key).fetch1("date_of_birth")), "inappropriate replace"
-    subject.insert1(dict(key, real_id=7, date_of_birth=date, subject_notes=""), replace=True)
-    assert date == str((subject & key).fetch1("date_of_birth")), "replace failed"
+    assert date != str((subject & key).fetch1("date_of_birth")), "inappropriate overwrite"
 
 
 def test_delete_quick(subject):
@@ -273,7 +271,7 @@ def test_table_regexp(schema_any):
         except TypeError:
             return False
 
-    tiers = [dj.Imported, dj.Manual, dj.Lookup, dj.Computed]
+    tiers = [dj.Ingest, dj.Entry, dj.Lookup, dj.Compute]
     for name, rel in getmembers(schema, relation_selector):
         assert re.match(rel.tier_regexp, rel.table_name), "Regular expression does not match for {name}".format(name=name)
         for tier in tiers:

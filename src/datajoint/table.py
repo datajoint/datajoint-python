@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pandas
 
-from . import provenance
+from . import foreign_key_catalog, provenance
 from .condition import AndList, make_condition
 from .declare import alter, declare, parse_foreign_key_reference
 from .dependencies import extract_master, topo_sort
@@ -116,8 +116,22 @@ class Table(QueryExpression):
     def class_name(self):
         return self.__class__.__name__
 
-    # Base tier class names that should not raise errors when heading is None
-    _base_tier_classes = frozenset({"Table", "UserTable", "Lookup", "Manual", "Imported", "Computed", "Part"})
+    @property
+    def tier(self):
+        """
+        The table's tier: ``"Lookup"``, ``"Entry"``, ``"Ingest"`` or ``"Compute"``.
+
+        A part table has its master's tier. ``Manual``, ``Imported`` and
+        ``Computed`` are aliases of ``Entry``, ``Ingest`` and ``Compute``, so a
+        table declared with an old name reports the new one. On a user table
+        class it is also available on the class itself, as in ``Session.tier``.
+        ``None`` when the table has no tier.
+        """
+        from .user_tables import UserTable, _tier_of_class, _tier_of_table_name
+
+        if isinstance(self, UserTable):
+            return _tier_of_class(type(self))
+        return _tier_of_table_name(self._table_name)
 
     @property
     def heading(self):
@@ -126,12 +140,16 @@ class Table(QueryExpression):
 
         Overrides QueryExpression.heading to provide a clear error message
         when the table is not properly associated with an activated schema.
-        For base tier classes (Lookup, Manual, etc.), returns None to support
-        introspection (e.g., help()).
+        For the library's base classes (Lookup, Entry, etc.), returns None to
+        support introspection (e.g., help()).
         """
         if self._heading is None:
-            # Don't raise error for base tier classes - they're used for introspection
-            if self.__class__.__name__ in self._base_tier_classes:
+            from .user_tables import _base_tier_classes
+
+            # Don't raise for the library's own base classes -- they're used for
+            # introspection. Compared by class, not by name, so a user table
+            # named like a tier still gets the error.
+            if type(self) in _base_tier_classes:
                 return None
             raise DataJointError(
                 f"Table `{self.__class__.__name__}` is not properly configured. "
@@ -216,6 +234,13 @@ class Table(QueryExpression):
             leftover_jobs.drop_quick()
 
         sql = _substitute_database(sql, self.database)
+        recorded_foreign_keys = None
+        if self.connection.adapter.records_foreign_keys:
+            # The engine does not enforce these foreign keys; DataJoint records and checks them
+            sql, recorded_foreign_keys = self.connection.adapter.split_foreign_keys(sql)
+            if self.is_declared:
+                # CREATE TABLE IF NOT EXISTS leaves the table as it is, and so its records
+                recorded_foreign_keys = None
         try:
             # Execute pre-DDL statements (e.g., CREATE TYPE for PostgreSQL enums)
             for ddl in pre_ddl:
@@ -228,7 +253,9 @@ class Table(QueryExpression):
             # Execute post-DDL statements (e.g., COMMENT ON for PostgreSQL)
             for ddl in post_ddl:
                 self.connection.query(_substitute_database(ddl, self.database))
-        except AccessError:
+            if recorded_foreign_keys is not None:
+                foreign_key_catalog.record(self.connection, self.full_table_name, recorded_foreign_keys)
+        except AccessError as error:
             # Only suppress if table already exists (idempotent declaration)
             # Otherwise raise - user needs to know about permission issues
             if self.is_declared:
@@ -236,7 +263,7 @@ class Table(QueryExpression):
             raise AccessError(
                 f"Cannot declare table {self.full_table_name}. "
                 f"Check that you have CREATE privilege on schema `{self.database}` "
-                f"and REFERENCES privilege on any referenced parent tables."
+                f"and REFERENCES privilege on any referenced parent tables. {error}"
             ) from None
 
         # Populate lineage table for this table's attributes
@@ -397,11 +424,18 @@ class Table(QueryExpression):
 
         Raises
         ------
+        AccessError
+            If the server refuses the change. The table stays as it was.
         DataJointError
-            If called inside a transaction. On PostgreSQL, alter() runs its
-            statements in a transaction of its own, so that a failure in any of
-            them leaves the table as it was.
+            If called inside a transaction, or on the in-memory backend, whose
+            schemas are revised by declaring them again. On PostgreSQL, alter()
+            runs its statements in a transaction of its own, so that a failure in
+            any of them leaves the table as it was.
         """
+        if not self.connection.adapter.supports_alter:
+            raise DataJointError(
+                "alter() is not available on the in-memory backend: declare the schema again with the new definitions."
+            )
         if self.connection.in_transaction:
             raise DataJointError("Cannot update table declaration inside a transaction, e.g. from inside a populate/make call")
         if context is None:
@@ -448,14 +482,12 @@ class Table(QueryExpression):
                     with self.connection.transaction if adapter.supports_transactional_ddl else contextlib.nullcontext():
                         for statement in sql:
                             self.connection.query(statement)
-                except AccessError:
-                    # skip if no create privilege
-                    pass
-                else:
-                    # reset heading
-                    self.__class__._heading = Heading(table_info=self.heading.table_info)
-                    if prompt:
-                        logger.info("Table altered")
+                except AccessError as error:
+                    raise AccessError(f"Cannot alter table {self.full_table_name}. {error}") from None
+                # reset heading
+                self.__class__._heading = Heading(table_info=self.heading.table_info)
+                if prompt:
+                    logger.info("Table altered")
 
     def _copy_for_projection(self):
         """
@@ -856,12 +888,15 @@ class Table(QueryExpression):
         if len(self & key) != 1:
             raise DataJointError("Update can only be applied to one existing entry.")
         # UPDATE query
-        row = [self.__make_placeholder(k, v) for k, v in row.items() if k not in self.primary_key]
+        row = [self.__make_placeholder(k, v, row=row) for k, v in row.items() if k not in self.primary_key]
         assignments = ",".join(f"{self.adapter.quote_identifier(r[0])}={r[1]}" for r in row)
+        where = make_condition(self, key, set())
+        if self.adapter.records_foreign_keys:
+            foreign_key_catalog.check_update(self, where, {r[0]: (r[1], r[2]) for r in row})
         query = "UPDATE {table} SET {assignments} WHERE {where}".format(
             table=self.full_table_name,
             assignments=assignments,
-            where=make_condition(self, key, set()),
+            where=where,
         )
         self.connection.query(query, args=list(r[2] for r in row if r[2] is not None))
 
@@ -1065,6 +1100,32 @@ class Table(QueryExpression):
         """
         return _staged_insert1(self._plain())
 
+    def _refuse_shared_files(self, rows: QueryExpression, fields: list[str]) -> None:
+        """
+        Refuse an insert from a query on other schemas that fills attributes kept in object storage.
+
+        The server copies the stored references, not the files. Garbage collection
+        of a schema reads the references in that schema, so rows of one schema can
+        share a file, but a file used from another schema could be deleted.
+
+        Raises
+        ------
+        DataJointError
+            If any of the fields is hash-addressed or schema-addressed in this
+            table, and the query selects from a table of another schema.
+        """
+        shared = self._store_backed_fields(fields)
+        others = sorted(rows._source_schemas() - {self.database}) if shared else []
+        if others:
+            raise DataJointError(
+                f"Cannot insert into {self.full_table_name} from a query on another schema "
+                f"({', '.join(f'`{name}`' for name in others)}): the values of "
+                f"{', '.join(f'`{name}`' for name in shared)} are files in object storage, and the new rows would "
+                "share the files of that schema. Fetch the rows and insert them instead, so that they get files "
+                "of their own. First load the values that are fetched as references, "
+                "such as `.load()` for <npy@> and `.read()` or `.download()` for <object@>."
+            )
+
     def insert(
         self,
         rows,
@@ -1085,8 +1146,12 @@ class Table(QueryExpression):
             sequence, or a query expression with the same heading as self, or
             (b) a pathlib.Path object specifying a path relative to the current
             directory with a CSV file, the contents of which will be inserted.
+            A query expression is inserted on the server. If it selects from another
+            schema, it cannot fill an attribute that keeps its values in object
+            storage, such as ``<blob@>`` or ``<npy@>``.
         replace : bool, optional
-            If True, replaces the existing tuple.
+            Removed in DataJoint 2.4. Passing True raises ``DataJointError``
+            and writes nothing. To correct rows, delete them, then insert them.
         skip_duplicates : bool, optional
             If True, silently skip rows with duplicate primary key values.
             On **PostgreSQL**, secondary unique constraint violations still
@@ -1098,8 +1163,11 @@ class Table(QueryExpression):
         ignore_extra_fields : bool, optional
             If False (default), fields that are not in the heading raise error.
         allow_direct_insert : bool, optional
-            Only applies in auto-populated tables. If False (default), insert may
-            only be called from inside the make callback.
+            Only applies in auto-populated tables and their parts. If False (default),
+            insert may only be called from inside the make callback. Elsewhere, an
+            insert into the table raises an error, and an insert into one of its
+            parts issues a ``FutureWarning``; a later release will raise an error
+            for the parts too.
         chunk_size : int, optional
             If set, insert rows in batches of this size. Useful for very large
             inserts to avoid memory issues. Each chunk is a separate transaction.
@@ -1120,11 +1188,15 @@ class Table(QueryExpression):
         ``ignore_extra_fields=True``. An insert from a table, a restriction of one or
         an unhidden table carries the source rows' ``_prov`` when both tables have it.
         """
+        if replace:
+            raise DataJointError(
+                "insert(replace=True) was removed in DataJoint 2.4. "
+                "Delete the rows with delete_quick(), then insert them, in one transaction."
+            )
         if self._declared_heading is not None:
             # an unhidden table inserts as the table: hidden columns stay unwritable
             return self._plain().insert(
                 rows,
-                replace=replace,
                 skip_duplicates=skip_duplicates,
                 ignore_extra_fields=ignore_extra_fields,
                 allow_direct_insert=allow_direct_insert,
@@ -1147,13 +1219,24 @@ class Table(QueryExpression):
             with open(rows, newline="") as data_file:
                 rows = list(csv.DictReader(data_file, delimiter=","))
 
-        # prohibit direct inserts into auto-populated tables
+        # prohibit direct inserts into auto-populated tables; warn for their parts
         if not allow_direct_insert and not getattr(self, "_allow_insert", True):
-            raise DataJointError(
-                "Inserts into an auto-populated table can only be done inside "
-                "its make method during a populate call."
-                " To override, set keyword argument allow_direct_insert=True."
-            )
+            from .user_tables import Part
+
+            if isinstance(self, Part):
+                warnings.warn(
+                    f"Inserting into {self._master.__name__}.{type(self).__name__}, a part of an auto-populated table, "
+                    "outside its master's make() method is deprecated. Insert part rows in the master's make(), "
+                    "or pass allow_direct_insert=True. A later release will raise an error.",
+                    FutureWarning,
+                    stacklevel=_caller_stacklevel(),
+                )
+            else:
+                raise DataJointError(
+                    "Inserts into an auto-populated table can only be done inside "
+                    "its make method during a populate call."
+                    " To override, set keyword argument allow_direct_insert=True."
+                )
 
         if inspect.isclass(rows) and issubclass(rows, QueryExpression):
             rows = rows()  # instantiate if a class
@@ -1170,6 +1253,7 @@ class Table(QueryExpression):
                         f"Attribute {extra} not found. To ignore extra attributes in insert, " "set ignore_extra_fields=True."
                     )
             fields = list(name for name in rows.heading if name in self.heading)
+            self._refuse_shared_files(rows, fields)
             # Carry provenance across rather than leaving the copies NULL. A row
             # copied from another table did not originate here, so the source's
             # record is the true one; re-stamping it with this moment would claim
@@ -1191,11 +1275,14 @@ class Table(QueryExpression):
             else:
                 duplicate = ""
 
-            command = "REPLACE" if replace else "INSERT"
-            query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {rows.make_sql(fields)}{duplicate}"
+            select_sql = rows.make_sql(fields)
+            query = f"INSERT INTO {self.full_table_name} ({quoted_fields}) {select_sql}{duplicate}"
             store_fields = self._store_backed_fields(fields)
             try:
-                if store_fields:
+                if self.adapter.records_foreign_keys:
+                    foreign_key_catalog.check_insert_query(self, fields, select_sql)
+                if store_fields and self.adapter.connects_to_server:
+                    # garbage collection does not run on an in-memory database
                     self._copy_store_references(query, store_fields)
                 else:
                     self.connection.query(query)
@@ -1210,11 +1297,11 @@ class Table(QueryExpression):
                 chunk = list(itertools.islice(rows_iter, chunk_size))
                 if not chunk:
                     break
-                self._insert_rows(chunk, replace, skip_duplicates, ignore_extra_fields)
+                self._insert_rows(chunk, skip_duplicates, ignore_extra_fields)
             return
 
         # Single batch insert (original behavior)
-        self._insert_rows(rows, replace, skip_duplicates, ignore_extra_fields)
+        self._insert_rows(rows, skip_duplicates, ignore_extra_fields)
 
     def _store_backed_fields(self, fields):
         """The fields among ``fields`` whose values reference hash-addressed or schema-addressed store units."""
@@ -1235,8 +1322,8 @@ class Table(QueryExpression):
 
         - PostgreSQL: the copy returns the copied values, and each unit they
           reference has its label cleared and is checked to exist, as for an
-          ``<object>`` value given as metadata. Any failure raises, and a copy
-          made outside a transaction is rolled back.
+          ``<object>`` value given as metadata. Any failure raises and undoes
+          the copy, also inside a transaction that the caller goes on to commit.
         - MySQL: InnoDB holds shared locks on the source rows until the copy's
           transaction ends, at ``REPEATABLE READ`` or ``SERIALIZABLE``. The copy
           raises at ``READ COMMITTED`` or ``READ UNCOMMITTED``, where it takes
@@ -1281,6 +1368,8 @@ class Table(QueryExpression):
         own_transaction = not connection.in_transaction
         if own_transaction:
             connection.start_transaction()
+        else:
+            connection.query("SAVEPOINT dj_copy_references")
         try:
             copied = connection.query(f"{query} RETURNING {returning}").fetchall()
             units = set()
@@ -1294,9 +1383,13 @@ class Table(QueryExpression):
         except BaseException:
             if own_transaction:
                 connection.cancel_transaction()
+            elif connection.is_connected:
+                connection.query("ROLLBACK TO SAVEPOINT dj_copy_references")
             raise
         if own_transaction:
             connection.commit_transaction()
+        else:
+            connection.query("RELEASE SAVEPOINT dj_copy_references")
 
     def _mysql_transaction_isolation(self) -> str:
         """
@@ -1322,7 +1415,7 @@ class Table(QueryExpression):
             return str(row[0])
         return str(connection.query("SELECT @@transaction_isolation").fetchone()[0])
 
-    def _insert_rows(self, rows, replace, skip_duplicates, ignore_extra_fields):
+    def _insert_rows(self, rows, skip_duplicates, ignore_extra_fields):
         """
         Internal helper to insert a batch of rows.
 
@@ -1330,8 +1423,6 @@ class Table(QueryExpression):
         ----------
         rows : iterable
             Iterable of rows to insert.
-        replace : bool
-            If True, use REPLACE instead of INSERT.
         skip_duplicates : bool
             If True, use ON DUPLICATE KEY UPDATE.
         ignore_extra_fields : bool
@@ -1344,6 +1435,8 @@ class Table(QueryExpression):
         self._attach_provenance(rows, field_list)
         if rows:
             try:
+                if self.adapter.records_foreign_keys:
+                    foreign_key_catalog.check_insert_rows(self, rows)
                 # Handle empty field_list (all-defaults insert)
                 if field_list:
                     fields_clause = f"({','.join(self.adapter.quote_identifier(f) for f in field_list)})"
@@ -1356,15 +1449,14 @@ class Table(QueryExpression):
                 else:
                     duplicate = ""
 
-                command = "REPLACE" if replace else "INSERT"
-                if not field_list and self.adapter.backend == "postgresql":
-                    # PostgreSQL has no empty column list; a row of defaults is
+                if not field_list and self.adapter.backend != "mysql":
+                    # PostgreSQL and DuckDB have no empty column list; a row of defaults is
                     # inserted with DEFAULT VALUES, one statement per row.
                     for _ in rows:
-                        self.connection.query(f"{command} INTO {self.from_clause()} DEFAULT VALUES{duplicate}")
+                        self.connection.query(f"INSERT INTO {self.from_clause()} DEFAULT VALUES{duplicate}")
                     return
                 placeholders = ",".join("(" + ",".join(row["placeholders"]) + ")" for row in rows)
-                query = f"{command} INTO {self.from_clause()}{fields_clause} VALUES {placeholders}{duplicate}"
+                query = f"INSERT INTO {self.from_clause()}{fields_clause} VALUES {placeholders}{duplicate}"
                 self.connection.query(
                     query,
                     args=list(itertools.chain.from_iterable((v for v in r["values"] if v is not None) for r in rows)),
@@ -1468,7 +1560,7 @@ class Table(QueryExpression):
               match table primary key.
             - False: Ignore index entirely (drop it).
         **insert_kwargs
-            Passed to insert() - replace, skip_duplicates, ignore_extra_fields,
+            Passed to insert() - skip_duplicates, ignore_extra_fields,
             allow_direct_insert, chunk_size.
 
         Examples
@@ -1543,6 +1635,8 @@ class Table(QueryExpression):
             target = copy.copy(self)
             target._top = None
             return (target & self.keys()).delete_quick(get_count=get_count)
+        if self.adapter.records_foreign_keys:
+            foreign_key_catalog.check_delete(self)
         query = "DELETE FROM " + self.full_table_name + self.where_clause()
         cursor = self.connection.query(query)
         # Use cursor.rowcount (DB-API 2.0 standard, works for both MySQL and PostgreSQL)
@@ -1676,26 +1770,94 @@ class Table(QueryExpression):
         """
         from .delete import run_delete
 
+        build, expected = self._delete_arguments(part_integrity, verify, "delete")
+        counts = run_delete(self.connection, build, transaction, prompt, expected)
+        counts.setdefault(self.full_table_name, 0)
+        return counts
+
+    def delete_iter(
+        self,
+        transaction: bool = True,
+        part_integrity: str = "cascade",
+        verify: dict | None = None,
+    ):
+        """
+        Delete the selected rows and every row that depends on them, one table at a time.
+
+        It deletes the same rows as ``delete()``, in the same order, without a
+        prompt. The caller runs the delete in a ``with`` block, sees the number of
+        rows deleted from each table as it goes, and decides whether to keep the
+        result: leaving the block commits if the loop ran to its end. Leaving the
+        loop with ``break``, an exception, or ``cancel()`` on the result rolls
+        everything back. The locks that the deletes take are held until the block
+        ends, so other sessions that write to the same rows wait until then. Do not
+        declare, alter, or drop tables or schemas in the block: MySQL commits the
+        deletes when it runs such a statement.
+
+        Parameters
+        ----------
+        transaction : bool, optional
+            If True (default), delete in a transaction of its own, opened on
+            entering the block; raises if a transaction is already open. With
+            False, the delete runs in the caller's transaction, if any, and
+            neither commits nor rolls back: ``cancel()`` raises, and leaving the
+            loop early keeps the rows deleted so far as part of the caller's
+            transaction, or deleted for good if there is none.
+        part_integrity : str, optional
+            As for ``delete()``: ``"cascade"`` (default), ``"enforce"``, or
+            ``"ignore"``.
+        verify : dict, optional
+            The expected number of rows deleted from each table, by full table
+            name, as for ``delete()``. If any count differs after the last table,
+            the delete rolls back and raises.
+
+        Returns
+        -------
+        Deletion
+            A context manager and iterator. Each step deletes from one table,
+            leaves first, and gives its full table name and the number of rows
+            deleted; ``rows`` is a dict of these numbers so far.
+
+        Raises
+        ------
+        DataJointError
+            As for ``delete()``, and if a transaction is already open with
+            ``transaction=True``.
+        ValueError
+            Invalid ``part_integrity`` value.
+
+        Examples
+        --------
+        >>> with (Session & {"subject_id": 1}).delete_iter() as deletion:
+        ...     for table, rows in deletion:
+        ...         print(f"{rows} rows deleted from {table}")
+        ...     if input("Keep the result? ") != "yes":
+        ...         deletion.cancel()
+        """
+        from .delete import Deletion
+
+        build, expected = self._delete_arguments(part_integrity, verify, "delete_iter")
+        return Deletion(self.connection, build, transaction, expected)
+
+    def _delete_arguments(self, part_integrity: str, verify, method: str):
+        """Check the arguments of a delete; the function that builds its cascade, and the counts to verify or None."""
         if part_integrity not in ("enforce", "ignore", "cascade"):
             raise ValueError(f"part_integrity must be 'enforce', 'ignore', or 'cascade', got {part_integrity!r}")
         if verify is True:
             raise DataJointError(
-                "Table.delete(verify=True) has no counts to compare with: it builds its own cascade. "
+                f"Table.{method}(verify=True) has no counts to compare with: it builds its own cascade. "
                 "Pass the counts of a preview as a dict, as in "
-                "delete(verify=(Table & cond).cascade().counts()), or delete the preview itself "
-                "with preview.delete(verify=True)."
+                f"{method}(verify=(Table & cond).cascade().counts()), or delete the preview itself "
+                f"with preview.{method}(verify=True)."
             )
         if verify is not None and verify is not False and not isinstance(verify, dict):
             raise DataJointError(f"verify takes a dict of counts, not {verify!r}.")
-        expected = dict(verify) if isinstance(verify, dict) else None
         from .diagram import Diagram
 
         def build():
             return Diagram.expand(self, "down", part_integrity=part_integrity)
 
-        counts = run_delete(self.connection, build, transaction, prompt, expected)
-        counts.setdefault(self.full_table_name, 0)
-        return counts
+        return build, dict(verify) if isinstance(verify, dict) else None
 
     def drop_quick(self):
         """
@@ -1706,10 +1868,8 @@ class Table(QueryExpression):
         ``_name`` and a Compute ``__name`` both map to ``~~name``.
         """
         if self.is_declared:
-            # Clean up lineage entries for this table
-            from .lineage import delete_table_lineages
-
-            delete_table_lineages(self.connection, self.database, self.table_name)
+            if self.adapter.records_foreign_keys:
+                foreign_key_catalog.check_drop_table(self.connection, self.database, self.table_name)
 
             # For PostgreSQL, get enum types used by this table before dropping
             # (we need to query this before the table is dropped)
@@ -1723,9 +1883,27 @@ class Table(QueryExpression):
                 except Exception:
                     pass  # Ignore errors - enum cleanup is best-effort
 
-            query = "DROP TABLE %s" % self.full_table_name
-            self.connection.query(query)
+            try:
+                self.connection.query(f"DROP TABLE {self.full_table_name}")
+            except AccessError as error:
+                raise AccessError(f"Cannot drop table {self.full_table_name}. {error}") from None
+            if adapter.records_foreign_keys:
+                foreign_key_catalog.forget_table(self.connection, self.database, self.table_name)
             logger.info("Dropped table %s" % self.full_table_name)
+
+            # Remove the table's lineage only once the table is gone: if the server
+            # refuses to drop it, the table still needs its lineage.
+            from .lineage import delete_table_lineages
+
+            try:
+                delete_table_lineages(self.connection, self.database, self.table_name)
+            except AccessError as error:
+                if self.connection.in_transaction:
+                    raise  # PostgreSQL then rolls back the drop too
+                logger.warning(
+                    f"Dropped table {self.full_table_name}, but its lineage entries remain. {error}. Before declaring "
+                    "a table of the same name, run schema.rebuild_lineage() as a user who can change them."
+                )
 
             # For PostgreSQL, clean up enum types after dropping the table. An enum
             # type is named by its values and shared by every column in the schema
@@ -1987,7 +2165,7 @@ class Table(QueryExpression):
         ignore_extra_fields : bool, optional
             If True, return None for unknown fields.
         row : dict, optional
-            The full row dict (used for context in codec encoding).
+            The full row dict (gives codecs the primary key values).
 
         Returns
         -------
@@ -2001,7 +2179,7 @@ class Table(QueryExpression):
 
         # Apply adapter encoding with type chain support
         if attr.codec:
-            from .codecs import resolve_dtype
+            from .codecs import _accepts_kwarg, resolve_dtype
 
             # Skip validation and encoding for None values (nullable columns)
             if value is None:
@@ -2012,18 +2190,7 @@ class Table(QueryExpression):
             # Resolve full type chain
             _, type_chain, resolved_store = resolve_dtype(f"<{attr.codec.name}>", store_name=attr.store)
 
-            # Build context dict for schema-addressed codecs
-            # Include _schema, _table, _field, and primary key values
             context = {
-                "_schema": self.database,
-                "_table": self.table_name,
-                "_field": name,
-                "_config": self.connection._config,
-            }
-            # The same four facts, named without underscores, for codecs that
-            # declare `context`. The underscore keys above stay in `key` so that
-            # codecs written against them keep working -- see #1550.
-            codec_context = {
                 "schema": self.database,
                 "table": self.table_name,
                 "field": name,
@@ -2032,32 +2199,25 @@ class Table(QueryExpression):
                 # labels on this connection's clearing session.
                 "connection": self.connection,
             }
-            # Add primary key values from row if available
-            if row is not None:
-                for pk_name in self.primary_key:
-                    if pk_name in row:
-                        context[pk_name] = row[pk_name]
+            # Primary key values from the row, if available
+            key = {pk_name: row[pk_name] for pk_name in self.primary_key if pk_name in row} if row is not None else {}
 
             # Apply encoders from outermost to innermost
             for attr_type in type_chain:
-                # Offer store_name and context only to encoders that declare
-                # them, so a codec written before either existed is called
-                # exactly as it was. The check is cached per codec class.
-                from .codecs import _accepts_kwarg
-
-                encode_fn = type(attr_type).encode
+                # store_name is optional: offer it only to encoders that declare
+                # it. The check is cached per codec class.
                 kwargs = {}
-                if _accepts_kwarg(encode_fn, "store_name"):
+                if _accepts_kwarg(type(attr_type).encode, "store_name"):
                     kwargs["store_name"] = resolved_store
-                if _accepts_kwarg(encode_fn, "context"):
-                    kwargs["context"] = codec_context
-                value = attr_type.encode(value, key=context, **kwargs)
+                value = attr_type.encode(value, key=key, context=context, **kwargs)
 
         # Handle NULL values
         if value is None or (attr.numeric and (value == "" or np.isnan(float(value)))):
             placeholder, value = "DEFAULT", None
         else:
             placeholder = "%s"
+            # What the database would store differently from the servers, or accept silently
+            value = self.adapter.adapt_insert_value(attr, value)
             # UUID - bytes for MySQL's binary(16), text for a native uuid column
             if attr.uuid:
                 if not isinstance(value, uuid.UUID):
@@ -2277,7 +2437,10 @@ def _cancel_interrupted_transaction(conn):
     try:
         conn.cancel_transaction()
     except BaseException as error:
-        logger.warning(f"Could not roll back the delete transaction ({error!r}); closing the connection.")
+        logger.warning(
+            f"Could not roll back the delete transaction ({error!r}); "
+            + ("closing the connection." if conn.adapter.connects_to_server else "rolling back again.")
+        )
         _discard_transaction(conn)
 
 
@@ -2288,7 +2451,18 @@ def _discard_transaction(conn):
 
     Without the reset, the next query would reconnect and then fail with
     "Connection was lost during a transaction".
+
+    An in-memory database is not closed, which would discard all of it: the
+    transaction is rolled back instead.
     """
+    if not conn.adapter.connects_to_server:
+        try:
+            conn.query(conn.adapter.rollback_sql())
+        except Exception as error:
+            logger.debug(f"Rolling back failed ({error!r}).")
+        finally:
+            conn._in_transaction = False
+        return
     try:
         conn.close()
     except Exception as error:
@@ -2322,6 +2496,21 @@ def _is_projection_name(name):
     except (ValueError, SyntaxError):
         return False
     return steps == [("name", "Parent"), ("proj", [], {name: ""})]
+
+
+def _caller_stacklevel() -> int:
+    """
+    The ``stacklevel`` with which the calling function warns about the line that called DataJoint.
+
+    ``insert`` is called directly, through ``insert1`` or ``insert_dataframe``, or at
+    the end of a ``with table.staged_insert1`` block, which ``contextlib`` runs.
+    """
+    level = 1
+    frame = inspect.currentframe().f_back
+    while frame.f_back and frame.f_globals.get("__name__", "").split(".")[0] in ("datajoint", "contextlib"):
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 def lookup_class_name(name, context, depth=3):
@@ -2394,7 +2583,8 @@ class FreeTable(Table):
     def __init__(self, conn, full_table_name):
         self.database, self._table_name = conn.adapter.split_full_table_name(full_table_name)
         self._connection = conn
-        self._support = [full_table_name]
+        # the quoted name, so that a join recognizes the table however its name was given
+        self._support = [self.full_table_name]
         self._heading = Heading(
             table_info=dict(
                 conn=conn,

@@ -4,7 +4,7 @@ import pytest
 import datajoint as dj
 
 
-class ProjData(dj.Manual):
+class ProjData(dj.Entry):
     definition = """
     id : int
     ---

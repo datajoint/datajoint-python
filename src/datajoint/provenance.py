@@ -1,6 +1,6 @@
 """Extrinsic provenance for rows that enter the pipeline from outside.
 
-Inside the pipeline, provenance is structural: a Computed table's row cannot
+Inside the pipeline, a row's origin is structural: a Compute table's row cannot
 exist unless its declared upstream exists, so the foreign-key graph *is* the
 lineage and nothing has to be recorded for it to hold.
 

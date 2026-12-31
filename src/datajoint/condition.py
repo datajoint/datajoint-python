@@ -275,6 +275,41 @@ class _RestrictionAttributes(set):
         self.correlated = set()
 
 
+def nonhomologous_namesakes(expr1: QueryExpression, expr2: QueryExpression) -> list[tuple[str, str | None, str | None]]:
+    """
+    List the namesake attributes of two expressions that do not share a lineage.
+
+    Lineage comes from foreign keys: an attribute that no foreign key brings in (a
+    native secondary attribute, one computed in a projection, or a key that dj.U
+    promotes) has none, and two such namesakes are unrelated, whether or not they
+    are in a key.
+
+    Parameters
+    ----------
+    expr1 : QueryExpression
+        First expression.
+    expr2 : QueryExpression
+        Second expression.
+
+    Returns
+    -------
+    list[tuple[str, str | None, str | None]]
+        The name and its lineage in each expression, sorted by name. Empty if
+        either expression has no ~lineage table to check against, in which case a
+        warning is logged.
+    """
+    if not expr1.heading.lineage_available or not expr2.heading.lineage_available:
+        logger.warning(
+            "Semantic check disabled: ~lineage table not found. "
+            "To enable semantic matching, rebuild lineage with: "
+            "schema.rebuild_lineage()"
+        )
+        return []
+    namesakes = set(expr1.heading.names) & set(expr2.heading.names)
+    lineages = ((name, expr1.heading[name].lineage, expr2.heading[name].lineage) for name in sorted(namesakes))
+    return [(name, lineage1, lineage2) for name, lineage1, lineage2 in lineages if lineage1 is None or lineage1 != lineage2]
+
+
 def assert_join_compatibility(
     expr1: QueryExpression,
     expr2: QueryExpression,
@@ -323,25 +358,7 @@ def assert_join_compatibility(
         )
 
     if semantic_check:
-        # Check if lineage tracking is available for both expressions
-        if not expr1.heading.lineage_available or not expr2.heading.lineage_available:
-            logger.warning(
-                "Semantic check disabled: ~lineage table not found. "
-                "To enable semantic matching, rebuild lineage with: "
-                "schema.rebuild_lineage()"
-            )
-            return
-
-        # Error on non-homologous namesakes. Lineage comes from foreign keys: an
-        # attribute that no foreign key brings in (a native secondary attribute,
-        # one computed in a projection, or a key that dj.U promotes) has none, and
-        # two such namesakes are unrelated, whether or not they are in a key.
-        namesakes = set(expr1.heading.names) & set(expr2.heading.names)
-        for name in sorted(namesakes):
-            lineage1 = expr1.heading[name].lineage
-            lineage2 = expr2.heading[name].lineage
-            if lineage1 is not None and lineage1 == lineage2:
-                continue
+        for name, lineage1, lineage2 in nonhomologous_namesakes(expr1, expr2):
             if lineage1 is None and lineage2 is None:
                 raise DataJointError(
                     f"Cannot join on attribute `{name}`: neither side inherits it through a foreign key, "
@@ -375,6 +392,16 @@ def _not_exists(adapter, operand: QueryExpression, attributes: list[str]) -> str
     q = adapter.quote_identifier
     keys = [q(f"$k{i}") for i in range(len(attributes))]
     renamed = ", ".join(f"{q(a)} AS {k}" for a, k in zip(attributes, keys))
+    if adapter.backend == "duckdb":
+        # In a correlated subquery, DuckDB reads an outer column named user, current_date and
+        # the like as the function of that name, even quoted. The same condition without
+        # outer names: values that are not NULL and are among the operand's.
+        names = [q(a) for a in attributes]
+        return (
+            f"NOT COALESCE({' AND '.join(f'{name} IS NOT NULL' for name in names)} AND ({', '.join(names)}) IN "
+            f"(SELECT {', '.join(keys)} FROM (SELECT {renamed} FROM ({operand.make_sql(attributes)}) AS {q('$s')}) "
+            f"AS {q('$r')} WHERE {' AND '.join(f'{k} IS NOT NULL' for k in keys)}), FALSE)"
+        )
     match = " AND ".join(f"{q('$r')}.{k} = {q(a)}" for a, k in zip(attributes, keys))
     return (
         f"NOT EXISTS (SELECT 1 FROM (SELECT {renamed} FROM ({operand.make_sql(attributes)}) AS {q('$s')}) "
@@ -464,6 +491,9 @@ def make_condition(
 
         if not is_json_path:
             k = adapter.quote_identifier(k)
+        if is_json_path and adapter.backend == "duckdb" and not key_match["type"] and isinstance(v, (dict, list)):
+            # DuckDB writes extracted JSON without spaces: compare as JSON, not as text
+            return adapter.json_path_equals(key_match["attr"], key_match["path"], json.dumps(v, ensure_ascii=False))
         if is_json_path and isinstance(v, dict):
             # Keep non-ASCII characters as they are: the server renders the stored
             # JSON with the characters themselves, not as \u escapes.
@@ -499,13 +529,7 @@ def make_condition(
                 list,
             ),
         ):
-            text = str(v)
-            if isinstance(v, list) and adapter.backend == "postgresql" and "\\" in text:
-                # An E'' literal reads backslashes the same way whether or not
-                # standard_conforming_strings is on.
-                escaped = text.replace("\\", "\\\\").replace("'", "''").replace("%", "%%")
-                return f"{k}=E'{escaped}'"
-            return f"{k}={literal(text)}"
+            return f"{k}={literal(str(v))}"
         if isinstance(v, datetime.timedelta):
             # MySQL fetches a time attribute as a timedelta. str(v) is not a TIME literal
             # ("1 day, 2:00:00"), so write [-]HH:MM:SS[.ffffff] with hours past 24.
@@ -516,10 +540,6 @@ def make_condition(
             text = f"{sign}{hours:02d}:{minutes:02d}:{seconds:02d}" + (f".{microseconds:06d}" if microseconds else "")
             return f"{k}={literal(text)}"
         if isinstance(v, str):
-            if adapter.backend == "postgresql":
-                # Backslashes are doubled as in previous releases so that string
-                # restrictions keep matching the same rows.
-                v = v.replace("\\", "\\\\")
             return f"{k}={literal(v)}"
         if isinstance(v, (numbers.Number, numpy.number, numpy.bool_)):
             text = f"{v}"
@@ -702,6 +722,11 @@ _QUOTED_IDENTIFIER = {
     "postgresql": re.compile(r'"((?:[^"]|"")*)"'),
 }
 _IDENTIFIER_QUOTE = {"mysql": "`", "postgresql": '"'}
+
+# DuckDB reads quotes, backslashes, E'' literals and dollar quoting as PostgreSQL does
+_QUOTED_TEXT["duckdb"] = _QUOTED_TEXT["postgresql"]
+_QUOTED_IDENTIFIER["duckdb"] = _QUOTED_IDENTIFIER["postgresql"]
+_IDENTIFIER_QUOTE["duckdb"] = _IDENTIFIER_QUOTE["postgresql"]
 
 
 def strip_literals(sql_expression: str, backend: str = "mysql") -> str:

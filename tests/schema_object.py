@@ -7,7 +7,7 @@ import datajoint as dj
 LOCALS_OBJECT = locals()
 
 
-class ObjectFile(dj.Manual):
+class ObjectFile(dj.Entry):
     """Table for testing object type with files."""
 
     definition = """
@@ -17,7 +17,7 @@ class ObjectFile(dj.Manual):
     """
 
 
-class ObjectFolder(dj.Manual):
+class ObjectFolder(dj.Entry):
     """Table for testing object type with folders."""
 
     definition = """
@@ -27,7 +27,7 @@ class ObjectFolder(dj.Manual):
     """
 
 
-class ObjectMultiple(dj.Manual):
+class ObjectMultiple(dj.Entry):
     """Table for testing multiple object attributes."""
 
     definition = """
@@ -38,7 +38,7 @@ class ObjectMultiple(dj.Manual):
     """
 
 
-class ObjectWithOther(dj.Manual):
+class ObjectWithOther(dj.Entry):
     """Table for testing object type with other attributes."""
 
     definition = """

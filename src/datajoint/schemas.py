@@ -14,6 +14,7 @@ import types
 import warnings
 from typing import TYPE_CHECKING, Any
 
+from . import foreign_key_catalog
 from .errors import AccessError, DataJointError
 from .instance import _get_singleton_connection
 
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
 from .heading import Heading
 from .jobs import Job
 from .table import FreeTable, lookup_class_name
-from .user_tables import Computed, Imported, Lookup, Manual, Part, _get_tier, is_tier
+from .user_tables import Compute, Entry, Ingest, Lookup, Part, _get_tier, is_tier
 from .utils import to_camel_case, user_choice
 
 logger = logging.getLogger(__name__.split(".")[0])
@@ -94,7 +95,7 @@ class _Schema:
     --------
     >>> schema = dj.Schema('my_schema')
     >>> @schema
-    ... class Session(dj.Manual):
+    ... class Session(dj.Entry):
     ...     definition = '''
     ...     session_id : int
     ...     '''
@@ -198,6 +199,7 @@ class _Schema:
                 DeprecationWarning,
                 stacklevel=2,
             )
+        self.connection.adapter.validate_schema_name(schema_name)
         self.database = schema_name
         if create_schema is not None:
             self.create_schema = create_schema
@@ -218,10 +220,10 @@ class _Schema:
             try:
                 create_sql = self.connection.adapter.create_schema_sql(schema_name)
                 self.connection.query(create_sql)
-            except AccessError:
-                raise DataJointError(
-                    "Schema `{name}` does not exist and could not be created. Check permissions.".format(name=schema_name)
-                )
+            except AccessError as error:
+                raise AccessError(
+                    f"Schema `{schema_name}` does not exist, or you have no access to it, and it could not be created. {error}"
+                ) from None
         self.connection.register(self)
 
         # decorate all tables already decorated
@@ -367,7 +369,7 @@ class _Schema:
         Create Python table classes for tables in the schema.
 
         Introspects the database schema and creates appropriate Python classes
-        (Lookup, Manual, Imported, Computed, Part) for tables that don't have
+        (Lookup, Entry, Ingest, Compute, Part) for tables that don't have
         corresponding classes in the target namespace.
 
         Parameters
@@ -391,7 +393,7 @@ class _Schema:
             for row in self.connection.query(adapter.list_tables_sql(self.database))
             if lookup_class_name(adapter.make_full_table_name(self.database, row[0]), into, 0) is None
         ]
-        master_classes = (Lookup, Manual, Imported, Computed)
+        master_classes = (Lookup, Entry, Ingest, Compute)
         part_tables = []
         for table_name in tables:
             class_name = to_camel_case(table_name)
@@ -440,14 +442,17 @@ class _Schema:
             logger.info("Schema named `{database}` does not exist. Doing nothing.".format(database=self.database))
         elif not prompt or user_choice("Proceed to delete entire schema `%s`?" % self.database, default="no") == "yes":
             logger.debug("Dropping `{database}`.".format(database=self.database))
+            records_foreign_keys = self.connection.adapter.records_foreign_keys
+            if records_foreign_keys:
+                foreign_key_catalog.check_drop_schema(self.connection, self.database)
             try:
                 drop_sql = self.connection.adapter.drop_schema_sql(self.database)
                 self.connection.query(drop_sql)
+                if records_foreign_keys:
+                    foreign_key_catalog.forget_schema(self.connection, self.database)
                 logger.debug("Schema `{database}` was dropped successfully.".format(database=self.database))
-            except AccessError:
-                raise AccessError(
-                    "An attempt to drop schema `{database}` has failed. Check permissions.".format(database=self.database)
-                )
+            except AccessError as error:
+                raise AccessError(f"Cannot drop schema `{self.database}`. {error}") from None
 
     @property
     def exists(self) -> bool:
@@ -552,7 +557,7 @@ class _Schema:
             full_name = adapter.make_full_table_name(self.database, table_name)
             table = FreeTable(self.connection, full_name)
             tier = _get_tier(table.full_table_name)
-            if tier in (Computed, Imported):
+            if tier in (Ingest, Compute):
                 # Compute expected job table name: ~~base_name
                 base_name = table_name.lstrip("_")
                 job_table_name = f"~~{base_name}"
@@ -572,7 +577,9 @@ class _Schema:
         table exists.
 
         A table whose jobs table cannot be declared is reported with a warning
-        and skipped, so the others are still declared.
+        and skipped, so the others are still declared. A jobs table that does not
+        match (see ``Job.check_heading``) is reported too: drop it
+        first, or drop them all with ``for jobs in schema.jobs: jobs.drop()``.
 
         Returns
         -------
@@ -586,9 +593,12 @@ class _Schema:
         declared = []
         for table_name in self.list_tables():
             full_name = adapter.make_full_table_name(self.database, table_name)
-            if _get_tier(full_name) in (Computed, Imported):
+            if _get_tier(full_name) in (Compute, Ingest):
+                table = FreeTable(self.connection, full_name)
                 try:
-                    jobs = declare_jobs_table(FreeTable(self.connection, full_name))
+                    jobs = declare_jobs_table(table)
+                    if jobs is None:
+                        Job(table).check_heading()
                 except DataJointError as error:
                     logger.warning(f"The jobs table of {full_name} could not be declared: {error}")
                     continue
@@ -622,7 +632,7 @@ class _Schema:
         """
         Find the actual SQL table name for a given base name.
 
-        Handles tier prefixes: Manual (none), Lookup (#), Imported (_), Computed (__).
+        Handles tier prefixes: Entry (none), Lookup (#), Ingest (_), Compute (__).
 
         Parameters
         ----------

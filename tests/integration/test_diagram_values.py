@@ -103,7 +103,7 @@ def test_constructor_holds_the_rows_of_a_restricted_table(k):
     d = dj.Diagram(Recording.Channel & {"channel": 1})
     assert set(d.tables) == names(Recording, Recording.Channel)
     assert d.counts() == {Recording.full_table_name: 0, Recording.Channel.full_table_name: 1}
-    assert not d._closed_down and not d._closed_up
+    assert not d.is_closed("down") and not d.is_closed("up")
 
 
 def test_tables_is_read_only(k):
@@ -133,8 +133,8 @@ def test_difference_keeps_every_node_and_removes_rows_by_membership(k):
     # a cascade minus a trace is closed downward; minus a cascade it is not
     cascade = (Subject & {"subject_id": 1}).cascade()
     trace = (k["Trial"] & {"subject_id": 1, "session_id": 2, "trial_id": 1}).trace()
-    assert (cascade - trace)._closed_down
-    assert not (cascade - (Session & {"session_id": 2}).cascade())._closed_down
+    assert (cascade - trace).is_closed("down")
+    assert not (cascade - (Session & {"session_id": 2}).cascade()).is_closed("down")
     counts = (cascade - trace).counts()
     assert counts[Subject.full_table_name] == 0 and counts[Session.full_table_name] == 1
 
@@ -220,14 +220,83 @@ def test_cascade_and_trace_are_expand(k):
     seed = Session & {"subject_id": 1}
     assert seed.cascade().counts() == dj.Diagram.expand(seed, "down").counts()
     assert seed.trace().counts() == dj.Diagram.expand(seed, "up").counts()
-    assert seed.cascade()._closed_down and not seed.cascade()._closed_up
-    assert seed.trace()._closed_up and not seed.trace()._closed_down
-    assert not seed.cascade(max_steps=5)._closed_down
+    assert seed.cascade().is_closed("down") and not seed.cascade().is_closed("up")
+    assert seed.trace().is_closed("up") and not seed.trace().is_closed("down")
+    assert not seed.cascade(max_steps=5).is_closed("down")
     # the constructor's diagram as the seed gives the same expansion
     assert dj.Diagram.expand(dj.Diagram(seed), "down").counts() == seed.cascade().counts()
     # nothing is passed upward: an empty seed traces to nothing (K5)
     assert (Session & {"subject_id": 4}).trace().counts()[Subject.full_table_name] == 0
     assert (Session & {"subject_id": 4}).cascade().counts()[Session.full_table_name] == 0
+
+
+def _built(k):
+    """Diagrams by how they are built, with whether each is closed (downward, upward)."""
+    Subject, Session, Trial, Unrelated = k["Subject"], k["Session"], k["Trial"], k["Unrelated"]
+    down, up = (Session & {"subject_id": 1}).cascade(), (Session & {"subject_id": 1}).trace()
+    down2, up2 = (Subject & {"subject_id": 2}).cascade(), (Trial & {"trial_id": 1}).trace()
+    table = dj.Diagram(Session)
+    return {
+        "Diagram(table)": (table, (False, False)),
+        "Diagram(restricted table)": (dj.Diagram(Session & {"subject_id": 1}), (False, False)),
+        "Diagram(schema)": (dj.Diagram(k["schema"]), (False, False)),
+        "Diagram(diagram)": (dj.Diagram(down), (True, False)),
+        "from_sequence": (dj.Diagram.from_sequence([Session, Trial]), (False, False)),
+        "cascade": (down, (True, False)),
+        "trace": (up, (False, True)),
+        "cascade, ignore": ((Session & {"subject_id": 1}).cascade(part_integrity="ignore"), (True, False)),
+        "cascade, max_steps": (Session.cascade(max_steps=9), (False, False)),
+        "trace, max_steps": (Session.trace(max_steps=9), (False, False)),
+        "down, then up": (dj.Diagram.expand(down, "up"), (False, True)),
+        "up, then down": (dj.Diagram.expand(up, "down"), (True, False)),
+        "expand a pruned diagram": (dj.Diagram.expand(down.prune(), "down"), (True, False)),
+        "down + down": (down + down2, (True, False)),
+        "up + up": (up + up2, (False, True)),
+        "down + up": (down + up, (False, False)),
+        "down + table": (down + Session, (False, False)),
+        "down * down": (down * down2, (True, False)),
+        "up * up": (up * up2, (False, True)),
+        "down * up": (down * up, (False, False)),
+        "down - up": (down - up2, (True, False)),
+        "up - down": (up - down2, (False, True)),
+        "down - down": (down - down2, (False, False)),
+        "up - up": (up - up2, (False, False)),
+        "down - table": (down - Session, (False, False)),
+        "remove a table": (down.remove(Trial), (False, False)),
+        "remove nothing": (down.remove(Unrelated), (True, False)),
+        "remove nothing, up": (up.remove(Unrelated), (False, True)),
+        "prune": (down.prune(), (False, False)),
+        "prune, up": (up.prune(), (False, False)),
+        "prune nothing": (Unrelated.cascade().prune(), (False, False)),
+        "collapse": (down.collapse(), (True, False)),
+        "collapse, up": (up.collapse(), (False, True)),
+    }
+
+
+def test_is_closed(k):
+    built = _built(k)
+    assert {name: (d.is_closed("down"), d.is_closed("up")) for name, (d, _) in built.items()} == {
+        name: closed for name, (_, closed) in built.items()
+    }
+    for direction in ("both", "Down", "", None, True):
+        with pytest.raises(ValueError, match='direction must be "down" or "up"'):
+            built["cascade"][0].is_closed(direction)
+
+
+def test_delete_accepts_the_diagrams_closed_downward(k):
+    """delete() refuses a diagram for not being closed exactly when is_closed("down") is False."""
+
+    class Undo(Exception):
+        pass
+
+    for name, (d, _) in _built(k).items():
+        if d.is_closed("down"):
+            with pytest.raises(Undo), d._connection.transaction:
+                d.delete(transaction=False, prompt=False)
+                raise Undo
+        else:
+            with pytest.raises(DataJointError, match="cannot be deleted: it is not closed downward"):
+                d.delete(prompt=False)
 
 
 def test_bounded_expansions(k):
@@ -270,9 +339,9 @@ def test_remove_takes_out_whole_groups(k):
     assert full.remove(k["schema"]).tables == ()
     cascade = (Session & {"subject_id": 1}).cascade()
     assert cascade.remove(Unrelated).tables == cascade.tables  # disjoint: nothing removed
-    assert cascade.remove(Unrelated)._closed_down
+    assert cascade.remove(Unrelated).is_closed("down")
     removed = cascade.remove(dj.Diagram(Recording))
-    assert not removed._closed_down and Session.full_table_name in removed.tables
+    assert not removed.is_closed("down") and Session.full_table_name in removed.tables
     with pytest.raises(DataJointError, match="whole tables"):
         full.remove(Session & {"subject_id": 1})
 
@@ -294,7 +363,7 @@ def test_collapse_changes_only_drawing(k):
     d = (k["Subject"] & {"subject_id": 1}).cascade()
     collapsed = d.collapse()
     assert collapsed.counts() == d.counts()
-    assert collapsed._closed_down
+    assert collapsed.is_closed("down")
     assert collapsed._expanded_nodes == set()
 
 
@@ -336,6 +405,7 @@ def test_all_rows_propagate_down_along_required_foreign_keys(k):
     assert up.counts()[Subject.full_table_name] == 3  # not subject 4, which has no sessions
 
 
+@pytest.mark.requires_server(reason="the test opens a second session on the same database")
 def test_bounded_expansion_loads_only_the_schemas_its_steps_reach(connection_by_backend, db_creds_by_backend):
     """dj.Diagram.expand(..., max_steps=n) loads the schemas within n foreign keys; without it, all reachable ones."""
     backend = db_creds_by_backend["backend"]

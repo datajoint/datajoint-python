@@ -8,8 +8,10 @@ to support multiple database backends (MySQL, PostgreSQL, etc.) in DataJoint.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import re
 from abc import ABC, abstractmethod
+from types import ModuleType
 from typing import Any, NamedTuple
 
 from ..errors import DataJointError
@@ -137,6 +139,41 @@ def parse_json_type(annotation: str) -> JsonType:
         raise DataJointError(f"JSON path type `{annotation}`: only string types take a character set or collation.")
     args = f"({match['args']})" if match["args"] else ""
     return JsonType(name, args, match["zone"] and match["zone"].lower(), match["charset"], match["collate"])
+
+
+def import_driver(module: str, backend: str, extra: str) -> ModuleType:
+    """
+    Import a database driver, or name the extra that installs it.
+
+    Database drivers are optional extras, so adapters import them when they are
+    created rather than when ``datajoint`` is imported.
+
+    Parameters
+    ----------
+    module : str
+        Import name of the driver, e.g. ``'pymysql'`` or ``'psycopg2'``.
+    backend : str
+        Backend name for the error message, e.g. ``'MySQL'``.
+    extra : str
+        The ``datajoint`` extra that installs the driver, e.g. ``'mysql'``.
+
+    Returns
+    -------
+    ModuleType
+        The imported driver module.
+
+    Raises
+    ------
+    DataJointError
+        If the driver is not installed.
+    """
+    try:
+        return importlib.import_module(module)
+    except ImportError as error:
+        raise DataJointError(
+            f"The {backend} backend requires the {module} driver, which is not installed. "
+            f'Install it with: pip install "datajoint[{extra}]"'
+        ) from error
 
 
 # Keys accepted in a ``use_tls`` dict, for every backend (PyMySQL ``ssl`` names)
@@ -273,9 +310,82 @@ class DatabaseAdapter(ABC):
         Returns
         -------
         str
-            Backend name: 'mysql' or 'postgresql'.
+            Backend name: 'mysql', 'postgresql', or 'duckdb'.
         """
         ...
+
+    @property
+    def connects_to_server(self) -> bool:
+        """
+        Whether the backend is a database server reached with credentials.
+
+        True for MySQL and PostgreSQL. False for the in-memory backend, whose
+        database lives in the process: it takes no host, user, or password, and
+        a closed connection cannot be reopened.
+
+        Returns
+        -------
+        bool
+            True for server backends.
+        """
+        return True
+
+    @property
+    def records_foreign_keys(self) -> bool:
+        """
+        Whether DataJoint records and checks foreign keys itself.
+
+        False for MySQL and PostgreSQL, which declare and enforce them. True for
+        the in-memory backend, whose engine cannot serve foreign keys across
+        schemas or cascading deletes: DataJoint keeps the foreign keys in a
+        hidden table and checks them on insert, update, delete, and drop (see
+        ``datajoint.foreign_key_catalog``).
+
+        Returns
+        -------
+        bool
+            False for server backends.
+        """
+        return False
+
+    def validate_schema_name(self, schema_name: str) -> None:
+        """
+        Raise if the backend cannot hold a schema of this name.
+
+        Parameters
+        ----------
+        schema_name : str
+            Name of the schema to activate.
+
+        Raises
+        ------
+        DataJointError
+            If the name is reserved by the backend. The servers reserve none.
+        """
+
+    def adapt_insert_value(self, attr: Any, value: Any) -> Any:
+        """
+        Adjust a value to insert where the backend would store it differently from
+        the servers, or accept a value they refuse.
+
+        Parameters
+        ----------
+        attr : Attribute
+            The attribute inserted into.
+        value : Any
+            The value, not None.
+
+        Returns
+        -------
+        Any
+            The value to insert. The servers take every value as given.
+
+        Raises
+        ------
+        DataJointError
+            If the value is refused.
+        """
+        return value
 
     @abstractmethod
     def get_cursor(self, connection: Any, as_dict: bool = False) -> Any:
@@ -649,6 +759,22 @@ class DatabaseAdapter(ABC):
         """
         ...
 
+    def add_column_clause(self, column_sql: str) -> str:
+        """
+        The ALTER TABLE clause that adds a column.
+
+        Parameters
+        ----------
+        column_sql : str
+            The compiled column declaration (``format_column_definition``).
+
+        Returns
+        -------
+        str
+            ``ADD COLUMN`` followed by the declaration.
+        """
+        return f"ADD COLUMN {column_sql}"
+
     @abstractmethod
     def add_comment_sql(
         self,
@@ -696,7 +822,7 @@ class DatabaseAdapter(ABC):
         columns : list[str]
             Column names to insert.
         on_duplicate : str, optional
-            Duplicate handling: 'ignore', 'replace', 'update', or None.
+            Duplicate handling: 'ignore', 'update', or None.
 
         Returns
         -------
@@ -835,7 +961,9 @@ class DatabaseAdapter(ABC):
         clearing the pending list as it reads.
 
         Backends that spell column types inline (MySQL) have none. PostgreSQL
-        overrides this to emit CREATE TYPE for enums registered while parsing.
+        overrides this to emit CREATE TYPE for enums registered while parsing,
+        and DuckDB to emit CREATE SEQUENCE for ``auto_increment`` columns: the
+        name is historical, and the hook covers any object a column needs.
 
         Parameters
         ----------
@@ -863,6 +991,10 @@ class DatabaseAdapter(ABC):
             True for MySQL, False for PostgreSQL.
         """
         return True  # Default for MySQL, override in PostgreSQL
+
+    #: Whether ``Table.alter()`` can change a declared table. The in-memory
+    #: backend refuses it: its schemas are revised by declaring them again.
+    supports_alter = True
 
     @property
     def supports_transactional_ddl(self) -> bool:

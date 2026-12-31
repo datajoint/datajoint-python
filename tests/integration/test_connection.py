@@ -9,7 +9,7 @@ import datajoint as dj
 from datajoint import DataJointError
 
 
-class Subjects(dj.Manual):
+class Subjects(dj.Entry):
     definition = """
     #Basic subject
     subject_id                  : int      # unique subject id

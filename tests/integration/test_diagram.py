@@ -161,9 +161,9 @@ def test_prune_after_expand(schema_simp_pop):
 def test_prune_on_cascade_is_not_closed_downward(schema_simp_pop):
     """prune() applies to a cascade; its result is neither closed downward nor closed upward."""
     cascaded = (A & "id_a=0").cascade()
-    assert cascaded._closed_down
+    assert cascaded.is_closed("down")
     pruned = cascaded.prune()
-    assert not pruned._closed_down and not pruned._closed_up
+    assert not pruned.is_closed("down") and not pruned.is_closed("up")
 
 
 def test_prune_idempotent(schema_simp_pop):

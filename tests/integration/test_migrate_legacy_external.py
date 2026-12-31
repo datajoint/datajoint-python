@@ -340,7 +340,7 @@ def _schema_v2(schema014, store="raw"):
     v2 = dj.Schema(f"{schema014.database}_v2", connection=schema014.connection)
 
     @v2
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = f"""
         recording_id : int32
         ---
@@ -407,7 +407,7 @@ def test_copy_table_data_refuses_other_codec(schema014, raw_store):
     v2 = dj.Schema(f"{schema014.database}_v2", connection=schema014.connection)
 
     @v2
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = """
         recording_id : int32
         ---
@@ -662,7 +662,7 @@ def test_copy_table_data_from_a_copy(schema014, copy014, raw_store):
 
 
 def _014_files(legacy_store, db):
-    return {str(path.relative_to(legacy_store)) for path in (legacy_store / db).rglob("*") if path.is_file()}
+    return {path.relative_to(legacy_store).as_posix() for path in (legacy_store / db).rglob("*") if path.is_file()}
 
 
 def test_gc_root_level_layout_skips_schema_with_tracking_tables(schema014, legacy_store):
@@ -736,12 +736,13 @@ def test_gc_root_level_layout_keeps_files_a_copy_references(schema014, copy014, 
     assert Path((recording & {"recording_id": 1}).fetch1("report")).read_bytes() == REPORT
 
 
+@pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
 def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backend, prefix, legacy_store):
     """
     A copy's migrated values point under the original's name. Collecting the
     original alone keeps the 0.14-named and top-level files and the original's
     own <filepath@> files; a file in a subfolder that only the copy references
-    is kept when the copy is collected too.
+    is kept when the copy is collected too, or named in reference_schemas.
     """
     dj.config.stores["legacy"]["schema_prefix"] = ""
     original = dj.Schema(f"{prefix}_gc_original_{backend}", connection=connection_by_backend)
@@ -749,7 +750,7 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
     db = original.database
 
     @original
-    class Note(dj.Manual):
+    class Note(dj.Entry):
         definition = """
         note_id : int32
         ---
@@ -757,7 +758,7 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
         """
 
     @copy
-    class Recording(dj.Manual):
+    class Recording(dj.Entry):
         definition = """
         recording_id : int32
         ---
@@ -807,9 +808,12 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
         set_metadata(2, "signal", {"hash": _legacy_hash(_md5(COUNTS_BLOB)), "path": counts_path, "size": len(COUNTS_BLOB)})
         files = _014_files(legacy_store, db)
 
-        # The original alone: the scan reads every schema, so the file in a
-        # subfolder that only the copy references is still kept
-        assert GarbageCollector(original, store="legacy").collect()["orphaned_schema_paths"] == [stray]
+        # The original alone: the file in a subfolder that only the copy references
+        # is kept when the copy is named in reference_schemas
+        collector = GarbageCollector(original, store="legacy")
+        assert set(collector.collect()["orphaned_schema_paths"]) == {stray, raw_path}
+        collector = GarbageCollector(original, store="legacy", reference_schemas=[copy])
+        assert collector.collect()["orphaned_schema_paths"] == [stray]
 
         collector = GarbageCollector(original, copy, store="legacy")
         assert collector.collect()["orphaned_schema_paths"] == [stray]
@@ -825,6 +829,7 @@ def test_gc_root_level_layout_copy_on_both_backends(connection_by_backend, backe
         original.drop(prompt=False)
 
 
+@pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
 def test_gc_root_level_layout_normalizes_filepath_references(connection_by_backend, backend, prefix, legacy_store):
     """<filepath@> values stored with ./ or // still count as references to the files they read."""
     dj.config.stores["legacy"]["schema_prefix"] = ""
@@ -832,7 +837,7 @@ def test_gc_root_level_layout_normalizes_filepath_references(connection_by_backe
     db = schema.database
 
     @schema
-    class Note(dj.Manual):
+    class Note(dj.Entry):
         definition = """
         note_id : int32
         ---
@@ -869,7 +874,7 @@ def test_migrated_attachment_reads(connection_by_backend, backend, prefix, legac
     schema = dj.Schema(f"{prefix}_legacy_attach_{backend}", connection=connection_by_backend)
 
     @schema
-    class Document(dj.Manual):
+    class Document(dj.Entry):
         definition = """
         doc_id : int32
         ---

@@ -167,6 +167,7 @@ class TestMySQLTLSParameters:
             required=mock.Mock(name="TLSRequiredConnection"),
         )
         mocks["required"].return_value.server_capabilities = CLIENT.SSL
+        MySQLAdapter()  # imports the driver and defines the TLS classes replaced below
         monkeypatch.setattr(mysql_adapter.client, "connect", mocks["plain"])
         monkeypatch.setattr(mysql_adapter, "_TLSPreferredConnection", mocks["preferred"])
         monkeypatch.setattr(mysql_adapter, "_TLSRequiredConnection", mocks["required"])
@@ -671,16 +672,16 @@ class TestPostgreSQLDefaultFallback:
         server = fake_server(lambda sock, received: received.extend(sock.recv(8)))
 
         def slow_refusal(**kwargs):
-            time.sleep(0.6)
+            time.sleep(1.2)
             raise psycopg2.OperationalError(self.LOCALIZED_REFUSAL)
 
         connect.side_effect = slow_refusal
         started = time.monotonic()
         with pytest.raises(psycopg2.OperationalError):
             PostgreSQLAdapter().connect(
-                host="127.0.0.1", port=server.port, user="alice", password="secret", use_tls=None, connect_timeout=1
+                host="127.0.0.1", port=server.port, user="alice", password="secret", use_tls=None, connect_timeout=2
             )
-        assert time.monotonic() - started < 1.35  # 1 second, not 0.6 + 1
+        assert time.monotonic() - started < 2.9  # 2 seconds, not 1.2 + 2, with time to spare on a busy machine
         assert connect.call_count == 1
         server.close()
         assert [bytes(r) for r in server.received] == [struct.pack("!ii", 8, 80877103)]
@@ -776,8 +777,9 @@ class TestConnectionUseTLS:
 
     def test_connection_error_is_not_retried(self, dj, adapter):
         adapter.connect.side_effect = pymysql.err.OperationalError(1045, "Access denied")
+        # An explicit backend keeps the adapter's error as raised (no default-backend hint).
         with pytest.raises(pymysql.err.OperationalError):
-            dj.Connection("localhost", "alice", "secret", 5432, None)
+            dj.Connection("localhost", "alice", "secret", 5432, None, backend="postgresql")
         assert adapter.connect.call_count == 1
 
     @pytest.mark.parametrize(

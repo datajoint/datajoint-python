@@ -30,10 +30,10 @@ Examples
 >>> import datajoint as dj
 >>> dj.config.database.host
 'localhost'
->>> dj.config.database.backend
-'mysql'
->>> dj.config.database.port  # Auto-detects: 3306 for MySQL, 5432 for PostgreSQL
-3306
+>>> dj.config.database.backend  # PostgreSQL is the default; set 'mysql' for a MySQL server
+'postgresql'
+>>> dj.config.database.port  # Follows the backend unless set: 5432 for PostgreSQL, 3306 for MySQL
+5432
 >>> with dj.config.override(safemode=False):
 ...     # dangerous operations here
 ...     pass
@@ -56,6 +56,7 @@ import copy
 import json
 import logging
 import os
+import re
 import stat
 import warnings
 from contextlib import contextmanager
@@ -68,18 +69,41 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .errors import DataJointError
 
+# An amount of memory in the units DuckDB reads (decimal: B, KB, MB, GB, TB, also
+# written K, M, G, T or kilobytes, megabytes, ...; binary: KiB, MiB, GiB, TiB), or
+# a share of the machine's memory
+_MEMORY_LIMIT = re.compile(
+    r"((?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*" r"(%|b|bytes?|[kmgt]b?|[kmgt]ib|(?:kilo|mega|giga|tera)bytes?)",
+    re.IGNORECASE,
+)
+
 CONFIG_FILENAME = "datajoint.json"
 SECRETS_DIRNAME = ".secrets"
 SYSTEM_SECRETS_DIR = Path("/run/secrets/datajoint")
 CONFIG_FILE_ENV_VAR = "DJ_CONFIG_FILE"
 DEFAULT_SUBFOLDING = (2, 2)
 
-Role = Enum("Role", "manual lookup imported computed job")
+#: Table roles by SQL name prefix. ``manual``, ``imported`` and ``computed`` are
+#: aliases of ``entry``, ``ingest`` and ``compute`` (``Role.manual is Role.entry``),
+#: matching the tier aliases ``dj.Manual``, ``dj.Imported`` and ``dj.Computed``.
+Role = Enum(
+    "Role",
+    [
+        ("entry", 1),
+        ("lookup", 2),
+        ("ingest", 3),
+        ("compute", 4),
+        ("job", 5),
+        ("manual", 1),
+        ("imported", 3),
+        ("computed", 4),
+    ],
+)
 role_to_prefix = {
-    Role.manual: "",
+    Role.entry: "",
     Role.lookup: "#",
-    Role.imported: "_",
-    Role.computed: "__",
+    Role.ingest: "_",
+    Role.compute: "__",
     Role.job: "~",
 }
 prefix_to_role = dict(zip(role_to_prefix.values(), role_to_prefix))
@@ -358,6 +382,64 @@ def read_secret_file(secrets_dir: Path | None, name: str) -> str | None:
     return value.strip() if value is not None else None
 
 
+VALID_BACKENDS = ("mysql", "postgresql", "duckdb")
+
+# Default port of each backend, used when no port is set. An in-memory database has none.
+DEFAULT_PORTS = {"mysql": 3306, "postgresql": 5432}
+
+
+class DuckDBSettings(BaseSettings):
+    """
+    Resource settings of the in-memory backend (``database.duckdb.*``).
+
+    Each is read when an in-memory connection opens and cannot change afterwards.
+    None (the default) keeps DuckDB's own default. The servers ignore them.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="DJ_DUCKDB_",
+        case_sensitive=False,
+        extra="forbid",
+        validate_assignment=True,
+    )
+
+    memory_limit: str | None = Field(
+        default=None,
+        description=(
+            "The most memory a database may use, such as '4GB', '512MiB', or '50%' of the machine's "
+            "memory. None (default) keeps DuckDB's default of 80%."
+        ),
+    )
+    threads: int | None = Field(
+        default=None,
+        ge=1,
+        description="The number of worker threads of a database. None (default) keeps DuckDB's default, one per CPU core.",
+    )
+    temp_directory: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "The directory where data larger than memory spills. None (default) keeps DuckDB's "
+            "default, '.tmp' in the current working directory."
+        ),
+    )
+
+    @field_validator("memory_limit")
+    @classmethod
+    def _check_memory_limit(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            match = _MEMORY_LIMIT.fullmatch(value)
+            if not match or float(match[1]) <= 0:
+                raise ValueError(
+                    f"database.duckdb.memory_limit must be a positive amount with a unit, such as '4GB', "
+                    f"'512MiB', or '50%'; got {value!r}"
+                )
+            if match[2] == "%" and float(match[1]) > 100:
+                raise ValueError(f"database.duckdb.memory_limit cannot exceed 100%; got {value!r}")
+        return value
+
+
 class DatabaseSettings(BaseSettings):
     """Database connection settings."""
 
@@ -371,12 +453,20 @@ class DatabaseSettings(BaseSettings):
     host: str = Field(default="localhost", validation_alias="DJ_HOST")
     user: str | None = Field(default=None, validation_alias="DJ_USER")
     password: SecretStr | None = Field(default=None, validation_alias="DJ_PASS")
-    backend: Literal["mysql", "postgresql"] = Field(
-        default="mysql",
+    backend: Literal["mysql", "postgresql", "duckdb"] = Field(
+        default="postgresql",
         validation_alias="DJ_BACKEND",
-        description="Database backend: 'mysql' or 'postgresql'",
+        description=(
+            "Database backend: 'postgresql' (default), 'mysql', or 'duckdb' (an in-memory database inside the "
+            "process, which uses no host, port, user, password, use_tls, name, or reconnect setting)"
+        ),
     )
-    port: int | None = Field(default=None, validation_alias="DJ_PORT")
+    port: int | None = Field(
+        default=None,
+        validation_alias="DJ_PORT",
+        description="Database port. Defaults to the backend's port: 5432 for PostgreSQL, 3306 for MySQL. "
+        "Port 3306 with the backend not set raises an error on connecting; set the backend explicitly.",
+    )
     name: str | None = Field(
         default=None,
         validation_alias="DJ_DATABASE_NAME",
@@ -397,11 +487,69 @@ class DatabaseSettings(BaseSettings):
         "Set to False for production mode to prevent automatic table creation.",
     )
 
+    duckdb: DuckDBSettings = Field(
+        default_factory=DuckDBSettings,
+        description="Settings of the in-memory backend (database.backend = 'duckdb').",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_empty_backend_env(cls, data: Any) -> Any:
+        """
+        Treat an empty ``DJ_BACKEND`` as not set, so the backend stays at its default.
+
+        An empty variable leaves ``backend`` out of the fields set, as if
+        ``DJ_BACKEND`` were absent; the port check on connecting then still
+        applies.
+        """
+        if not isinstance(data, dict):
+            return data
+        empty = [
+            key
+            for key, value in data.items()
+            if isinstance(key, str) and key.lower() == "dj_backend" and isinstance(value, str) and not value.strip()
+        ]
+        return {key: value for key, value in data.items() if key not in empty} if empty else data
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def normalize_backend(cls, value: Any) -> Any:
+        """
+        Accept the backend name in any case; refuse any other value with the valid names.
+
+        Raises
+        ------
+        DataJointError
+            If the value is not one of ``VALID_BACKENDS`` (in any case).
+        """
+        if isinstance(value, str) and value.strip().lower() in VALID_BACKENDS:
+            return value.strip().lower()
+        raise DataJointError(
+            f"Invalid database backend {value!r} (database.backend, DJ_BACKEND). "
+            f"Valid values: {', '.join(repr(b) for b in VALID_BACKENDS)}."
+        )
+
     @model_validator(mode="after")
     def set_default_port_from_backend(self) -> "DatabaseSettings":
-        """Set default port based on backend if not explicitly provided."""
+        """
+        Use the backend's default port unless a port was set explicitly.
+
+        The validator also runs when a setting is assigned, so a port that was
+        not set follows later changes of the backend (for example
+        ``backend: "mysql"`` in ``datajoint.json``). Setting the port to None
+        returns it to the backend's default.
+
+        The backend is never inferred from the port. A port of 3306 with the
+        backend not set is refused when a connection is made, not here: the
+        settings are assigned one at a time (from ``datajoint.json`` or by
+        ``dj.config[...]``), so the port may legitimately be set before the
+        backend.
+        """
         if self.port is None:
-            self.port = 5432 if self.backend == "postgresql" else 3306
+            self.model_fields_set.discard("port")
+        if "port" not in self.model_fields_set:
+            # Write the derived port directly so that it is not recorded as set explicitly.
+            self.__dict__["port"] = DEFAULT_PORTS.get(self.backend)
         return self
 
 
@@ -484,19 +632,21 @@ class JobsSettings(BaseSettings):
         description="Grace period in seconds before refresh() removes a job whose key is no longer in key_source. "
         "0 means no grace period: such jobs are removed on the next refresh.",
     )
-    default_priority: int = Field(default=5, ge=0, le=255, description="Default priority for new jobs (lower = more urgent)")
+    # the attribute that stores it is an int8
+    default_priority: int = Field(default=5, ge=0, le=127, description="Default priority for new jobs (lower = more urgent)")
     version_method: Literal["git", "none"] | None = Field(
         default=None, description="Method to obtain version: 'git' (commit hash), 'none' (empty), or None (disabled)"
     )
     allow_new_pk_fields_in_computed_tables: bool = Field(
         default=False,
-        description="Allow native (non-FK) primary key fields in Computed/Imported tables. "
+        description="Allow native (non-FK) primary key fields in Ingest and Compute tables "
+        "(dj.Imported and dj.Computed). "
         "When True, bypasses the FK-only PK validation. Job granularity will be degraded for such tables.",
     )
     add_job_metadata: bool = Field(
         default=False,
         description="Add hidden job metadata attributes (_job_start_time, _job_duration, _job_version) "
-        "to Computed and Imported tables during declaration. Tables created without this setting "
+        "to Ingest and Compute tables during declaration. Tables created without this setting "
         "will not receive metadata updates during populate.",
     )
 
@@ -1021,38 +1171,40 @@ class Config(BaseSettings):
                     self.stores[store_key] = store_value
                 continue
 
-            # Handle nested dicts by recursively updating
-            if isinstance(value, dict) and hasattr(self, key):
-                group_obj = getattr(self, key)
-                for nested_key, nested_value in value.items():
-                    if hasattr(group_obj, nested_key):
-                        if _is_set_by_env(f"{key}.{nested_key}"):
-                            continue
-                        setattr(group_obj, nested_key, nested_value)
-                continue
-
-            # Handle flat dot-notation keys
             parts = key.split(".")
-            if len(parts) == 1:
-                if hasattr(self, key) and not key.startswith("_"):
-                    if _is_set_by_env(key):
-                        continue
-                    setattr(self, key, value)
-            elif len(parts) == 2:
-                group, attr = parts
-                if hasattr(self, group):
-                    group_obj = getattr(self, group)
-                    if hasattr(group_obj, attr):
-                        if _is_set_by_env(key):
-                            continue
-                        setattr(group_obj, attr, value)
-            elif len(parts) == 3:
-                # Handle stores.<name>.<attr> pattern
-                group, store_name, attr = parts
-                if group == "stores":
+            if parts[0] == "stores" and len(parts) > 1:
+                if len(parts) == 3:
+                    # Handle stores.<name>.<attr> pattern
+                    _, store_name, attr = parts
                     if store_name not in self.stores:
                         self.stores[store_name] = {}
                     self.stores[store_name][attr] = value
+                continue
+            self._apply_file_setting(parts, value)
+
+    def _apply_file_setting(self, parts: list[str], value: Any) -> None:
+        """
+        Apply one config file value at the dot-notation path ``parts``.
+
+        A dict given for a group of settings (``database``, ``database.duckdb``)
+        is applied setting by setting. A setting whose environment variable is
+        set keeps the environment's value. Unknown keys are ignored.
+        """
+        obj: Any = self
+        for part in parts[:-1]:
+            obj = getattr(obj, part, None)
+            if not isinstance(obj, BaseSettings):
+                return
+        attr = parts[-1]
+        if attr.startswith("_") or not hasattr(obj, attr):
+            return
+        if isinstance(value, dict) and isinstance(getattr(obj, attr), BaseSettings):
+            for nested_key, nested_value in value.items():
+                self._apply_file_setting([*parts, nested_key], nested_value)
+            return
+        if _is_set_by_env(".".join(parts)):
+            return
+        setattr(obj, attr, value)
 
     def _load_secrets(self, secrets_dir: Path) -> None:
         """Load secrets from a secrets directory."""
@@ -1139,9 +1291,16 @@ class Config(BaseSettings):
         ...     # config.safemode is False here
         ...     pass
         >>> # config.safemode is restored
+
+        Notes
+        -----
+        On exit each overridden setting gets back its value and whether it was
+        set explicitly. A setting that was not set before the block is not set
+        after it, and a default derived from other settings (``database.port``
+        from ``database.backend``) is derived again.
         """
-        # Store original values
-        backup = {}
+        # key parts -> (settings object, original value, whether it was set explicitly)
+        backup: dict[tuple[str, ...], tuple[Any, Any, bool]] = {}
 
         # Convert double underscore to nested access
         converted = {}
@@ -1155,29 +1314,32 @@ class Config(BaseSettings):
         try:
             # Save originals and apply overrides
             for key_parts, value in converted.items():
-                if len(key_parts) == 1:
-                    key = key_parts[0]
-                    if hasattr(self, key):
-                        backup[key_parts] = copy.deepcopy(getattr(self, key))
-                        setattr(self, key, value)
-                elif len(key_parts) == 2:
-                    group, attr = key_parts
-                    if hasattr(self, group):
-                        group_obj = getattr(self, group)
-                        if hasattr(group_obj, attr):
-                            backup[key_parts] = copy.deepcopy(getattr(group_obj, attr))
-                            setattr(group_obj, attr, value)
+                obj: Any = self
+                for part in key_parts[:-1]:
+                    obj = getattr(obj, part, None)
+                attr = key_parts[-1]
+                if obj is None or not hasattr(obj, attr):
+                    continue
+                if key_parts not in backup:
+                    backup[key_parts] = (obj, copy.deepcopy(getattr(obj, attr)), attr in obj.model_fields_set)
+                setattr(obj, attr, value)
 
             yield self
 
         finally:
-            # Restore original values
-            for key_parts, original in backup.items():
-                if len(key_parts) == 1:
-                    setattr(self, key_parts[0], original)
-                elif len(key_parts) == 2:
-                    group, attr = key_parts
-                    setattr(getattr(self, group), attr, original)
+            # Restore in reverse order, with the fields-set state: a setting that was not
+            # set explicitly before the block gets its value back and is not set after it.
+            for key_parts, (obj, original, was_set) in reversed(list(backup.items())):
+                attr = key_parts[-1]
+                if was_set:
+                    setattr(obj, attr, original)
+                    continue
+                field = type(obj).model_fields.get(attr)
+                # A field whose default is None may hold a value derived from other settings
+                # (database.port from database.backend). Assigning None runs the validators,
+                # which derive it again from the restored settings.
+                setattr(obj, attr, None if field is not None and field.default is None else original)
+                obj.model_fields_set.discard(attr)
 
     @staticmethod
     def save_template(
@@ -1196,6 +1358,12 @@ class Config(BaseSettings):
 
         Set ``DJ_IGNORE_CONFIG_FILE=true`` to skip both ``datajoint.json`` and
         the secrets directory entirely (env-var-only configuration).
+
+        The template selects the PostgreSQL backend and sets no port, so the
+        port follows the backend: 5432 for PostgreSQL, 3306 for MySQL. For a
+        MySQL server, set ``backend`` to ``"mysql"``. Add ``port`` only for a
+        server on a non-default port; a port set in the file is used whatever
+        the backend, including by ``dj.Connection(..., backend=...)``.
 
         Parameters
         ----------
@@ -1231,15 +1399,15 @@ class Config(BaseSettings):
         if minimal:
             template = {
                 "database": {
+                    "backend": "postgresql",
                     "host": "localhost",
-                    "port": 3306,
                 },
             }
         else:
             template = {
                 "database": {
+                    "backend": "postgresql",
                     "host": "localhost",
-                    "port": 3306,
                     "reconnect": True,
                     "use_tls": None,
                 },
@@ -1394,16 +1562,19 @@ def _env_var_mapping() -> dict[str, str]:
         prefix = model.model_config.get("env_prefix") or ""
         return f"{prefix}{name}".upper() if prefix else None
 
+    def add(model: type[BaseSettings], path: str) -> None:
+        for name, field in model.model_fields.items():
+            key = f"{path}{name}"
+            if key == "stores":
+                continue
+            group = field.annotation
+            if isinstance(group, type) and issubclass(group, BaseSettings):
+                add(group, f"{key}.")
+            elif var := env_var(model, name):
+                mapping[key] = var
+
     mapping: dict[str, str] = {}
-    for name, field in Config.model_fields.items():
-        if name == "stores":
-            continue
-        group = field.annotation
-        if isinstance(group, type) and issubclass(group, BaseSettings):
-            names = {f"{name}.{attr}": env_var(group, attr) for attr in group.model_fields}
-        else:
-            names = {name: env_var(Config, name)}
-        mapping.update({key: var for key, var in names.items() if var})
+    add(Config, "")
     return mapping
 
 

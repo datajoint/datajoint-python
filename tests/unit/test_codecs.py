@@ -41,10 +41,10 @@ class TestCodecRegistry:
             def get_dtype(self, is_external: bool) -> str:
                 return "bytes"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         assert is_codec_registered("test_decorator")
@@ -59,10 +59,10 @@ class TestCodecRegistry:
             def get_dtype(self, is_external: bool) -> str:
                 return "varchar(255)"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return str(value)
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         assert not is_codec_registered("test_skip")
@@ -76,10 +76,10 @@ class TestCodecRegistry:
             def get_dtype(self, is_external: bool) -> str:
                 return "int32"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         # Redefine the same name should not raise (same class)
@@ -94,10 +94,10 @@ class TestCodecRegistry:
             def get_dtype(self, is_external: bool) -> str:
                 return "int32"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         with pytest.raises(DataJointError, match="already registered"):
@@ -108,10 +108,10 @@ class TestCodecRegistry:
                 def get_dtype(self, is_external: bool) -> str:
                     return "varchar(100)"
 
-                def encode(self, value, *, key=None, store_name=None):
+                def encode(self, value, *, key=None, context=None, store_name=None):
                     return str(value)
 
-                def decode(self, stored, *, key=None):
+                def decode(self, stored, *, key=None, context=None):
                     return stored
 
     def test_unregister_codec(self):
@@ -123,10 +123,10 @@ class TestCodecRegistry:
             def get_dtype(self, is_external: bool) -> str:
                 return "int32"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         assert is_codec_registered("test_unregister")
@@ -147,10 +147,10 @@ class TestCodecRegistry:
             def get_dtype(self, is_external: bool) -> str:
                 return "int32"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         codecs = list_codecs()
@@ -166,10 +166,10 @@ class TestCodecRegistry:
             def get_dtype(self, is_external: bool) -> str:
                 return "int32"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         assert get_codec("test_brackets") is get_codec("<test_brackets>")
@@ -197,10 +197,10 @@ class TestCodecValidation:
             def get_dtype(self, is_external: bool) -> str:
                 return "bytes"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         t = get_codec("test_validate_default")
@@ -219,10 +219,10 @@ class TestCodecValidation:
             def get_dtype(self, is_external: bool) -> str:
                 return "int32"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
             def validate(self, value):
@@ -270,10 +270,10 @@ class TestCodecChaining:
             def get_dtype(self, is_external: bool) -> str:
                 return "varchar(100)"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         final_dtype, chain, store = resolve_dtype("<test_resolve>")
@@ -291,10 +291,10 @@ class TestCodecChaining:
             def get_dtype(self, is_external: bool) -> str:
                 return "bytes"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         class OuterCodec(Codec):
@@ -303,10 +303,10 @@ class TestCodecChaining:
             def get_dtype(self, is_external: bool) -> str:
                 return "<test_inner>"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         final_dtype, chain, store = resolve_dtype("<test_outer>")
@@ -325,10 +325,10 @@ class TestCodecChaining:
             def get_dtype(self, is_external: bool) -> str:
                 return "<test_circular_b>"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         class CodecB(Codec):
@@ -337,10 +337,10 @@ class TestCodecChaining:
             def get_dtype(self, is_external: bool) -> str:
                 return "<test_circular_a>"
 
-            def encode(self, value, *, key=None, store_name=None):
+            def encode(self, value, *, key=None, context=None, store_name=None):
                 return value
 
-            def decode(self, stored, *, key=None):
+            def decode(self, stored, *, key=None, context=None):
                 return stored
 
         with pytest.raises(DataJointError, match="Circular codec reference"):
@@ -479,7 +479,7 @@ class TestFilepathCodec:
                         ValueError,
                         match=r"<filepath@> cannot use reserved section '_hash'",
                     ):
-                        filepath_codec.encode(path, store_name="test_store")
+                        filepath_codec.encode(path, store_name="test_store", context={"config": dj.config})
         finally:
             dj.config.stores.clear()
             dj.config.stores.update(original_stores)
@@ -512,11 +512,11 @@ class TestFilepathCodec:
                     ValueError,
                     match=r"<filepath@> cannot use reserved section 'content'",
                 ):
-                    filepath_codec.encode("content/file.dat", store_name="test_store")
+                    filepath_codec.encode("content/file.dat", store_name="test_store", context={"config": dj.config})
 
                 # the former default is released — hash objects now live under
                 # the override, so `_hash/` is ordinary user namespace here
-                result = filepath_codec.encode("_hash/schema/file.dat", store_name="test_store")
+                result = filepath_codec.encode("_hash/schema/file.dat", store_name="test_store", context={"config": dj.config})
                 assert result["path"] == "_hash/schema/file.dat"
         finally:
             dj.config.stores.clear()
@@ -558,7 +558,7 @@ class TestFilepathCodec:
                         ValueError,
                         match=r"<filepath@> cannot use reserved section '_schema'",
                     ):
-                        filepath_codec.encode(path, store_name="test_store")
+                        filepath_codec.encode(path, store_name="test_store", context={"config": dj.config})
         finally:
             dj.config.stores.clear()
             dj.config.stores.update(original_stores)
@@ -600,7 +600,7 @@ class TestFilepathCodec:
                 ]
 
                 for path in valid_paths:
-                    result = filepath_codec.encode(path, store_name="test_store")
+                    result = filepath_codec.encode(path, store_name="test_store", context={"config": dj.config})
                     assert isinstance(result, dict)
                     assert result["path"] == path
                     assert result["store"] == "test_store"
@@ -639,14 +639,18 @@ class TestFilepathCodec:
 
                 # Should reject custom hash prefix
                 with pytest.raises(ValueError, match=r"cannot use reserved section 'content_addressed'"):
-                    filepath_codec.encode("content_addressed/file.dat", store_name="test_store")
+                    filepath_codec.encode("content_addressed/file.dat", store_name="test_store", context={"config": dj.config})
 
                 # Should reject custom schema prefix
                 with pytest.raises(ValueError, match=r"cannot use reserved section 'structured_data'"):
-                    filepath_codec.encode("structured_data/mydata.zarr", store_name="test_store")
+                    filepath_codec.encode(
+                        "structured_data/mydata.zarr", store_name="test_store", context={"config": dj.config}
+                    )
 
                 # Should allow other paths
-                result = filepath_codec.encode("raw_files/session01.bin", store_name="test_store")
+                result = filepath_codec.encode(
+                    "raw_files/session01.bin", store_name="test_store", context={"config": dj.config}
+                )
                 assert result["path"] == "raw_files/session01.bin"
         finally:
             dj.config.stores.clear()
@@ -681,10 +685,12 @@ class TestFilepathCodec:
 
                 # Should reject path without required prefix
                 with pytest.raises(ValueError, match=r"must use prefix 'user_files'"):
-                    filepath_codec.encode("raw/session01.bin", store_name="test_store")
+                    filepath_codec.encode("raw/session01.bin", store_name="test_store", context={"config": dj.config})
 
                 # Should allow path with correct prefix
-                result = filepath_codec.encode("user_files/raw/session01.bin", store_name="test_store")
+                result = filepath_codec.encode(
+                    "user_files/raw/session01.bin", store_name="test_store", context={"config": dj.config}
+                )
                 assert result["path"] == "user_files/raw/session01.bin"
                 assert result["size"] == 3072
         finally:

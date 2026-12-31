@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..codecs import Codec
+from ..codecs import Codec, _require_config
 from ..errors import DataJointError
 
 
@@ -30,7 +30,7 @@ class HashCodec(Codec):
     Example::
 
         @schema
-        class RawContent(dj.Manual):
+        class RawContent(dj.Entry):
             definition = '''
             content_id : int
             ---
@@ -68,11 +68,11 @@ class HashCodec(Codec):
         value : bytes
             Raw bytes to store.
         key : dict, optional
-            Primary key values.
+            Primary key values (unused).
         context : dict
             Encode context. ``schema`` isolates the stored path, ``config``
             resolves the store, and ``connection`` clears the file's garbage
-            collection label. ``Table`` supplies all three.
+            collection label. ``Table`` supplies all three, and all are required.
         store_name : str, optional
             Store to use. If None, uses default store.
 
@@ -84,19 +84,22 @@ class HashCodec(Codec):
         Raises
         ------
         DataJointError
-            If ``context`` names no schema or carries no connection.
+            If ``context`` does not provide ``config``, ``schema``, and ``connection``.
         """
         from ..hash_registry import put_hash
 
+        config = _require_config(self._codec_config(key, context))
         context = context or {}
-        schema_name = context.get("schema")
-        if not schema_name:
-            raise DataJointError("<hash> needs the schema name in the encode context.")
-        connection = context.get("connection")
-        if connection is None:
-            raise DataJointError("<hash> needs the calling connection in the encode context.")
-        config = self._codec_config(key, context)
-        return put_hash(value, schema_name=schema_name, store_name=store_name, config=config, connection=connection)
+        for name in ("schema", "connection"):
+            if context.get(name) is None:
+                raise DataJointError(f"<hash> needs the {name} in the encode context.")
+        return put_hash(
+            value,
+            schema_name=context["schema"],
+            store_name=store_name,
+            config=config,
+            connection=context["connection"],
+        )
 
     def decode(self, stored: dict, *, key: dict | None = None, context: dict | None = None) -> bytes:
         """
@@ -107,16 +110,23 @@ class HashCodec(Codec):
         stored : dict
             Metadata dict with ``'path'``, ``'hash'``, and optionally ``'store'``.
         key : dict, optional
-            Context dict (unused - path is in metadata).
+            Primary key values (unused - path is in metadata).
+        context : dict
+            Connection context. ``config`` resolves the store and is required.
 
         Returns
         -------
         bytes
             Original bytes.
+
+        Raises
+        ------
+        DataJointError
+            If ``context`` does not provide ``config``.
         """
         from ..hash_registry import get_hash
 
-        config = self._codec_config(key, context)
+        config = _require_config(self._codec_config(key, context))
         return get_hash(stored, config=config)
 
     def validate(self, value: Any) -> None:

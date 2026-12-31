@@ -41,7 +41,7 @@ schema = dj.Schema(cfg["schema"])
 
 
 @schema
-class Subject(dj.Manual):
+class Subject(dj.Entry):
     definition = """
     subject_id : int32
     """
@@ -55,7 +55,7 @@ class Rig(dj.Lookup):
 
 
 @schema
-class Session(dj.Manual):
+class Session(dj.Entry):
     definition = """
     -> Subject
     session_id : int32
@@ -77,7 +77,7 @@ class Session(dj.Manual):
 
 
 @schema
-class Scan(dj.Imported):
+class Scan(dj.Ingest):
     definition = """
     -> Session
     """
@@ -96,7 +96,7 @@ class Scan(dj.Imported):
 
 
 @schema
-class Segmentation(dj.Computed):
+class Segmentation(dj.Compute):
     definition = """
     -> Scan
     """
@@ -110,7 +110,7 @@ class Segmentation(dj.Computed):
 
 
 @schema
-class Fluorescence(dj.Computed):
+class Fluorescence(dj.Compute):
     definition = """
     -> Segmentation
     """
@@ -123,7 +123,7 @@ class Fluorescence(dj.Computed):
 
 
 @schema
-class Pairing(dj.Manual):
+class Pairing(dj.Entry):
     definition = """
     -> Session
     -> Session.proj(other_subject_id="subject_id", other_session_id="session_id")
@@ -175,13 +175,14 @@ def _render(seed, cfg, tmp_path):
 
 
 def test_render_is_independent_of_hash_seed(schema_name_by_backend, db_creds_by_backend, tmp_path):
-    host, port = db_creds_by_backend["host"].rsplit(":", 1)
+    # The in-memory backend ignores the server settings: each subprocess opens its own database
+    host, port = db_creds_by_backend.get("host", "localhost:0").rsplit(":", 1)
     cfg = dict(
         backend=db_creds_by_backend["backend"],
         host=host,
         port=int(port),
-        user=db_creds_by_backend["user"],
-        password=db_creds_by_backend["password"],
+        user=db_creds_by_backend.get("user", ""),
+        password=db_creds_by_backend.get("password", ""),
         schema=schema_name_by_backend,
     )
     reference, *others = (_render(seed, cfg, tmp_path) for seed in _SEEDS)

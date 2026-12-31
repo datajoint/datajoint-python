@@ -53,7 +53,7 @@ def test_drop_keeps_a_shared_enum_column(schema_by_backend):
     and its values; dropping the second removes the type."""
 
     @schema_by_backend
-    class Animal(dj.Manual):
+    class Animal(dj.Entry):
         definition = """
         animal_id : int32
         ---
@@ -61,7 +61,7 @@ def test_drop_keeps_a_shared_enum_column(schema_by_backend):
         """
 
     @schema_by_backend
-    class Cage(dj.Manual):
+    class Cage(dj.Entry):
         definition = """
         cage_id : int32
         ---
@@ -85,17 +85,17 @@ def test_drop_keeps_a_shared_enum_column(schema_by_backend):
 
 
 def test_dropping_a_jobs_table_keeps_other_jobs_tables_whole(schema_by_backend):
-    """Every jobs table's status column has the same enum. Dropping one jobs
-    table leaves the others' status columns, and their jobs, in place."""
+    """Every jobs table's _status column has the same enum. Dropping one jobs
+    table leaves the others' _status columns, and their jobs, in place."""
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema_by_backend
-    class First(dj.Computed):
+    class First(dj.Compute):
         definition = """
         -> Item
         """
@@ -104,7 +104,7 @@ def test_dropping_a_jobs_table_keeps_other_jobs_tables_whole(schema_by_backend):
             self.insert1(key)
 
     @schema_by_backend
-    class Second(dj.Computed):
+    class Second(dj.Compute):
         definition = """
         -> Item
         """
@@ -117,5 +117,5 @@ def test_dropping_a_jobs_table_keeps_other_jobs_tables_whole(schema_by_backend):
     Second.populate(reserve_jobs=True, suppress_errors=True)
 
     First.jobs.drop_quick()
-    assert "status" in _columns(schema_by_backend, "~~second")
-    assert sorted(Second.jobs.to_arrays("status").tolist()) == ["error", "error"]
+    assert "_status" in _columns(schema_by_backend, "~~second")
+    assert sorted(Second.jobs.to_arrays("_status").tolist()) == ["error", "error"]

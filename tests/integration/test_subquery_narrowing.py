@@ -15,7 +15,7 @@ def schema_narrow(connection_by_backend, backend, prefix):
     schema = dj.Schema(f"{prefix}_narrow_{backend}", connection=connection_by_backend)
 
     @schema
-    class Subject(dj.Manual):
+    class Subject(dj.Entry):
         definition = """
         subject_id : int32
         ---
@@ -23,7 +23,7 @@ def schema_narrow(connection_by_backend, backend, prefix):
         """
 
     @schema
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         -> Subject
         session_id : int32
@@ -32,7 +32,7 @@ def schema_narrow(connection_by_backend, backend, prefix):
         """
 
     @schema
-    class NoteA(dj.Manual):
+    class NoteA(dj.Entry):
         definition = """
         -> Subject
         ---
@@ -41,7 +41,7 @@ def schema_narrow(connection_by_backend, backend, prefix):
         """
 
     @schema
-    class NoteB(dj.Manual):
+    class NoteB(dj.Entry):
         definition = """
         -> Subject
         ---
@@ -49,7 +49,7 @@ def schema_narrow(connection_by_backend, backend, prefix):
         """
 
     @schema
-    class Target(dj.Manual):
+    class Target(dj.Entry):
         definition = """
         -> Subject
         ---

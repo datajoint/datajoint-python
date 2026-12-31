@@ -12,6 +12,10 @@ To use external containers instead (e.g., docker-compose), set:
     DJ_USE_EXTERNAL_CONTAINERS=1
     DJ_HOST=localhost DJ_PORT=3306 S3_ENDPOINT=localhost:9000 pytest
 
+PostgreSQL is the default backend. The MySQL-only fixtures (``db_creds_root``,
+``db_creds_test`` and the connections built from them) select MySQL explicitly
+through ``mysql_backend_config``.
+
 To run only unit tests (no Docker required):
     pytest -m "not requires_mysql"
 """
@@ -86,12 +90,19 @@ def pytest_collection_modifyitems(config, items):
         if fixturenames & s3_fixtures:
             item.add_marker(pytest.mark.requires_s3)
 
-        # Auto-mark backend-parameterized tests
+        # Auto-mark backend-parameterized tests with the backend of their parameter,
+        # so that `-m duckdb` selects the tests that need no database server
         if fixturenames & backend_fixtures:
-            # Test will run for both backends - add all backend markers
-            item.add_marker(pytest.mark.mysql)
-            item.add_marker(pytest.mark.postgresql)
+            callspec = getattr(item, "callspec", None)
+            backend = callspec.params.get("backend") if callspec is not None else None
+            for name in ("mysql", "postgresql", "duckdb"):
+                if backend in (None, name):
+                    item.add_marker(getattr(pytest.mark, name))
             item.add_marker(pytest.mark.backend_agnostic)
+            server_only = item.get_closest_marker("requires_server")
+            if backend == "duckdb" and server_only is not None:
+                reason = server_only.kwargs.get("reason") or (server_only.args[0] if server_only.args else "")
+                item.add_marker(pytest.mark.skip(reason=f"Needs a database server: {reason}"))
 
 
 # =============================================================================
@@ -223,7 +234,19 @@ def prefix():
 
 
 @pytest.fixture(scope="session")
-def db_creds_root(mysql_container) -> Dict:
+def mysql_backend_config():
+    """Select the MySQL backend in ``dj.config`` for the MySQL-only fixtures and tests.
+
+    PostgreSQL is the default backend. Tests connect to the MySQL server with
+    ``dj.conn(**db_creds_root)`` and ``dj.Connection(**db_creds_test)``, which take
+    the backend from ``dj.config``, so the MySQL credentials fixtures set it.
+    ``connection_by_backend`` switches it per test and restores it afterwards.
+    """
+    dj.config["database.backend"] = "mysql"
+
+
+@pytest.fixture(scope="session")
+def db_creds_root(mysql_container, mysql_backend_config) -> Dict:
     """Root database credentials from container or environment."""
     if mysql_container is not None:
         # From testcontainer
@@ -246,7 +269,7 @@ def db_creds_root(mysql_container) -> Dict:
 
 
 @pytest.fixture(scope="session")
-def db_creds_test(mysql_container) -> Dict:
+def db_creds_test(mysql_container, mysql_backend_config) -> Dict:
     """Test user database credentials from container or environment."""
     if mysql_container is not None:
         # From testcontainer
@@ -296,16 +319,23 @@ def s3_creds(s3_container) -> Dict:
 # =============================================================================
 
 
-@pytest.fixture(scope="session", params=["mysql", "postgresql"])
+@pytest.fixture(scope="session", params=["mysql", "postgresql", "duckdb"])
 def backend(request):
-    """Parameterize tests to run against both backends."""
+    """Parameterize tests to run against every backend: two servers and the in-memory database."""
     return request.param
 
 
 @pytest.fixture(scope="session")
-def db_creds_by_backend(backend, mysql_container, postgres_container):
-    """Get root database credentials for the specified backend."""
+def db_creds_by_backend(backend, request):
+    """Get root database credentials for the specified backend.
+
+    The containers are requested only for their backend, so the in-memory
+    tests start none.
+    """
+    if backend == "duckdb":
+        return {"backend": "duckdb"}
     if backend == "mysql":
+        mysql_container = request.getfixturevalue("mysql_container")
         if mysql_container is not None:
             host = mysql_container.get_container_host_ip()
             port = mysql_container.get_exposed_port(3306)
@@ -327,6 +357,7 @@ def db_creds_by_backend(backend, mysql_container, postgres_container):
             }
 
     elif backend == "postgresql":
+        postgres_container = request.getfixturevalue("postgres_container")
         if postgres_container is not None:
             host = postgres_container.get_container_host_ip()
             port = postgres_container.get_exposed_port(5432)
@@ -356,12 +387,21 @@ def connection_by_backend(db_creds_by_backend):
     is restored after each test, preventing config pollution between tests.
     """
     # Save original config to restore after tests
-    original_backend = dj.config.get("database.backend", "mysql")
+    original_backend = dj.config.get("database.backend", "postgresql")
     original_host = dj.config.get("database.host")
     original_port = dj.config.get("database.port")
 
     # Configure backend
     dj.config["database.backend"] = db_creds_by_backend["backend"]
+
+    if db_creds_by_backend["backend"] == "duckdb":
+        # A new, empty in-memory database for each test; no credentials
+        dj.config["safemode"] = False
+        connection = dj.Connection(backend="duckdb")
+        yield connection
+        connection.close()
+        dj.config["database.backend"] = original_backend
+        return
 
     # Parse host:port
     host_port = db_creds_by_backend["host"]
@@ -426,7 +466,7 @@ def configure_datajoint(db_creds_root):
 @pytest.fixture(scope="session")
 def connection_root_bare(db_creds_root, configure_datajoint):
     """Bare root connection without user setup."""
-    connection = dj.Connection(**db_creds_root)
+    connection = dj.Connection(**db_creds_root, backend="mysql")
     yield connection
 
 
@@ -456,9 +496,6 @@ def connection_root(connection_root_bare, prefix):
         """
     )
     conn_root.query("GRANT ALL PRIVILEGES ON `djtest%%`.* TO 'datajoint'@'%%';")
-    # Garbage collection tests run as this user, and the collector's reference
-    # scan must read every schema on the server.
-    conn_root.query("GRANT SELECT ON *.* TO 'datajoint'@'%%';")
     conn_root.query("GRANT SELECT ON `djtest%%`.* TO 'djview'@'%%';")
     conn_root.query("GRANT SELECT ON `djtest%%`.* TO 'djssl'@'%%';")
 
@@ -499,7 +536,7 @@ def connection_test(connection_root, prefix, db_creds_test):
         """
     )
 
-    connection = dj.Connection(**db_creds_test)
+    connection = dj.Connection(**db_creds_test, backend="mysql")
     yield connection
     connection_root.query(f"""DROP USER `{db_creds_test["user"]}`""")
     connection.close()
@@ -889,7 +926,7 @@ def schema_uuid(connection_test, prefix):
         connection=connection_test,
     )
     schema(schema_uuid_module.Basic)
-    schema(schema_uuid_module.BasicComputed)
+    schema(schema_uuid_module.BasicResult)
     schema(schema_uuid_module.Topic)
     schema(schema_uuid_module.Word)
     schema(schema_uuid_module.Item)

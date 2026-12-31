@@ -11,7 +11,7 @@ import datajoint as dj
 from datajoint.jobs import ERROR_MESSAGE_LENGTH, TRUNCATION_APPENDIX
 
 from tests import schema
-from tests.schema_uuid import BasicComputed
+from tests.schema_uuid import BasicResult
 
 
 def test_reserve_job(clean_jobs, subject, experiment):
@@ -93,7 +93,7 @@ def test_sigint(clean_jobs, schema_any):
         pass
 
     assert len(sig_int_table.jobs.errors) > 0, "SigInt job error not recorded"
-    status, error_message = sig_int_table.jobs.errors.fetch1("status", "error_message")
+    status, error_message = sig_int_table.jobs.errors.fetch1("_status", "_error_message")
     assert status == "error"
     assert "KeyboardInterrupt" in error_message
 
@@ -107,7 +107,7 @@ def test_sigterm(clean_jobs, schema_any):
         pass
 
     assert len(sig_term_table.jobs.errors) > 0, "SigTerm job error not recorded"
-    status, error_message = sig_term_table.jobs.errors.fetch1("status", "error_message")
+    status, error_message = sig_term_table.jobs.errors.fetch1("_status", "_error_message")
     assert status == "error"
     assert "SIGTERM" in error_message or "SystemExit" in error_message
 
@@ -132,7 +132,7 @@ def test_long_error_message(clean_jobs, subject, experiment):
     # Test long error message truncation
     experiment.jobs.reserve(key)
     experiment.jobs.error(key, long_error_message)
-    error_message = experiment.jobs.errors.fetch1("error_message")
+    error_message = experiment.jobs.errors.fetch1("_error_message")
     assert len(error_message) == ERROR_MESSAGE_LENGTH, "error message is longer than max allowed"
     assert error_message.endswith(TRUNCATION_APPENDIX), "appropriate ending missing for truncated error message"
     experiment.jobs.delete()
@@ -142,7 +142,7 @@ def test_long_error_message(clean_jobs, subject, experiment):
     key = experiment.jobs.pending.keys(limit=1)[0]
     experiment.jobs.reserve(key)
     experiment.jobs.error(key, short_error_message)
-    error_message = experiment.jobs.errors.fetch1("error_message")
+    error_message = experiment.jobs.errors.fetch1("_error_message")
     assert error_message == short_error_message, "error messages do not agree"
     assert not error_message.endswith(TRUNCATION_APPENDIX), "error message should not be truncated"
 
@@ -160,7 +160,7 @@ def test_long_error_stack(clean_jobs, subject, experiment):
     # Test long error stack
     experiment.jobs.reserve(key)
     experiment.jobs.error(key, "error message", long_error_stack)
-    error_stack = experiment.jobs.errors.fetch1("error_stack")
+    error_stack = experiment.jobs.errors.fetch1("_error_stack")
     assert error_stack == long_error_stack, "error stacks do not agree"
 
 
@@ -222,18 +222,18 @@ def test_jobs_table_uuid_fk_derived_pk(schema_uuid):
     "Unsupported attribute type binary(16)" on first .jobs access.
     """
     # Definition must carry the DataJoint alias, not the resolved SQL type.
-    definition = BasicComputed.jobs.definition
+    definition = BasicResult.jobs.definition
     assert "uuid" in definition
     assert "binary(16)" not in definition
 
     # First .jobs access declares the ~~table; this is where the bug fired.
-    BasicComputed.jobs.refresh()
-    assert BasicComputed.jobs.is_declared
+    BasicResult.jobs.refresh()
+    assert BasicResult.jobs.is_declared
 
     # The declared PK attribute round-trips back to uuid / binary(16).
-    pk = BasicComputed.jobs.heading.primary_key
+    pk = BasicResult.jobs.heading.primary_key
     assert "item" in pk
-    assert BasicComputed.jobs.heading["item"].original_type == "uuid"
+    assert BasicResult.jobs.heading["item"].original_type == "uuid"
 
 
 # Each make() below sleeps this long between reserve() and complete()/error().
@@ -251,16 +251,16 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 
 
 def test_completed_time_precision(schema_by_backend):
-    """completed_time keeps datetime(3) precision on success, so it never precedes reserved_time (#1600)."""
+    """_completed_time keeps datetime(3) precision on success, so it never precedes _reserved_time (#1600)."""
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema_by_backend
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -277,21 +277,21 @@ def test_completed_time_precision(schema_by_backend):
     jobs = Result.jobs.completed.to_dicts()
     assert len(jobs) == 3
     for job in jobs:
-        # Truncated to the second, completed_time falls before reserved_time or short of make()'s sleep
-        assert job["completed_time"] - job["reserved_time"] >= datetime.timedelta(seconds=0.1), job
+        # Truncated to the second, _completed_time falls before _reserved_time or short of make()'s sleep
+        assert job["_completed_time"] - job["_reserved_time"] >= datetime.timedelta(seconds=0.1), job
 
 
 def test_error_time_precision(schema_by_backend):
-    """completed_time keeps datetime(3) precision on error, so it never precedes reserved_time (#1600)."""
+    """_completed_time keeps datetime(3) precision on error, so it never precedes _reserved_time (#1600)."""
 
     @schema_by_backend
-    class Item(dj.Manual):
+    class Item(dj.Entry):
         definition = """
         item : int32
         """
 
     @schema_by_backend
-    class Result(dj.Computed):
+    class Result(dj.Compute):
         definition = """
         -> Item
         ---
@@ -308,4 +308,4 @@ def test_error_time_precision(schema_by_backend):
     assert len(jobs) == 3
     for job in jobs:
         # Error records carry no duration, so this difference is the only record of how long make() ran
-        assert job["completed_time"] - job["reserved_time"] >= datetime.timedelta(seconds=0.1), job
+        assert job["_completed_time"] - job["_reserved_time"] >= datetime.timedelta(seconds=0.1), job

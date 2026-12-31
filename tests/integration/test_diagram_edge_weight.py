@@ -70,7 +70,7 @@ def test_edge_weight_encodes_cardinality(schema_by_backend):
         pytest.skip("networkx/pydot not available")
 
     @schema_by_backend
-    class Parent(dj.Manual):
+    class Parent(dj.Entry):
         definition = """
         parent_id : int32
         """
@@ -82,20 +82,20 @@ def test_edge_weight_encodes_cardinality(schema_by_backend):
             """
 
     @schema_by_backend
-    class OneToOne(dj.Manual):
+    class OneToOne(dj.Entry):
         definition = """
         -> Parent
         """
 
     @schema_by_backend
-    class OneToMany(dj.Manual):
+    class OneToMany(dj.Entry):
         definition = """
         -> Parent
         sub_id : int32
         """
 
     @schema_by_backend
-    class RenamedOneToOne(dj.Manual):
+    class RenamedOneToOne(dj.Entry):
         # A renamed foreign key can still be 1:1: the renamed column is
         # RenamedOneToOne's entire primary key, so the dependency is 1:1 -> thick.
         # The rule must compare child columns to the child PK, not parent-PK

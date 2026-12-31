@@ -23,7 +23,7 @@ class TTest(dj.Lookup):
     contents = [(k, 2 * k) for k in range(10)]
 
 
-class TTest2(dj.Manual):
+class TTest2(dj.Entry):
     definition = """
     key   :   int32     # key
     ---
@@ -31,7 +31,7 @@ class TTest2(dj.Manual):
     """
 
 
-class TTest3(dj.Manual):
+class TTest3(dj.Entry):
     definition = """
     key : int32
     ---
@@ -39,7 +39,7 @@ class TTest3(dj.Manual):
     """
 
 
-class NullableNumbers(dj.Manual):
+class NullableNumbers(dj.Entry):
     definition = """
     key : int32
     ---
@@ -49,7 +49,7 @@ class NullableNumbers(dj.Manual):
     """
 
 
-class TTestExtra(dj.Manual):
+class TTestExtra(dj.Entry):
     """
     clone of Test but with an extra field
     """
@@ -57,7 +57,7 @@ class TTestExtra(dj.Manual):
     definition = TTest.definition + "\nextra : int32 # extra int\n"
 
 
-class TTestNoExtra(dj.Manual):
+class TTestNoExtra(dj.Entry):
     """
     clone of Test but with no extra fields
     """
@@ -125,7 +125,7 @@ class Language(dj.Lookup):
     ]
 
 
-class Experiment(dj.Imported):
+class Experiment(dj.Ingest):
     definition = """  # information about experiments
     -> Subject
     experiment_id  :int16  # experiment number for this subject
@@ -158,7 +158,7 @@ class Experiment(dj.Imported):
         )
 
 
-class Trial(dj.Imported):
+class Trial(dj.Ingest):
     definition = """   # a trial within an experiment
     -> Experiment.proj(animal='subject_id')
     trial_id  :int16   # trial number
@@ -184,7 +184,7 @@ class Trial(dj.Imported):
             trial.insert(dict(key, cond_idx=cond_idx, orientation=random.random() * 360) for cond_idx in range(30))
 
 
-class Ephys(dj.Imported):
+class Ephys(dj.Ingest):
     definition = """    # some kind of electrophysiological recording
     -> Trial
     ----
@@ -220,7 +220,7 @@ class Ephys(dj.Imported):
         )
 
 
-class Image(dj.Manual):
+class Image(dj.Entry):
     definition = """
     # table for testing blob inserts
     id           : int32 # image identifier
@@ -253,7 +253,7 @@ class SimpleSource(dj.Lookup):
     contents = [(x,) for x in range(10)]
 
 
-class SigIntTable(dj.Computed):
+class SigIntTable(dj.Compute):
     definition = """
     -> SimpleSource
     """
@@ -262,7 +262,7 @@ class SigIntTable(dj.Computed):
         raise KeyboardInterrupt
 
 
-class SigTermTable(dj.Computed):
+class SigTermTable(dj.Compute):
     definition = """
     -> SimpleSource
     """
@@ -285,7 +285,7 @@ class DjExceptionName(dj.Lookup):
         ]
 
 
-class ErrorClass(dj.Computed):
+class ErrorClass(dj.Compute):
     definition = """
     -> DjExceptionName
     """
@@ -302,7 +302,7 @@ class DecimalPrimaryKey(dj.Lookup):
     contents = list(zip((0.1, 0.25, 3.99)))
 
 
-class IndexRich(dj.Manual):
+class IndexRich(dj.Entry):
     definition = """
     -> Subject
     ---
@@ -314,13 +314,13 @@ class IndexRich(dj.Manual):
 
 
 #  Schema for issue 656
-class ThingA(dj.Manual):
+class ThingA(dj.Entry):
     definition = """
     a: int32
     """
 
 
-class ThingB(dj.Manual):
+class ThingB(dj.Entry):
     definition = """
     b1: int32
     b2: int32
@@ -329,7 +329,7 @@ class ThingB(dj.Manual):
     """
 
 
-class ThingC(dj.Manual):
+class ThingC(dj.Entry):
     definition = """
     -> ThingA
     ---
@@ -338,7 +338,7 @@ class ThingC(dj.Manual):
 
 
 #  Additional tables for #1159
-class ThingD(dj.Manual):
+class ThingD(dj.Entry):
     definition = """
     d: int32
     ---
@@ -346,7 +346,7 @@ class ThingD(dj.Manual):
     """
 
 
-class ThingE(dj.Manual):
+class ThingE(dj.Entry):
     definition = """
     -> ThingD
     """
@@ -447,7 +447,7 @@ class Stimulus(dj.Lookup):
     """
 
 
-class Longblob(dj.Manual):
+class Longblob(dj.Entry):
     definition = """
     id: int32
     ---

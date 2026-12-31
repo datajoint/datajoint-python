@@ -10,7 +10,8 @@ graph; a diagram holds one mapping from each of its tables to the condition that
 selects its rows (see ``datajoint.expand``).
 
 ``Diagram.delete()`` deletes the rows of a diagram that is closed downward, such
-as a cascade; ``Table.delete()`` is ``self.cascade().delete()`` (see
+as a cascade; ``Table.delete()`` is ``self.cascade().delete()``, and
+``delete_iter()`` runs the same delete one table at a time (see
 ``datajoint.delete``). ``Table.drop()`` is a schema operation and builds no
 diagram.
 
@@ -22,8 +23,10 @@ from __future__ import annotations
 
 import copy
 import functools
+import html
 import inspect
 import io
+import itertools
 import logging
 import numbers
 import re
@@ -53,7 +56,7 @@ from .expand import (
 )
 from .expression import QueryExpression
 from .table import Table, lookup_class_name
-from .user_tables import Computed, Imported, Lookup, Manual, Part, _get_tier
+from .user_tables import Compute, Entry, Ingest, Lookup, Part, _get_tier
 
 try:
     from matplotlib import pyplot as plt
@@ -79,10 +82,10 @@ logger = logging.getLogger(__name__.split(".")[0])
 _scale = 1.2
 _TIER_STRUCTURE = {
     None: dict(shape="circle", fontsize=round(_scale * 8), size=0.4 * _scale, fixed=False, rounded=False),
-    Manual: dict(shape="box", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=True),
+    Entry: dict(shape="box", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=True),
     Lookup: dict(shape="box", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=True),
-    Computed: dict(shape="ellipse", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=False),
-    Imported: dict(shape="ellipse", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=False),
+    Compute: dict(shape="ellipse", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=False),
+    Ingest: dict(shape="ellipse", fontsize=round(_scale * 10), size=0.4 * _scale, fixed=False, rounded=False),
     # A part inherits its master's tier and so has no tier-shape of its own;
     # historically it was drawn boxless. It nonetheless gets a neutral subtle box
     # (not a tier shape) so that on the platform each part is a clickable target
@@ -99,10 +102,10 @@ _DIAGRAM_THEMES = {
         bg=None,
         palette={
             None: ("#FFFDE7", "#C9BC5B", "#6B6420"),
-            Manual: ("#E8F0E9", "#3E7A52", "#28513A"),
+            Entry: ("#E8F0E9", "#3E7A52", "#28513A"),
             Lookup: ("#F0F0F1", "#808285", "#5A5C5F"),
-            Computed: ("#FFEDE5", "#FF5113", "#B23200"),
-            Imported: ("#E0F4FC", "#00A0DF", "#00537A"),
+            Compute: ("#FFEDE5", "#FF5113", "#B23200"),
+            Ingest: ("#E0F4FC", "#00A0DF", "#00537A"),
             # Part text is #55585C rather than Lookup's #5A5C5F only so every
             # light color maps to exactly one role (the adaptive block requires
             # a collision-free mapping); visually identical.
@@ -122,10 +125,10 @@ _DIAGRAM_THEMES = {
         bg="#161A21",
         palette={
             None: ("#3A3620", "#C9BC5B", "#EBE3A0"),
-            Manual: ("#16281F", "#6BBF94", "#BCE6CF"),
+            Entry: ("#16281F", "#6BBF94", "#BCE6CF"),
             Lookup: ("#242832", "#9DA0A4", "#C9CFD9"),
-            Computed: ("#331B12", "#FF7A47", "#FFC7AE"),
-            Imported: ("#0F2433", "#33B8E8", "#BEE7F9"),
+            Compute: ("#331B12", "#FF7A47", "#FFC7AE"),
+            Ingest: ("#0F2433", "#33B8E8", "#BEE7F9"),
             Part: ("#1E232C", "#8F959D", "#C8CED8"),
             "collapsed": ("#242730", "#8890A0", "#C7CDD6"),
         },
@@ -178,6 +181,21 @@ def _adaptive_style_block() -> str:
     ]
     body = "\n".join("  " + r for r in rules)
     return "<style>\n@media (prefers-color-scheme: dark) {\n" + body + "\n}\n</style>"
+
+
+def _escape_backslashes(text: str) -> str:
+    """Double the backslashes of ``text``: pydot leaves them as they are when it quotes a value."""
+    return text.replace("\\", "\\\\")
+
+
+def _quote_node(name: str) -> str:
+    """Quote a node name for the DOT source."""
+    return '"' + _escape_backslashes(name).replace('"', '\\"') + '"'
+
+
+def _unquote_node(quoted: str) -> str:
+    """The node name that :func:`_quote_node` quoted."""
+    return re.sub(r"\\(.)", r"\1", quoted[1:-1])
 
 
 def _has_subquery(condition, backend="mysql"):
@@ -524,8 +542,8 @@ class Diagram:  # noqa: C901
 
     In ``d + X`` and ``d - X``, ``X`` is anything the constructor accepts.
     ``dj.Diagram.expand(seed, "down" | "up")`` follows foreign keys from a seed;
-    ``remove()`` and ``prune()`` take tables out of a diagram. Only
-    ``delete()`` changes data, and only on a diagram that is closed downward.
+    ``remove()`` and ``prune()`` take tables out of a diagram. Only ``delete()``
+    and ``delete_iter()`` change data, and only on a diagram that is closed downward.
 
     Layout direction is controlled via ``dj.config.display.diagram_direction``
     (default ``"TB"``). Use ``dj.config.override()`` to change temporarily::
@@ -634,6 +652,48 @@ class Diagram:  # noqa: C901
     def tables(self) -> tuple:
         """The tables in the diagram, its nodes, as full table names in topological order."""
         return tuple(self._order())
+
+    def is_closed(self, direction: str) -> bool:
+        """
+        Whether the diagram is closed downward or upward.
+
+        A diagram closed downward holds, with each row, the rows that reference it,
+        so deleting its rows leaves no reference to a deleted row. ``delete()``
+        accepts only such diagrams. A diagram closed upward holds, with each row,
+        the rows it references, so every foreign key resolves within the diagram.
+
+        The answer follows from how the diagram was built, and no rows are read.
+        False means that closure is not guaranteed: the rows may happen to be
+        closed. ``delete()`` can still refuse a diagram closed downward for
+        another reason, such as ``part_integrity="enforce"`` or ``verify``.
+
+        The answer assumes a schema that follows the declaration rules of 2.4. A part
+        declared before 2.4 can have a foreign key to another part of its master that
+        these rules refuse; an expansion with ``part_integrity="cascade"`` may then
+        leave out a row that this foreign key connects to another master row.
+
+        Parameters
+        ----------
+        direction : {"down", "up"}
+            As in ``Diagram.expand()``.
+
+        Returns
+        -------
+        bool
+            True if the diagram is closed in this direction.
+
+        Examples
+        --------
+        >>> (Session & key).cascade().is_closed("down")
+        True
+        >>> (Session & key).trace().is_closed("up")
+        True
+        >>> (Session & key).cascade().prune().is_closed("down")
+        False
+        """
+        if direction not in DIRECTIONS:
+            raise ValueError(f'direction must be "down" or "up", not {direction!r}')
+        return self._closed_down if direction == "down" else self._closed_up
 
     @property
     def _graph(self):
@@ -1105,26 +1165,85 @@ class Diagram:  # noqa: C901
         """
         from .delete import run_delete
 
+        expected = self._delete_arguments(verify, "delete")
+        return run_delete(self._connection, lambda: self, transaction, prompt, expected)
+
+    def delete_iter(self, transaction: bool = True, verify=False):
+        """
+        Delete the rows the diagram holds, one table at a time.
+
+        It deletes the same rows as ``delete()``, in the same order, without a
+        prompt. The caller runs the delete in a ``with`` block, sees the number of
+        rows deleted from each table as it goes, and decides whether to keep the
+        result: leaving the block commits if the loop ran to its end. Leaving the
+        loop with ``break``, an exception, or ``cancel()`` on the result rolls
+        everything back. The locks that the deletes take are held until the block
+        ends, so other sessions that write to the same rows wait until then. Do not
+        declare, alter, or drop tables or schemas in the block: MySQL commits the
+        deletes when it runs such a statement.
+
+        Parameters
+        ----------
+        transaction : bool, optional
+            If True (default), delete in a transaction of its own, opened on
+            entering the block; raises if a transaction is already open. With
+            False, the delete runs in the caller's transaction, if any, and
+            neither commits nor rolls back: ``cancel()`` raises, and leaving the
+            loop early keeps the rows deleted so far as part of the caller's
+            transaction, or deleted for good if there is none.
+        verify : bool or dict, optional
+            As for ``delete()``: ``True`` compares the number of rows deleted from
+            each table with the diagram's last ``counts()``; a ``dict`` gives the
+            expected counts by full table name. If any count differs after the
+            last table, the delete rolls back and raises.
+
+        Returns
+        -------
+        Deletion
+            A context manager and iterator. Each step deletes from one table,
+            leaves first, and gives its full table name and the number of rows
+            deleted; ``rows`` is a dict of these numbers so far.
+
+        Raises
+        ------
+        DataJointError
+            As for ``delete()``, and if a transaction is already open with
+            ``transaction=True``.
+
+        Examples
+        --------
+        >>> d = (Session & {"subject_id": 1}).cascade()
+        >>> with d.delete_iter() as deletion:
+        ...     for table, rows in deletion:
+        ...         print(f"{rows} rows deleted from {table}")
+        ...     if input("Keep the result? ") != "yes":
+        ...         deletion.cancel()
+        """
+        from .delete import Deletion
+
+        expected = self._delete_arguments(verify, "delete_iter")
+        return Deletion(self._connection, lambda: self, transaction, expected)
+
+    def _delete_arguments(self, verify, method: str) -> dict | None:
+        """Check that the diagram can be deleted; the counts that ``verify`` stands for, or None."""
         self._check_deletable()
         if verify is True:
             if self._last_counts is None:
                 raise DataJointError(
-                    "delete(verify=True) compares the rows deleted with the diagram's last counts(), "
+                    f"{method}(verify=True) compares the rows deleted with the diagram's last counts(), "
                     "but counts() was never called on this diagram. Call counts() first, or pass "
                     "the expected counts as a dict."
                 )
-            expected = dict(self._last_counts)
-        elif isinstance(verify, dict):
-            expected = dict(verify)
-        elif verify is False or verify is None:
-            expected = None
-        else:
-            raise DataJointError(f"verify takes True, False, or a dict of counts, not {verify!r}.")
-        return run_delete(self._connection, lambda: self, transaction, prompt, expected)
+            return dict(self._last_counts)
+        if isinstance(verify, dict):
+            return dict(verify)
+        if verify is False or verify is None:
+            return None
+        raise DataJointError(f"verify takes True, False, or a dict of counts, not {verify!r}.")
 
     def _check_deletable(self) -> None:
         """Raise unless the diagram is closed downward."""
-        if self._closed_down:
+        if self.is_closed("down"):
             return
         raise DataJointError(
             f"This diagram cannot be deleted: it is not closed downward, because {self._down_reason}. "
@@ -1407,6 +1526,17 @@ class Diagram:  # noqa: C901
     def __len__(self) -> int:
         return len(self._restrictions)
 
+    def _node_name(self, full_name: str) -> str:
+        """
+        The name that a table is drawn under.
+
+        This is its class name when the context has the class, otherwise its
+        ``schema.table`` name without quotes, the same on every backend.
+        """
+        return lookup_class_name(full_name, self.context) or ".".join(
+            self._connection.adapter.split_full_table_name(full_name)
+        )
+
     def _make_graph(self) -> nx.MultiDiGraph:
         """
         Build graph object ready for drawing.
@@ -1414,7 +1544,7 @@ class Diagram:  # noqa: C901
         Returns
         -------
         nx.MultiDiGraph
-            Graph with nodes relabeled to class names.
+            Graph with nodes relabeled as :meth:`_node_name` names them.
         """
         # Mark tables that introduce a new schema dimension, i.e. that add a
         # primary-key attribute of their own beyond what they inherit through
@@ -1456,8 +1586,7 @@ class Diagram:  # noqa: C901
             )
         )
         nx.set_node_attributes(graph, name="node_type", values={n: _get_tier(n) for n in graph})
-        # relabel nodes to class names
-        mapping = {node: lookup_class_name(node, self.context) or node for node in graph.nodes()}
+        mapping = {node: self._node_name(node) for node in graph.nodes()}
         new_names = list(mapping.values())
         if len(new_names) > len(set(new_names)):
             raise DataJointError("Some classes have identical names. The Diagram cannot be plotted.")
@@ -1491,7 +1620,7 @@ class Diagram:  # noqa: C901
             return graph, {}
 
         # Map full_table_names to class_names
-        full_to_class = {node: lookup_class_name(node, self.context) or node for node in valid_nodes}
+        full_to_class = {node: self._node_name(node) for node in valid_nodes}
         class_to_full = {v: k for k, v in full_to_class.items()}
 
         # Identify expanded class names
@@ -1702,7 +1831,7 @@ class Diagram:  # noqa: C901
         """
         nx.relabel_nodes(
             graph,
-            {node: '"{0}"'.format(node) for node in graph.nodes()},
+            {node: _quote_node(node) for node in graph.nodes()},
             copy=False,
         )
 
@@ -1747,7 +1876,7 @@ class Diagram:  # noqa: C901
         for full_name in sorted(self._restrictions):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
-                class_name = lookup_class_name(full_name, self.context) or full_name
+                class_name = self._node_name(full_name)
                 schema_map[class_name] = schema_name
 
                 # Collect all module names for this schema
@@ -1780,7 +1909,8 @@ class Diagram:  # noqa: C901
         # Assign collapsed nodes to their schema so they appear in the cluster
         for node, data in graph.nodes(data=True):
             if data.get("collapsed") and data.get("schema_name"):
-                schema_map[node] = data["schema_name"]
+                # popped, so that to_pydot() does not write it into the dot source
+                schema_map[node] = data.pop("schema_name")
 
         # Select the color theme (#1532). Structure (shape/size/rounded) is
         # theme-independent; only the fill/stroke/text colors change. `theme`
@@ -1828,8 +1958,9 @@ class Diagram:  # noqa: C901
         # ("Master.Part") when a context resolves them, or by raw table name
         # ("schema.master__part") otherwise, so the master is found by trying
         # both suffix conventions against the actual node keys. Everything here
-        # is keyed by the stripped node name (matching the loops below).
-        key_by_stripped = {k.strip('"'): k for k in graph.nodes()}
+        # is keyed by the unquoted node name (matching the loops below). A
+        # collapsed schema is no table, so it is never a master.
+        key_by_stripped = {_unquote_node(k): k for k, d in graph.nodes(data=True) if not d.get("collapsed")}
 
         def _master_of(part_stripped):
             candidates = set()
@@ -1845,7 +1976,7 @@ class Diagram:  # noqa: C901
         part_master = {}
         for gname, gdata in graph.nodes(data=True):
             if gdata.get("node_type") is Part:
-                part_stripped = gname.strip('"')
+                part_stripped = _unquote_node(gname)
                 master_stripped = _master_of(part_stripped)
                 if master_stripped is not None:
                     part_master[part_stripped] = master_stripped
@@ -1853,22 +1984,13 @@ class Diagram:  # noqa: C901
         depends_on_sibling = set()
         for part_stripped, master_stripped in part_master.items():
             for pred in graph.predecessors(key_by_stripped[part_stripped]):
-                pred_stripped = pred.strip('"')
+                pred_stripped = _unquote_node(pred)
                 if pred_stripped in part_names and part_master.get(pred_stripped) == master_stripped:
                     depends_on_sibling.add(part_stripped)
 
         for node in dot.get_nodes():
             node.set_shape("circle")
-            # Recover the original node key. `_encapsulate_node_names` wraps every
-            # key in one layer of double quotes; a plain strip('"') over-strips
-            # when the key is itself a quoted PostgreSQL table name
-            # (`"schema"."table"`), which previously raised a KeyError below
-            # (#1535). Try candidates and pick the one that is an actual key.
-            raw = node.get_name()
-            name = next(
-                (k for k in (raw, raw.strip('"'), raw[1:-1]) if k in node_props),
-                raw.strip('"'),
-            )
+            name = _unquote_node(node.get_name())
             props = node_props.get(name)
             if props is None:
                 continue  # unknown node — leave default styling rather than crash
@@ -1882,7 +2004,7 @@ class Diagram:  # noqa: C901
             node.set_margin("0.11,0.06")  # generous label padding (inches)
 
             # Handle collapsed nodes specially
-            node_data = graph.nodes.get(f'"{name}"', {})
+            node_data = graph.nodes.get(node.get_name(), {})
             if node_data.get("collapsed"):
                 table_count = node_data.get("table_count", 0)
                 label = f"({table_count} tables)" if table_count != 1 else "(1 table)"
@@ -1909,19 +2031,23 @@ class Diagram:  # noqa: C901
                     )
                     # backslashes doubled, as in the edge tooltip
                     node.set_tooltip("&#13;".join(description).replace("\\", "\\\\"))
-                # Strip module prefix from label if it matches the cluster label
+                # Strip module prefix from label if it matches the cluster label.
+                # A table without a class keeps its whole schema.table name.
                 display_name = name
-                if name in part_names:
+                if cls is not None and name in part_names:
                     # The entity cluster carries master membership, so a part
                     # shows only its own name (`Scan`, not `Acquisition.Scan`).
                     display_name = name.rsplit(".", 1)[-1]
-                else:
+                elif cls is not None:
                     schema_name = schema_map.get(name)
                     if schema_name and "." in name:
                         cluster_label = cluster_labels.get(schema_name)
                         if cluster_label and name.startswith(cluster_label + "."):
                             display_name = name[len(cluster_label) + 1 :]
-                node.set_label("<<u>" + display_name + "</u>>" if node.get("introduces_dimension") == "True" else display_name)
+                if node.get("introduces_dimension") == "True":
+                    node.set_label("<<u>" + html.escape(display_name, quote=False) + "</u>>")
+                else:
+                    node.set_label(_escape_backslashes(display_name))
             node.set_fillcolor(props["fill"])
             node.set_color(props["stroke"])
             node.set_style("rounded,filled" if props.get("rounded") else "filled")
@@ -1974,7 +2100,7 @@ class Diagram:  # noqa: C901
             # Group nodes by schema
             schemas = {}
             for node in list(dot.get_nodes()):
-                name = node.get_name().strip('"')
+                name = _unquote_node(node.get_name())
                 schema_name = schema_map.get(name)
                 if schema_name:
                     if schema_name not in schemas:
@@ -1991,8 +2117,7 @@ class Diagram:  # noqa: C901
                 label = cluster_labels.get(schema_name, schema_name)
                 sc_color, sc_fontcolor = theme["schema_cluster"]
                 cluster = pydot.Cluster(
-                    f"cluster_{schema_name}",
-                    label=label,
+                    label=_escape_backslashes(label),
                     labelloc="t",
                     labeljust="r",  # schema name in the top-right corner of the cluster
                     style="rounded,dashed",
@@ -2000,7 +2125,9 @@ class Diagram:  # noqa: C901
                     fontcolor=sc_fontcolor,
                     fontname=fontname,  # the node font, not Graphviz's Times default
                 )
-                node_by_name = {n.get_name().strip('"'): n for n in nodes}
+                # set quoted: pydot leaves some names that need quotes without them
+                cluster.set_name(_quote_node(f"cluster_{schema_name}"))
+                node_by_name = {_unquote_node(n.get_name()): n for n in nodes}
                 # masters in this schema that have at least one part present,
                 # in sorted order so the entity clusters are emitted in a fixed
                 # order (#1551)
@@ -2016,12 +2143,12 @@ class Diagram:  # noqa: C901
                     # entity grouping should read quietly, not compete with the
                     # schema box.
                     entity = pydot.Cluster(
-                        "cluster_entity_" + master_name.replace(".", "_"),
                         label="",
                         style="rounded,filled",
                         fillcolor=theme["entity_fill"],
                         color=theme["entity_fill"],
                     )
+                    entity.set_name(_quote_node(f"cluster_entity_{master_name}"))
                     entity.add_node(node_by_name[master_name])
                     grouped.add(master_name)
                     same_rank = [node_by_name[master_name].get_name()]
@@ -2108,12 +2235,12 @@ class Diagram:  # noqa: C901
         --------
         >>> print(dj.Diagram(schema).make_mermaid())
         flowchart TB
-            classDef manual fill:#E8F0E9,stroke:#3E7A52,color:#28513A
+            classDef entry fill:#E8F0E9,stroke:#3E7A52,color:#28513A
             ...
             subgraph my_pipeline["my_pipeline"]
-                Mouse[Mouse]:::manual
-                Session[Session]:::manual
-                Neuron([Neuron]):::computed
+                Mouse[Mouse]:::entry
+                Session[Session]:::entry
+                Neuron([Neuron]):::compute
             end
             Mouse --> Session
             Session --> Neuron
@@ -2132,7 +2259,7 @@ class Diagram:  # noqa: C901
         for full_name in sorted(self._restrictions):
             schema_name, _ = self._connection.adapter.split_full_table_name(full_name)
             if schema_name:
-                class_name = lookup_class_name(full_name, self.context) or full_name
+                class_name = self._node_name(full_name)
                 schema_map[class_name] = schema_name
 
                 # Collect all module names for this schema
@@ -2157,10 +2284,10 @@ class Diagram:  # noqa: C901
         # two renderers speak one palette. Each tuple is (fill, stroke, text).
         theme = _DIAGRAM_THEMES["light"]
         tier_class = {
-            Manual: "manual",
+            Entry: "entry",
             Lookup: "lookup",
-            Computed: "computed",
-            Imported: "imported",
+            Ingest: "ingest",
+            Compute: "compute",
             Part: "part",
             None: "other",
         }
@@ -2171,18 +2298,27 @@ class Diagram:  # noqa: C901
         lines.append(f"    classDef collapsed fill:{cf},stroke:{cs},color:{ct}")
         lines.append("")
 
-        # Shape mapping: Manual/Lookup/Part = box, Computed/Imported = stadium.
+        # Shape mapping: Entry/Lookup/Part = box, Ingest/Compute = stadium.
         shape_map = {
-            Manual: ("[", "]"),
+            Entry: ("[", "]"),
             Lookup: ("[", "]"),
             Part: ("[", "]"),
-            Computed: ("([", "])"),
-            Imported: ("([", "])"),
+            Ingest: ("([", "])"),
+            Compute: ("([", "])"),
             None: ("((", "))"),
         }
 
-        def safe(n):
-            return n.replace(".", "_").replace(" ", "_")
+        ids = {}  # (kind, name) -> Mermaid id
+
+        def id_of(kind, name):
+            """The Mermaid id of a node, schema or entity: its name in word characters, numbered if that is taken."""
+            if (kind, name) not in ids:
+                base = re.sub(r"\W", "_", name if kind != "entity" else f"entity_{name}")
+                taken = set(ids.values())
+                ids[kind, name] = next(
+                    i for i in itertools.chain([base], (f"{base}_{n}" for n in itertools.count(2))) if i not in taken
+                )
+            return ids[kind, name]
 
         node_data = {n: d for n, d in graph.nodes(data=True)}
 
@@ -2193,7 +2329,7 @@ class Diagram:  # noqa: C901
                 part.rsplit(".", 1)[0] if "." in part else None,
                 part.rsplit("__", 1)[0] if "__" in part else None,
             ):
-                if cand is not None and cand in node_data:
+                if cand in node_data and not node_data[cand].get("collapsed"):
                     return cand
             return None
 
@@ -2203,7 +2339,7 @@ class Diagram:  # noqa: C901
             parts_of.setdefault(m, []).append(p)
 
         def node_line(node, data, indent, label):
-            safe_id = safe(node)
+            safe_id = id_of("node", node)
             if data.get("collapsed"):
                 tc = data.get("table_count", 0)
                 txt = f"{tc} tables" if tc != 1 else "1 table"
@@ -2211,7 +2347,9 @@ class Diagram:  # noqa: C901
             tier = data.get("node_type")
             left, right = shape_map.get(tier, ("[", "]"))
             cls = tier_class.get(tier, "other")
-            if node in part_master:
+            if self._resolve_class(node) is None:
+                display = f'"{node}"'  # the whole schema.table
+            elif node in part_master:
                 # part shows only its own name (entity subgraph carries the master)
                 display = node.rsplit(".", 1)[-1]
             else:
@@ -2227,12 +2365,12 @@ class Diagram:  # noqa: C901
 
         for schema_name, nodes in schemas.items():
             label = cluster_labels.get(schema_name, schema_name)
-            lines.append(f'    subgraph {safe(schema_name)}["{label}"]')
+            lines.append(f'    subgraph {id_of("schema", schema_name)}["{label}"]')
             rendered = set()
             # masters in this schema with their parts nested in an entity subgraph
             for node, data in nodes:
                 if node in parts_of and node not in rendered:
-                    lines.append(f'        subgraph entity_{safe(node)}[" "]')
+                    lines.append(f'        subgraph {id_of("entity", node)}[" "]')
                     lines.append(node_line(node, data, "            ", label))
                     rendered.add(node)
                     for p in parts_of[node]:
@@ -2254,7 +2392,8 @@ class Diagram:  # noqa: C901
         # take the theme's amber. Arrows point parent -> child.
         link_styles = []
         for idx, (src, dest, data) in enumerate(graph.edges(data=True)):
-            lines.append(f"    {safe(src)} --> {safe(dest)}")
+            source, target = id_of("node", src), id_of("node", dest)
+            lines.append(f"    {source} --> {target}")
             # Bundle edges (see _apply_collapse) claim no cardinality, so they
             # all render alike.
             if data.get("bundle"):

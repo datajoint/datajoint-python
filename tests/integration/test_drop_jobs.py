@@ -200,8 +200,8 @@ def test_cascading_drop_removes_only_dropped_tables_jobs(schema_by_backend):
     assert {"__other", "~~other"} <= tables
     # The remaining jobs table keeps its records and, on PostgreSQL, its status column
     other_jobs = dj.FreeTable(schema.connection, Other.jobs.full_table_name)
-    assert "status" in other_jobs.heading.names
-    assert sorted(other_jobs.to_arrays("status")) == ["error"] * 3
+    assert "_status" in other_jobs.heading.names
+    assert sorted(other_jobs.to_arrays("_status")) == ["error"] * 3
 
 
 def test_drop_manual_table_keeps_jobs_table(schema_by_backend):
@@ -463,14 +463,14 @@ def test_drop_keeps_jobs_table_shared_with_namesake(schema_by_backend, caplog, f
     # Declaring the Ingest table kept the jobs table of the Compute one
     assert {"_result", "__result", "~~result"} <= _table_names(schema)
     jobs = dj.FreeTable(schema.connection, computed.jobs.full_table_name)
-    assert sorted(jobs.to_arrays("status")) == ["error"] * 3
+    assert sorted(jobs.to_arrays("_status")) == ["error"] * 3
 
     dropped_first, dropped_second = (imported, computed) if first == "imported" else (computed, imported)
     with caplog.at_level(logging.WARNING, logger="datajoint"):
         dropped_first.drop(prompt=False)
     assert dropped_first.table_name not in _table_names(schema)
     assert "~~result" in _table_names(schema)
-    assert sorted(jobs.to_arrays("status")) == ["error"] * 3
+    assert sorted(jobs.to_arrays("_status")) == ["error"] * 3
     assert any("is shared by" in r.getMessage() for r in caplog.records)
 
     dropped_second.drop(prompt=False)
@@ -494,4 +494,4 @@ def test_jobs_rejects_jobs_table_shared_with_namesake_of_other_key(schema_by_bac
         imported().jobs
     assert "drop_quick" not in str(excinfo.value)
     jobs = dj.FreeTable(schema.connection, computed.jobs.full_table_name)
-    assert sorted(jobs.to_arrays("status")) == ["error"] * 3
+    assert sorted(jobs.to_arrays("_status")) == ["error"] * 3

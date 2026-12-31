@@ -45,7 +45,7 @@ class GcCustomObjectCodec(ObjectCodec):
 # each fixture (see schema(...) calls below).
 
 
-class GcBlobTest(dj.Manual):
+class GcBlobTest(dj.Entry):
     definition = """
     rid : int
     ---
@@ -53,7 +53,7 @@ class GcBlobTest(dj.Manual):
     """
 
 
-class GcNpyTest(dj.Manual):
+class GcNpyTest(dj.Entry):
     definition = """
     rid : int
     ---
@@ -61,7 +61,7 @@ class GcNpyTest(dj.Manual):
     """
 
 
-class GcObjectTest(dj.Manual):
+class GcObjectTest(dj.Entry):
     definition = """
     rid : int
     ---
@@ -69,7 +69,7 @@ class GcObjectTest(dj.Manual):
     """
 
 
-class GcCustomCodecTest(dj.Manual):
+class GcCustomCodecTest(dj.Entry):
     definition = """
     rid : int
     ---
@@ -122,7 +122,7 @@ class GcNpyChainCodec(dj.Codec):
         return stored
 
 
-class GcChainNote(dj.Manual):
+class GcChainNote(dj.Entry):
     definition = """
     note_id : int32
     ---
@@ -269,8 +269,7 @@ def _mock_collector(store="test_store"):
 
 
 def _own(refs, collector):
-    """References into the collector's own schemas' files. The scan reads every
-    schema on the server, so other tests' rows may reference the shared store."""
+    """References into the files of the collector's own schemas."""
     names = {s.database for s in collector.schemas}
     return {r for r in refs if names & set(r.split("/"))}
 
@@ -327,7 +326,7 @@ class TestGarbageCollectorConstruction:
             with pytest.raises(DataJointError, match="rm_file"):
                 gc.GarbageCollector(MagicMock(), config=cfg)
 
-    def test_reference_schemas_warns(self):
+    def test_reference_schemas_add_to_the_schemas(self):
         cfg = MagicMock()
         cfg.get_store_spec.return_value = {
             "protocol": "file",
@@ -336,9 +335,10 @@ class TestGarbageCollectorConstruction:
             "schema_prefix": "_schema",
         }
         with patch("datajoint.gc.get_store_backend", return_value=MagicMock()):
-            with pytest.warns(UserWarning, match="reference_schemas"):
-                collector = gc.GarbageCollector(MagicMock(), config=cfg, reference_schemas=["a", "b"])
-        assert collector.reference_schemas == ["a", "b"]
+            schema = MagicMock(database="own")
+            assert gc.GarbageCollector(schema, config=cfg).reference_schemas == ["own"]
+            collector = gc.GarbageCollector(schema, config=cfg, reference_schemas=["a", MagicMock(database="b"), "own"])
+        assert collector.reference_schemas == ["own", "a", "b"]
 
 
 class TestCollect:
@@ -559,6 +559,7 @@ def _metadata_paths(query, *attrs):
     return paths
 
 
+@pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
 class TestCustomCodecChains:
     """#1700: the objects of custom codecs that store through ``<hash@>``
     (directly or through ``<blob@>``) or through ``<npy@>`` are referenced, so
@@ -608,7 +609,7 @@ class TestCustomCodecChains:
         np.testing.assert_array_equal(np.asarray(row["waveform"]), keep["waveform"])
 
 
-class GcBareNpyTest(dj.Manual):
+class GcBareNpyTest(dj.Entry):
     definition = """
     rid : int32
     ---
@@ -787,7 +788,7 @@ class TestDirectoryObjects:
         assert f"{dead_ref}.manifest.json" not in stored_after, "orphaned object's manifest must be reclaimed"
 
 
-class GcProbeHash(dj.Manual):
+class GcProbeHash(dj.Entry):
     """Table whose name (`gc_probe_hash`) contains the substring `_hash` —
     regression guard for the schema-path walk's hash-subtree skip."""
 
@@ -1013,8 +1014,8 @@ class TestPerSchemaScoping:
         a(GcBlobTest)
         a(GcObjectTest)
         # Distinct classes bound to schema b (same definitions, second schema).
-        b_blob = type("GcBlobTest", (dj.Manual,), {"definition": GcBlobTest.definition})
-        b_obj = type("GcObjectTest", (dj.Manual,), {"definition": GcObjectTest.definition})
+        b_blob = type("GcBlobTest", (dj.Entry,), {"definition": GcBlobTest.definition})
+        b_obj = type("GcObjectTest", (dj.Entry,), {"definition": GcObjectTest.definition})
         b(b_blob)
         b(b_obj)
         yield a, b, b_blob, b_obj
@@ -1156,6 +1157,7 @@ class TestScanErrorGuard:
         assert any("could not size" in e for e in stats["scan_errors"])
 
 
+@pytest.mark.requires_server(reason="garbage collection does not run on an in-memory database")
 class TestReferenceScanErrorGuard:
     """#1478: a table or attribute whose references cannot be read leaves the
     reference set partial, so files referenced only from it look orphaned.
@@ -1204,10 +1206,7 @@ class TestReferenceScanErrorGuard:
             with pytest.raises(DataJointError, match="Refusing to mark"):
                 collector.collect(dry_run=False)
 
-        # The scan reads every schema on the server; keep this schema's errors.
-        errors = [e for e in stats["scan_errors"] if schema_blob.database in e]
-        assert len(errors) == 1
-        error = errors[0]
+        (error,) = stats["scan_errors"]
         assert error.startswith(f"references({schema_blob.database}.") and ".payload): codec failure" in error
         assert live in stats["orphaned_hash_paths"]  # the partial set inflates orphans
         stored = set(collector.list_hash_paths(schema_blob.database))

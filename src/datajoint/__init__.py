@@ -32,14 +32,14 @@ __all__ = [
     "FreeTable",
     "AutoPopulate",
     "Job",
-    "Manual",
-    "Entry",
     "Lookup",
-    "Imported",
+    "Entry",
     "Ingest",
-    "Computed",
     "Compute",
     "Part",
+    "Manual",
+    "Imported",
+    "Computed",
     "Not",
     "AndList",
     "Top",
@@ -100,7 +100,8 @@ from .schemas import _Schema, VirtualModule, list_schemas, virtual_schema
 from .autopopulate import AutoPopulate
 from .jobs import Job
 from .table import FreeTable as _FreeTable, Table, ValidationResult
-from .user_tables import Compute, Computed, Entry, Imported, Ingest, Lookup, Manual, Part
+from .user_tables import Compute, Entry, Ingest, Lookup, Part
+from .user_tables import Computed, Imported, Manual  # permanent aliases
 from .version import __version__
 
 # =============================================================================
@@ -151,11 +152,37 @@ def conn(
     ------
     ThreadSafetyError
         If thread_safe mode is enabled.
+    DataJointError
+        With the in-memory backend (``database.backend = "duckdb"``), if any of
+        ``host``, ``user``, ``password``, or ``use_tls`` is passed.
+        If the port (``database.port``, ``DJ_PORT``, or ``host:port``) is 3306,
+        MySQL's default port, and the backend is not set. Set
+        ``database.backend`` (``DJ_BACKEND``) to ``"mysql"`` for a MySQL server.
+
+    Notes
+    -----
+    With the in-memory backend, the connection opens a new, empty database in
+    memory and takes no credentials: the server settings in the configuration
+    are not used. ``reset=True`` closes the current in-memory database, whose
+    contents are discarded, and opens a new, empty one.
     """
     import datajoint.instance as instance_module
     from pydantic import SecretStr
 
+    from .connection import _refuse_server_arguments
+
     _check_thread_safe()
+
+    existing = instance_module._singleton_connection
+    if (existing is not None and not reset and not existing.adapter.connects_to_server) or (
+        (existing is None or reset) and _global_config.database.backend == "duckdb"
+    ):
+        _refuse_server_arguments(host=host, user=user, password=password, use_tls=use_tls)
+        if reset:
+            if existing is not None and not existing.adapter.connects_to_server:
+                existing.close()  # reset opens a new, empty database
+            instance_module._singleton_connection = None
+        return _get_singleton_connection()
 
     # If reset requested, always recreate
     # If credentials or use_tls provided and no singleton exists, create one
@@ -223,7 +250,7 @@ class Schema(_Schema):
     --------
     >>> schema = dj.Schema('my_schema')
     >>> @schema
-    ... class Session(dj.Manual):
+    ... class Session(dj.Entry):
     ...     definition = '''
     ...     session_id : int
     ...     '''
@@ -288,7 +315,7 @@ def FreeTable(conn_or_name, full_table_name: str | None = None) -> _FreeTable:
 # =============================================================================
 # Lazy imports — heavy dependencies loaded on first access
 # =============================================================================
-# These modules import heavy dependencies (networkx, matplotlib, click, pymysql)
+# These modules import heavy dependencies (networkx, matplotlib, click)
 # that slow down `import datajoint`. They are loaded on demand.
 
 _lazy_modules = {

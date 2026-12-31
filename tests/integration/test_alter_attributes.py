@@ -18,6 +18,8 @@ import datajoint as dj
 from datajoint.declare import alter
 from datajoint.errors import DataJointError
 
+pytestmark = pytest.mark.requires_server(reason="alter() is refused on the in-memory backend")
+
 
 REFERENCE_NUMBERS = itertools.count()
 
@@ -32,7 +34,7 @@ def schema_by_backend(connection_by_backend, backend, prefix):
 
 
 def declare_measurement(schema, definition):
-    class Measurement(dj.Manual):
+    class Measurement(dj.Entry):
         pass
 
     Measurement.definition = definition
@@ -47,7 +49,7 @@ def alter_to(schema, table, definition):
 
     # The reference tables stay until the schema is dropped: on PostgreSQL,
     # dropping one would also drop the enum types it shares with the table.
-    reference = type(f"Reference{next(REFERENCE_NUMBERS)}", (dj.Manual,), dict(definition=definition))
+    reference = type(f"Reference{next(REFERENCE_NUMBERS)}", (dj.Entry,), dict(definition=definition))
     assert altered == schema(reference)().describe(context={})
 
     # describe() reads back what the definition declares, so there is nothing left to alter

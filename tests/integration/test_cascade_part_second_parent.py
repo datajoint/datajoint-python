@@ -23,12 +23,11 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
     backend = db_creds_by_backend["backend"]
     test_id = str(int(time.time() * 1000))[-8:]
     schema_name = f"djtest_csecond_{backend}_{test_id}"[:64]
-    quoted = connection_by_backend.adapter.quote_identifier(schema_name)
-    connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
+    connection_by_backend.query(connection_by_backend.adapter.drop_schema_sql(schema_name))
     schema = dj.Schema(schema_name, connection=connection_by_backend)
     yield schema
     if connection_by_backend.is_connected:
-        connection_by_backend.query(f"DROP DATABASE IF EXISTS {quoted}")
+        connection_by_backend.query(connection_by_backend.adapter.drop_schema_sql(schema_name))
 
 
 def within(seconds, function, *args, **kwargs):
@@ -417,6 +416,17 @@ def test_master_string_keys_with_sql_special_characters(schema_by_backend):
     assert counts[M.full_table_name] == len(reached)
     assert sorted(M.to_arrays("name").tolist()) == sorted(kept)
     assert sorted(M.P.to_arrays("name").tolist()) == sorted(kept)
+
+
+def test_master_key_with_backslash(schema_by_backend):
+    """R2: a master key containing a backslash selects its row when sent back."""
+    S, M = _declare_string_master(schema_by_backend)
+    S.insert([(1,), (2,)])
+    M.insert([("a\\b",), ("c",)])
+    M.P.insert([("a\\b", 1), ("c", 2)])
+
+    delete_matches_counts(S & {"s": 1}, [S, M, M.P])
+    assert M.to_arrays("name").tolist() == ["c"]
 
 
 def test_building_the_cascade_reads_no_master_keys(schema_by_backend):

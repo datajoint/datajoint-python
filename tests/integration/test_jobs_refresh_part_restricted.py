@@ -38,13 +38,13 @@ def schema_by_backend(connection_by_backend, db_creds_by_backend):
 @pytest.fixture
 def pipeline(schema_by_backend):
     @schema_by_backend
-    class Session(dj.Manual):
+    class Session(dj.Entry):
         definition = """
         session_id : int32
         """
 
     @schema_by_backend
-    class Profile(dj.Manual):
+    class Profile(dj.Entry):
         definition = """
         -> Session
         profile_id : int16
@@ -57,7 +57,7 @@ def pipeline(schema_by_backend):
             """
 
     @schema_by_backend
-    class Grouping(dj.Manual):
+    class Grouping(dj.Entry):
         definition = """
         -> Session
         grouping_id : int16
@@ -70,7 +70,7 @@ def pipeline(schema_by_backend):
             """
 
     @schema_by_backend
-    class Figure(dj.Computed):
+    class Figure(dj.Compute):
         definition = """
         -> Profile
         -> Grouping
@@ -78,10 +78,8 @@ def pipeline(schema_by_backend):
         n : int32
         """
 
-        @property
-        def key_source(self):
-            # both masters must carry parts, not just keys
-            return Profile * Grouping & Profile.Item & Grouping.Item
+        # both masters must carry parts, not just keys
+        key_scope = dj.AndList([Profile.Item, Grouping.Item])
 
         def make(self, key):
             self.insert1(dict(key, n=len(Profile.Item & key)))
@@ -97,11 +95,11 @@ def _add(master, key, n_items):
 def _backdate(jobs):
     """Make every job older than the default stale_timeout."""
     for key in jobs.keys():
-        jobs.update1({**key, "created_time": datetime(2000, 1, 1)})
+        jobs.update1({**key, "_created_time": datetime(2000, 1, 1)})
 
 
 def _statuses(jobs):
-    return {row["profile_id"]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row["profile_id"]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 def test_refresh_removes_jobs_of_vanished_keys(pipeline):
@@ -163,7 +161,7 @@ def one_master(schema_by_backend):
     """A master with two part tables; key_source requires rows in both."""
 
     @schema_by_backend
-    class Master(dj.Manual):
+    class Master(dj.Entry):
         definition = """
         master_id : int32
         """
@@ -181,16 +179,14 @@ def one_master(schema_by_backend):
             """
 
     @schema_by_backend
-    class Summary(dj.Computed):
+    class Summary(dj.Compute):
         definition = """
         -> Master
         ---
         n : int32
         """
 
-        @property
-        def key_source(self):
-            return Master & Master.PartA & Master.PartB
+        key_scope = dj.AndList([Master.PartA, Master.PartB])
 
         def make(self, key):
             if key["master_id"] >= 4:
@@ -207,7 +203,7 @@ def _add_master(Master, master_id, n_parts=3):
 
 
 def _master_statuses(jobs):
-    return {row["master_id"]: row["status"] for row in jobs.proj("status").to_dicts()}
+    return {row["master_id"]: row["_status"] for row in jobs.proj("_status").to_dicts()}
 
 
 def _populate_and_vanish(Master, Summary):
@@ -251,11 +247,12 @@ def test_refresh_master_with_two_parts(one_master):
 def _negated_subqueries(sql):
     """The text of every ``NOT IN (...)`` or ``NOT EXISTS (...)`` subquery in ``sql``.
 
-    Both forms are matched: #1663 (v2.4) negates with ``NOT EXISTS``.
+    Both forms are matched: #1663 (v2.4) negates with ``NOT EXISTS``. DuckDB negates with
+    ``NOT COALESCE(... IN (...), FALSE)``.
     """
     found = []
     lowered = sql.lower()
-    for match in re.finditer(r"\bnot\s+(?:in|exists)\s*\(", lowered):
+    for match in re.finditer(r"\bnot\s+(?:in|exists|coalesce)\s*\(", lowered):
         start = end = match.end()
         depth = 1
         while depth and end < len(sql):
@@ -315,13 +312,13 @@ def test_refresh_removes_vanished_inexact_keys(schema_by_backend):
     """Jobs are compared with key_source by column, so inexact float32 keys are removed too."""
 
     @schema_by_backend
-    class Source(dj.Manual):
+    class Source(dj.Entry):
         definition = """
         x : float32
         """
 
     @schema_by_backend
-    class Target(dj.Computed):
+    class Target(dj.Compute):
         definition = """
         -> Source
         """

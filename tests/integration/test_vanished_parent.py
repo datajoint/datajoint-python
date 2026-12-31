@@ -28,6 +28,7 @@ def _other_session(db_creds_by_backend):
     )
 
 
+@pytest.mark.requires_server(reason="the test opens a second session on the same database")
 @pytest.mark.parametrize("reads_parent", [True, False])
 def test_vanished_parent_skips_the_key(schema_by_backend, db_creds_by_backend, reads_parent):
     """A key whose parent row another session deletes while make() runs is skipped, with no error job."""
@@ -154,10 +155,8 @@ def test_backslash_key_is_made(schema_by_backend):
     assert {row["name"] for row in Derived.to_dicts()} == {"plain", "back\\slash", "it's"}
 
 
-def test_uuid_key_is_made(schema_by_backend, db_creds_by_backend):
+def test_uuid_key_is_made(schema_by_backend):
     """A key below a uuid primary key is made, and not skipped as if its parent were gone."""
-    if db_creds_by_backend["backend"] == "postgresql":
-        pytest.skip("insert sends a uuid as bytes, which a PostgreSQL uuid column refuses")
     schema = schema_by_backend
 
     @schema
@@ -186,6 +185,7 @@ def test_uuid_key_is_made(schema_by_backend, db_creds_by_backend):
 # --- a row read by make_fetch
 
 
+@pytest.mark.requires_server(reason="the test opens a second session on the same database")
 def test_tripartite_referenced_row_deleted_between_runs(schema_by_backend, db_creds_by_backend):
     """A row read in the first make_fetch and deleted before the second makes the job fail."""
     schema = schema_by_backend

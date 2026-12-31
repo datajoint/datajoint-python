@@ -3,7 +3,7 @@ import inspect
 import datajoint as dj
 
 
-class Person(dj.Manual):
+class Person(dj.Entry):
     definition = """
     person_id : int
     ----
@@ -37,7 +37,7 @@ class Person(dj.Manual):
         )
 
 
-class Parent(dj.Manual):
+class Parent(dj.Entry):
     definition = """
     -> Person
     parent_sex  : enum('M','F')
@@ -86,7 +86,7 @@ class Parent(dj.Manual):
         )
 
 
-class Subject(dj.Manual):
+class Subject(dj.Entry):
     definition = """
     subject : int
     ---
@@ -94,41 +94,41 @@ class Subject(dj.Manual):
     """
 
 
-class Prep(dj.Manual):
+class Prep(dj.Entry):
     definition = """
     prep   : int
     """
 
 
-class Slice(dj.Manual):
+class Slice(dj.Entry):
     definition = """
     -> Prep
     slice  : int
     """
 
 
-class Cell(dj.Manual):
+class Cell(dj.Entry):
     definition = """
     -> Slice
     cell  : int
     """
 
 
-class InputCell(dj.Manual):
+class InputCell(dj.Entry):
     definition = """  # a synapse within the slice
     -> Cell
     -> Cell.proj(input="cell")
     """
 
 
-class LocalSynapse(dj.Manual):
+class LocalSynapse(dj.Entry):
     definition = """  # a synapse within the slice
     -> Cell.proj(presynaptic='cell')
     -> Cell.proj(postsynaptic='cell')
     """
 
 
-class GlobalSynapse(dj.Manual):
+class GlobalSynapse(dj.Entry):
     # Mix old-style and new-style projected foreign keys
     definition = """
     # a synapse within the slice

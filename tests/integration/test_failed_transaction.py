@@ -1,7 +1,7 @@
 """
 A transaction in which a statement failed and the error was caught.
 
-PostgreSQL refuses every later statement of such a transaction and carries out its
+PostgreSQL and DuckDB refuse every later statement of such a transaction and carry out its
 COMMIT as a ROLLBACK, without an error. MySQL keeps the transaction and commits it.
 """
 
@@ -37,7 +37,7 @@ def Source(schema):
 def test_commit_after_a_caught_error(schema, Source):
     """The commit either keeps the rows inserted before the failure, or raises."""
     connection = schema.connection
-    postgres = connection.adapter.backend == "postgresql"
+    rolled_back = connection.adapter.backend != "mysql"
 
     def insert():
         with connection.transaction:
@@ -45,20 +45,20 @@ def test_commit_after_a_caught_error(schema, Source):
             with pytest.raises(DuplicateError):
                 Source.insert1({"source_id": 1})
 
-    if postgres:
+    if rolled_back:
         with pytest.raises(DataJointError, match="not committed"):
             insert()
     else:
         insert()
     assert not connection.in_transaction
-    assert len(Source()) == (1 if postgres else 2)
+    assert len(Source()) == (1 if rolled_back else 2)
     Source.insert1({"source_id": 3})  # the connection still works
     assert len(Source & "source_id = 3") == 1
 
 
 def test_make_that_catches_an_error_is_not_reported_as_done(schema, Source):
     """populate() reports an error for a key whose rows the server did not commit."""
-    postgres = schema.connection.adapter.backend == "postgresql"
+    rolled_back = schema.connection.adapter.backend != "mysql"
 
     @schema
     class Result(dj.Compute):
@@ -74,6 +74,6 @@ def test_make_that_catches_an_error_is_not_reported_as_done(schema, Source):
                 pass
 
     result = Result.populate(suppress_errors=True, reserve_jobs=True)
-    assert result["success_count"] == len(Result()) == (0 if postgres else 1)
-    if postgres:
-        assert "not committed" in (Result.jobs & "status = 'error'").fetch1("error_message")
+    assert result["success_count"] == len(Result()) == (0 if rolled_back else 1)
+    if rolled_back:
+        assert "not committed" in (Result.jobs & "_status = 'error'").fetch1("_error_message")

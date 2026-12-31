@@ -47,21 +47,32 @@ class Instance:
 
     Parameters
     ----------
-    host : str
-        Database hostname.
-    user : str
-        Database username.
-    password : str
-        Database password.
+    host : str, optional
+        Database hostname. Required for a server backend.
+    user : str, optional
+        Database username. Required for a server backend.
+    password : str, optional
+        Database password. Required for a server backend.
     port : int, optional
-        Database port. Defaults to 3306 for MySQL, 5432 for PostgreSQL.
+        Database port. Defaults to 5432 for PostgreSQL, 3306 for MySQL. Port
+        3306 requires the backend to be set, by ``backend`` or in config: the
+        backend is never inferred from the port.
     use_tls : bool or dict, optional
         TLS configuration. Default from ``database.use_tls`` in this
         instance's config.
     backend : str, optional
-        Database backend: ``"mysql"`` or ``"postgresql"``. Default from config.
+        Database backend: ``"postgresql"``, ``"mysql"``, or ``"duckdb"``. Default
+        from config, which is ``"postgresql"`` unless set. With ``"duckdb"``, the
+        instance opens its own in-memory database and takes no host, user,
+        password, port, or use_tls.
     **kwargs : Any
         Additional config overrides applied to this instance's config.
+
+    Raises
+    ------
+    DataJointError
+        If the port is 3306, MySQL's default port, and the backend is not set
+        (by ``backend``, ``DJ_BACKEND``, ``datajoint.json``, or ``kwargs``).
 
     Attributes
     ----------
@@ -75,27 +86,27 @@ class Instance:
     >>> inst = dj.Instance(host="localhost", user="root", password="secret")
     >>> inst.config.safemode = False
     >>> schema = inst.Schema("my_schema")
+
+    >>> memory = dj.Instance(backend="duckdb")  # a private in-memory database
     """
 
     def __init__(
         self,
-        host: str,
-        user: str,
-        password: str,
+        host: str | None = None,
+        user: str | None = None,
+        password: str | None = None,
         port: int | None = None,
         use_tls: bool | dict | None = None,
-        backend: Literal["mysql", "postgresql"] | None = None,
+        backend: Literal["mysql", "postgresql", "duckdb"] | None = None,
         **kwargs: Any,
     ) -> None:
         # Create fresh config with defaults loaded from env/file
         self.config = _create_config()
 
-        # Apply backend override before other kwargs (port default depends on it)
+        # Apply backend override before other kwargs. A port that was not set follows
+        # the backend, and a port set in config (DJ_PORT, datajoint.json) is kept.
         if backend is not None:
             self.config.database.backend = backend
-            # Re-derive port default since _create_config resolved it before backend was set
-            if port is None and "database__port" not in kwargs:
-                self.config.database.port = 5432 if backend == "postgresql" else 3306
 
         # Apply any config overrides from kwargs
         for key, value in kwargs.items():
@@ -109,18 +120,18 @@ class Instance:
                     obj = getattr(obj, part)
                 setattr(obj, parts[-1], value)
 
-        # Determine port
-        if port is None:
+        # Determine port (an in-memory database has none)
+        if port is None and self.config.database.backend != "duckdb":
             port = self.config.database.port
 
-        # Create connection with this instance's config and backend
+        # Create connection with this instance's config. The backend comes from that
+        # config, which records whether it was set or left at the default.
         self.connection = Connection(
             host,
             user,
             password,
             port,
             use_tls,
-            backend=self.config.database.backend,
             config_override=self.config,
         )
 
@@ -230,7 +241,10 @@ def _get_singleton_connection() -> Connection:
 
     _check_thread_safe()
 
-    if _singleton_connection is None:
+    if _singleton_connection is None and _global_config.database.backend == "duckdb":
+        # An in-memory database takes no credentials
+        _singleton_connection = Connection(backend="duckdb", config_override=_global_config)
+    elif _singleton_connection is None:
         from .errors import DataJointError
 
         host = _global_config.database.host
