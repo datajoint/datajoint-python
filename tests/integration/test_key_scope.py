@@ -390,9 +390,12 @@ def test_override_that_changes_the_key(schema, parents):
     assert "it lacks `method_id`, `session_id` and adds `other_id`." in str(warning.message)
 
 
-def test_override_without_default_key_source(schema, parents):
+def test_override_without_default_key_source(schema, parents, monkeypatch):
     """A primary key that references no table: the warning advises a redesign, not key_scope."""
     Session, _, _ = parents
+    # Such a table can no longer be declared, but one declared by an earlier version remains
+    monkeypatch.setattr(dj.Computed, "_check_primary_foreign_key", lambda *args: None)
+    monkeypatch.setattr("datajoint.jobs.declare_jobs_table", lambda table: None)
     config = schema.connection._config
 
     with config.override(jobs__allow_new_pk_fields_in_computed_tables=True):
