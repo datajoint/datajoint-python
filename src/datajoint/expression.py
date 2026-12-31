@@ -587,10 +587,10 @@ class QueryExpression:
         left : bool, optional
             If True, perform a left join (retain all rows from self). Default False.
         allow_nullable_pk : bool, optional
-            If True, bypass the left join constraint that requires self to determine other.
-            When bypassed, the result PK is the union of both operands' PKs, and PK
-            attributes from the right operand could be NULL.
-            Used internally by aggregation when exclude_nonmatching=False. Default False.
+            If True, allow a left join in which self does not determine other. SQL allows
+            such joins, but DataJoint refuses them by default, because the result can break
+            entity integrity: its primary key is the union of both operands' primary keys,
+            and the attributes from the right operand can be NULL. Default False.
 
         Returns
         -------
