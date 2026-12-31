@@ -236,6 +236,13 @@ class Blob:
         return v
 
     def pack_blob(self, obj):
+        # the blob format cannot store a mask: refuse rather than store the hidden values
+        if isinstance(obj, np.ma.MaskedArray) and np.ma.flatten_mask(np.ma.getmaskarray(obj)).any():
+            raise DataJointError(
+                "Cannot pack a masked array with masked elements: blobs do not store the mask. "
+                "Fill the masked elements first, for example with array.filled(np.nan) for floats. "
+                "NaN does not fit in an integer or date array, so choose another value for those."
+            )
         # original mYm-based serialization from datajoint-matlab
         if isinstance(obj, MatCell):
             return self.pack_cell_array(obj)
@@ -630,7 +637,8 @@ def pack(obj, compress: bool = True) -> bytes:
     Raises
     ------
     DataJointError
-        If the object type is not supported.
+        If the object type is not supported, or if it is or contains a NumPy
+        masked array with masked elements, which the blob format cannot store.
 
     Examples
     --------
