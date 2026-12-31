@@ -218,10 +218,10 @@ class _Schema:
             try:
                 create_sql = self.connection.adapter.create_schema_sql(schema_name)
                 self.connection.query(create_sql)
-            except AccessError:
-                raise DataJointError(
-                    "Schema `{name}` does not exist and could not be created. Check permissions.".format(name=schema_name)
-                )
+            except AccessError as error:
+                raise AccessError(
+                    f"Schema `{schema_name}` does not exist, or you have no access to it, and it could not be created. {error}"
+                ) from None
         self.connection.register(self)
 
         # decorate all tables already decorated
@@ -444,10 +444,8 @@ class _Schema:
                 drop_sql = self.connection.adapter.drop_schema_sql(self.database)
                 self.connection.query(drop_sql)
                 logger.debug("Schema `{database}` was dropped successfully.".format(database=self.database))
-            except AccessError:
-                raise AccessError(
-                    "An attempt to drop schema `{database}` has failed. Check permissions.".format(database=self.database)
-                )
+            except AccessError as error:
+                raise AccessError(f"Cannot drop schema `{self.database}`. {error}") from None
 
     @property
     def exists(self) -> bool:

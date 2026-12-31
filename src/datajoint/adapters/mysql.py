@@ -1369,8 +1369,7 @@ class MySQLAdapter(DatabaseAdapter):
 
             # Access errors
             case 1044 | 1142 | 1143:
-                query = args[0] if args else ""
-                return errors.AccessError("Insufficient privileges.", args[0] if args else "", query)
+                return errors.AccessError(f"Insufficient privileges: {args[0]}" if args else "Insufficient privileges.")
 
             # Integrity errors
             case 1062:

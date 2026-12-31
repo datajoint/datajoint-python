@@ -1956,7 +1956,9 @@ class PostgreSQLAdapter(DatabaseAdapter):
 
             # Access errors
             case "42501":  # insufficient_privilege
-                return errors.AccessError("Insufficient privileges.", str(error), "")
+                # the first line; the next ones quote the statement
+                message = str(error).strip().partition("\n")[0]
+                return errors.AccessError(f"Insufficient privileges: {message}" if message else "Insufficient privileges.")
 
             # All other errors pass through unchanged
             case _:

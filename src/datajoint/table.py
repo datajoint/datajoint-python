@@ -228,7 +228,7 @@ class Table(QueryExpression):
             # Execute post-DDL statements (e.g., COMMENT ON for PostgreSQL)
             for ddl in post_ddl:
                 self.connection.query(_substitute_database(ddl, self.database))
-        except AccessError:
+        except AccessError as error:
             # Only suppress if table already exists (idempotent declaration)
             # Otherwise raise - user needs to know about permission issues
             if self.is_declared:
@@ -236,7 +236,7 @@ class Table(QueryExpression):
             raise AccessError(
                 f"Cannot declare table {self.full_table_name}. "
                 f"Check that you have CREATE privilege on schema `{self.database}` "
-                f"and REFERENCES privilege on any referenced parent tables."
+                f"and REFERENCES privilege on any referenced parent tables. {error}"
             ) from None
 
         # Populate lineage table for this table's attributes
@@ -397,6 +397,8 @@ class Table(QueryExpression):
 
         Raises
         ------
+        AccessError
+            If the server refuses the change. The table stays as it was.
         DataJointError
             If called inside a transaction. On PostgreSQL, alter() runs its
             statements in a transaction of its own, so that a failure in any of
@@ -448,14 +450,12 @@ class Table(QueryExpression):
                     with self.connection.transaction if adapter.supports_transactional_ddl else contextlib.nullcontext():
                         for statement in sql:
                             self.connection.query(statement)
-                except AccessError:
-                    # skip if no create privilege
-                    pass
-                else:
-                    # reset heading
-                    self.__class__._heading = Heading(table_info=self.heading.table_info)
-                    if prompt:
-                        logger.info("Table altered")
+                except AccessError as error:
+                    raise AccessError(f"Cannot alter table {self.full_table_name}. {error}") from None
+                # reset heading
+                self.__class__._heading = Heading(table_info=self.heading.table_info)
+                if prompt:
+                    logger.info("Table altered")
 
     def _copy_for_projection(self):
         """
@@ -1706,11 +1706,6 @@ class Table(QueryExpression):
         ``_name`` and a Compute ``__name`` both map to ``~~name``.
         """
         if self.is_declared:
-            # Clean up lineage entries for this table
-            from .lineage import delete_table_lineages
-
-            delete_table_lineages(self.connection, self.database, self.table_name)
-
             # For PostgreSQL, get enum types used by this table before dropping
             # (we need to query this before the table is dropped)
             enum_types_to_drop = []
@@ -1723,9 +1718,25 @@ class Table(QueryExpression):
                 except Exception:
                     pass  # Ignore errors - enum cleanup is best-effort
 
-            query = "DROP TABLE %s" % self.full_table_name
-            self.connection.query(query)
+            try:
+                self.connection.query(f"DROP TABLE {self.full_table_name}")
+            except AccessError as error:
+                raise AccessError(f"Cannot drop table {self.full_table_name}. {error}") from None
             logger.info("Dropped table %s" % self.full_table_name)
+
+            # Remove the table's lineage only once the table is gone: if the server
+            # refuses to drop it, the table still needs its lineage.
+            from .lineage import delete_table_lineages
+
+            try:
+                delete_table_lineages(self.connection, self.database, self.table_name)
+            except AccessError as error:
+                if self.connection.in_transaction:
+                    raise  # PostgreSQL then rolls back the drop too
+                logger.warning(
+                    f"Dropped table {self.full_table_name}, but its lineage entries remain. {error}. Before declaring "
+                    "a table of the same name, run schema.rebuild_lineage() as a user who can change them."
+                )
 
             # For PostgreSQL, clean up enum types after dropping the table. An enum
             # type is named by its values and shared by every column in the schema
