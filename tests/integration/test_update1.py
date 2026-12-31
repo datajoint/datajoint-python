@@ -152,3 +152,77 @@ def test_update1_misspelled_attribute(schema_update1, mock_stores_update):
     with pytest.raises(DataJointError):
         # misspelled attribute
         Thing.update1(dict(key, numer=3))
+
+
+class Waveform(dj.Manual):
+    definition = """
+    rid : int
+    ---
+    waveform = null : <npy@local>
+    """
+
+
+@pytest.fixture
+def schema_update1_npy(connection_test, prefix, mock_stores):
+    schema = dj.Schema(prefix + "_update1_npy", context=dict(Waveform=Waveform), connection=connection_test)
+    schema(Waveform)
+    yield schema
+    schema.drop()
+
+
+class WaveformGc(dj.Manual):
+    definition = """
+    rid : int
+    ---
+    waveform = null : <npy@local>
+    """
+
+
+@pytest.fixture
+def schema_update1_gc(connection_test, prefix, mock_stores):
+    schema = dj.Schema(prefix + "_update1_gc", context=dict(WaveformGc=WaveformGc), connection=connection_test)
+    schema(WaveformGc)
+    yield schema
+    schema.drop()
+
+
+def _key_folder(path):
+    """The folder of a schema-addressed object: everything before the file name."""
+    return path.rsplit("/", 1)[0]
+
+
+def test_update1_schema_addressed_path(schema_update1_npy):
+    """update1 stores a schema-addressed object under the row's primary-key folder, as insert does."""
+    data = np.arange(12, dtype="float32")
+    Waveform.insert1(dict(rid=1, waveform=data))
+    Waveform.insert1(dict(rid=2))
+    Waveform.update1(dict(rid=2, waveform=data))
+
+    inserted = (Waveform & "rid=1").fetch1("waveform")
+    updated = (Waveform & "rid=2").fetch1("waveform")
+
+    assert _key_folder(inserted.path).endswith("/rid=1")
+    assert _key_folder(updated.path) == _key_folder(inserted.path)[: -len("rid=1")] + "rid=2"
+    np.testing.assert_array_equal(updated.load(), data)
+
+
+def test_update1_schema_addressed_gc(schema_update1_gc):
+    """Objects written by update1 are referenced; the object an update replaces is the only orphan."""
+    WaveformGc.insert1(dict(rid=1))
+    WaveformGc.update1(dict(rid=1, waveform=np.zeros(4)))
+    replaced = (WaveformGc & "rid=1").fetch1("waveform").path
+    assert _key_folder(replaced).endswith("/rid=1")
+
+    collector = dj.gc.GarbageCollector(schema_update1_gc, store="local")
+    stats = collector.collect()
+    assert stats["schema_paths_referenced"] == 1
+    assert stats["orphaned_schema_paths"] == []
+
+    WaveformGc.update1(dict(rid=1, waveform=np.ones(4)))
+    current = (WaveformGc & "rid=1").fetch1("waveform")
+    assert _key_folder(current.path) == _key_folder(replaced)
+
+    stats = collector.collect(dry_run=False)
+    assert [p.endswith(replaced) for p in stats["orphaned_schema_paths"]] == [True]
+    assert stats["schema_paths_deleted"] == 1
+    np.testing.assert_array_equal((WaveformGc & "rid=1").fetch1("waveform").load(), np.ones(4))
