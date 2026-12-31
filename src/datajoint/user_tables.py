@@ -220,6 +220,21 @@ class Part(UserTable, metaclass=PartMeta):
         + ")"
     )
 
+    @property
+    def _allow_insert(self) -> bool:
+        """
+        False when the master is auto-populated and is not running its ``make()``, as for the master itself.
+
+        The ``make()`` may be defined in a subclass of the master, such as a subclass of a
+        virtual module's table: ``populate()`` then sets the state on the subclass.
+        """
+        classes = [self._master]
+        for cls in classes:  # grows as it is read: the master, then its subclasses at every depth
+            if getattr(cls, "_allow_insert", True):
+                return True
+            classes.extend(cls.__subclasses__())
+        return False
+
     def _declare_check(self, primary_key, fk_attribute_map, foreign_keys=None):
         """
         Check the part's foreign keys before the part is created.
