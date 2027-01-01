@@ -125,6 +125,26 @@ def test_alter_writes_comments_as_declared(schema, backend):
     assert Item.heading.table_status["comment"] == TABLE_COMMENT
 
 
+def test_comment_with_emoji(schema, backend):
+    """PostgreSQL stores an emoji in a comment as written; MySQL cannot, so declaring names it."""
+
+    class Emoji(dj.Manual):
+        definition = """
+        # table emoji \U0001f600 here
+        x : int32  # col emoji \U0001f600 here
+        """
+
+    if backend == "mysql":
+        with pytest.raises(dj.DataJointError, match="U\\+1F600"):
+            schema(Emoji)
+        assert not schema.list_tables()
+        return
+
+    schema(Emoji)
+    assert Emoji.heading["x"].comment == "col emoji \U0001f600 here"
+    assert Emoji.heading.table_status["comment"] == "table emoji \U0001f600 here"
+
+
 def test_mysql_comments_without_backslash_escapes(schema, backend):
     """With NO_BACKSLASH_ESCAPES, comments are stored as declared except that each backslash is doubled."""
     if backend != "mysql":

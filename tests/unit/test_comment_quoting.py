@@ -14,6 +14,7 @@ import pytest
 
 from datajoint.adapters import get_adapter
 from datajoint.declare import compile_attribute
+from datajoint.errors import DataJointError
 from datajoint.heading import Attribute, default_attribute_properties
 
 COMMENTS = [
@@ -120,6 +121,17 @@ def test_mysql_comment_sql(mysql):
     assert mysql.quote_comment("a\\b") == '"a\\\\b"'
     sql = mysql.format_column_definition("status", "enum('active', 'retired')", comment=":enum('active', 'retired'):status")
     assert sql == "`status` enum('active', 'retired') NOT NULL COMMENT \":enum('active', 'retired'):status\""
+
+
+@pytest.mark.parametrize("char", ["\U0001f600", "\U00010348"])
+def test_mysql_refuses_characters_above_u_ffff(mysql, char):
+    """MySQL stores comments in utf8mb3, so a character above U+FFFF is refused by name."""
+    with pytest.raises(DataJointError, match=f"U\\+{ord(char):X}"):
+        mysql.quote_comment(f"emoji {char} here")
+
+
+def test_mysql_keeps_characters_up_to_u_ffff(mysql):
+    assert mysql.quote_comment("café µm 中文 ￿") == '"café µm 中文 ￿"'
 
 
 @pytest.mark.parametrize("comment", COMMENTS)
