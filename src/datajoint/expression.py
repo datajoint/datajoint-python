@@ -660,6 +660,15 @@ class QueryExpression:
         # remove the rows of self that have no match. An unrestricted other needs no subquery.
         if left and (other.restriction or other._top):
             need_subquery2 = True
+        # A left join fills the right side with NULL when there is no match, so every
+        # attribute of other must be read row by row from other alone. An attribute
+        # computed by other (a projection) would be evaluated after the join and give
+        # unmatched rows a value instead of NULL. A right operand that is itself a join
+        # would be added to the FROM clause table by table, with only its first table
+        # left-joined; the rest would drop the rows of self. Read such a right operand
+        # in a subquery (#1874, #1875).
+        if left and (other.heading.new_attributes or len(other.support) > 1):
+            need_subquery2 = True
         # A hidden column of one operand's table may be shown by the other operand
         # (unhidden, as `_job_start_time` in `A.unhide() * B` when B has it too).
         # The operand that hides it is wrapped in a subquery, which does not select
