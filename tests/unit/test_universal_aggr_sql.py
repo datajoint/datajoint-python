@@ -105,3 +105,38 @@ def test_table_and_join_groups_have_no_subquery(tables, make_group):
     parent, child, _ = tables
     sql = U("parent_id").aggr(make_group(parent, child), n="count(*)").make_sql()
     assert subquery_count(sql) == 0, sql
+
+
+def test_universal_aggr_proj_dropping_aggregates_wraps_in_subquery(tables):
+    """Projecting dj.U().aggr(...) without keeping its aggregates must keep one row (#1876)."""
+    parent, _, _ = tables
+    total = U().aggr(parent, n="count(*)")
+
+    # Dropping all attributes or replacing with a constant must wrap the aggregation.
+    sql_empty = total.proj().make_sql()
+    assert subquery_count(sql_empty) == 1, sql_empty
+    assert "count(*)" in sql_empty
+
+    sql_const = total.proj(y="1").make_sql()
+    assert subquery_count(sql_const) == 1, sql_const
+    assert "count(*)" in sql_const
+
+    sql_excluded = total.proj("-n").make_sql()
+    assert subquery_count(sql_excluded) == 1, sql_excluded
+    assert "count(*)" in sql_excluded
+
+    # Dropping an aggregate while keeping a constant attribute also wraps.
+    mixed = U().aggr(parent, c="1", n="count(*)")
+    sql_mixed = mixed.proj("c").make_sql()
+    assert subquery_count(sql_mixed) == 1, sql_mixed
+    assert "count(*)" in sql_mixed
+
+    # Keeping all attributes from the universal aggregation needs no extra subquery.
+    sql_keep = total.proj("n").make_sql()
+    assert subquery_count(sql_keep) == 0, sql_keep
+    assert "count(*)" in sql_keep
+
+    # Computing from the aggregate continues to wrap in a subquery.
+    sql_derived = total.proj(m="n + 1").make_sql()
+    assert subquery_count(sql_derived) == 1, sql_derived
+    assert "count(*)" in sql_derived

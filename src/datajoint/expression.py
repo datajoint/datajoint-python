@@ -900,6 +900,10 @@ class QueryExpression:
             # one value per group, so it is computed outside the GROUP BY.
             computed = set(q for v in compute_map.values() for q in extract_column_names(v, backend))
             need_subquery = bool(computed & self._any_value)
+            if not need_subquery and not self._grouping_attributes:
+                # Without GROUP BY (e.g. dj.U().aggr(...)), dropping an aggregate leaves
+                # an ungrouped SELECT that returns one row per input row instead of one.
+                need_subquery = bool(set(self.heading.names) - attributes)
         if not need_subquery and self.restriction:
             # need a subquery if the restriction applies to attributes that have been renamed
             need_subquery = any(name in self.restriction_attributes for name in self.heading.new_attributes)
@@ -2140,7 +2144,9 @@ class U:
         result._left_restrict = group.restriction
         result._grouping_attributes = list(self.primary_key)
 
-        return result.proj(**named_attributes)
+        result = result.proj(**named_attributes)
+        result._projected = True
+        return result
 
     aggregate = aggr  # alias for aggr
 
