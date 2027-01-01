@@ -26,6 +26,58 @@ from .preview import preview, repr_html
 logger = logging.getLogger(__name__.split(".")[0])
 
 
+_ARRAY_HOOKS = ("__array__", "__array_interface__", "__array_struct__")
+
+
+def _is_lazy_array_like(value) -> bool:
+    """
+    True for objects that implement the NumPy array protocol without being arrays.
+
+    Codecs may return lazy references (e.g. ``NpyRef`` from ``<npy@>``) whose
+    ``__array__`` downloads the stored object. ``np.array()`` invokes that
+    protocol on every element, so such values must never be passed to it.
+    ``np.ndarray`` and NumPy scalars (``np.generic``) are excluded: converting
+    them reads nothing.
+
+    Only the value's type is inspected, for ``__array__``,
+    ``__array_interface__`` or ``__array_struct__``; reading these on the
+    instance could itself trigger the load. A proxy that supplies the hooks
+    only through instance ``__getattr__`` is therefore not detected.
+    """
+    if isinstance(value, (np.ndarray, np.generic)):
+        return False
+    cls = type(value)
+    return any(hasattr(cls, hook) for hook in _ARRAY_HOOKS)
+
+
+def _object_array(values) -> np.ndarray:
+    """1-D object array of ``values``, assigned item by item so NumPy neither
+    broadcasts nested sequences nor invokes the array protocol."""
+    arr = np.empty(len(values), dtype=object)
+    for i, v in enumerate(values):
+        arr[i] = v
+    return arr
+
+
+def _column_array(values) -> np.ndarray:
+    """
+    Build the array returned for one fetched attribute.
+
+    Values without lazy array-likes keep the result of ``np.array(values)``
+    (numeric columns, equal-shape blobs stacked into one array), falling back
+    to a 1-D object array when the values are ragged. If any value is a lazy
+    array-like, the result is a 1-D object array of the values as decoded, so
+    no stored object is read.
+    """
+    if any(_is_lazy_array_like(v) for v in values):
+        return _object_array(values)
+    try:
+        return np.array(values)
+    except ValueError:
+        # Variable-size data (e.g., arrays of different shapes)
+        return _object_array(values)
+
+
 def _select_list(heading, fields, adapter, any_value=frozenset()) -> str:
     """
     The SELECT list for ``fields``.
@@ -78,6 +130,11 @@ class QueryExpression:
     # Whether every table the query is built from has a primary key; see
     # _built_from_keyed_tables. None: derived from the heading and the support.
     _keyed = None
+
+    # Hidden columns of the tables in this query's FROM clause, outside its
+    # subqueries. A join wraps an operand in a subquery when another operand
+    # shows one of these names, so that the name refers to one column only.
+    _hidden_columns = frozenset()
 
     @property
     def connection(self):
@@ -265,6 +322,20 @@ class QueryExpression:
         )
 
     # --------- query operators -----------
+    def unhide(self, *names):
+        """
+        Raise: only a table, or a restriction of one, can unhide hidden attributes.
+
+        A projection, join, aggregation or union is a query, not a table. Unhide the
+        table first, then build the query: ``Table.unhide().proj(...)``,
+        ``A.unhide() * B``.
+        """
+        raise DataJointError(
+            "unhide() applies to a table or a restriction of one, not to a projection, join, "
+            "aggregation or other query. Unhide the table first, then build the query, as in "
+            "`Table.unhide().proj(...)`."
+        )
+
     def _copy_for_projection(self):
         """
         Return the copy of self that ``proj()`` modifies when it needs no subquery.
@@ -281,6 +352,32 @@ class QueryExpression:
         result._support = [self]
         result._heading = self.heading.make_subquery_heading()
         return result
+
+    def _refuse_hidden_order_by(self, order_by):
+        """
+        Raise if an ``order_by`` entry names a hidden column of a table that is not unhidden.
+
+        The column is in the database but not in the heading, so ordering by it
+        would read an attribute that the expression does not show. The table's
+        ``unhide()`` makes it visible. The name is found anywhere in an entry:
+        bare, quoted, qualified by the table name, or inside an SQL expression.
+        """
+        hidden = self._hidden_columns
+        if not hidden or not order_by:
+            return
+        if isinstance(order_by, str):
+            order_by = [order_by]
+        visible = set(self.heading.names)
+        for name in sorted(hidden - visible):
+            # a hidden name anywhere in an entry, bare, quoted, qualified or inside an expression
+            pattern = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+            if any(isinstance(entry, str) and pattern.search(entry) for entry in order_by):
+                advice = (
+                    f"Order {self._unhide_call(name)} instead."
+                    if hasattr(self, "_unhide_call")
+                    else f'Unhide it on its table first, as in Table.unhide("{name}").'
+                )
+                raise DataJointError(f"order_by names hidden attribute `{name}`. {advice}")
 
     def restrict(self, restriction, semantic_check=True):
         """
@@ -331,6 +428,13 @@ class QueryExpression:
         QueryExpression.restrict is the only access point that modifies restrictions. All other
         operators must ultimately call restrict().
 
+        A mapping (or numpy record, or DataFrame) key that names an attribute absent from
+        the expression is ignored, except a hidden attribute of the table being restricted
+        (``_job_version``, ``_prov``, ...), which raises: restrict the table's ``unhide()``
+        instead. A condition string that names a hidden column of the table being
+        restricted is passed to the database as written and works, also when the result
+        is joined with another table that hides a column of the same name.
+
         Parameters
         ----------
         restriction : QueryExpression, AndList, str, dict, list, or array-like
@@ -348,6 +452,7 @@ class QueryExpression:
         """
         attributes = _RestrictionAttributes()
         if isinstance(restriction, Top):
+            self._refuse_hidden_order_by(restriction.order_by)
             if self._top is None:
                 # No existing Top — apply new one directly
                 result = copy.copy(self)
@@ -364,10 +469,14 @@ class QueryExpression:
         new_condition = make_condition(self, restriction, attributes, semantic_check=semantic_check)
         if new_condition is True:
             return self  # restriction has no effect, return the same object
-        # check that all attributes in condition are present in the query
+        # check that all attributes in condition are present in the query. A hidden
+        # column of the table named in a condition string is a column of the table:
+        # the condition is passed to the database as written and works.
+        hidden = self._hidden_columns
         try:
             raise DataJointError(
-                "Attribute `%s` is not found in query." % next(attr for attr in attributes if attr not in self.heading.names)
+                "Attribute `%s` is not found in query."
+                % next(attr for attr in attributes if attr not in self.heading.names and attr not in hidden)
             )
         except StopIteration:
             pass  # all ok
@@ -551,6 +660,23 @@ class QueryExpression:
         # remove the rows of self that have no match. An unrestricted other needs no subquery.
         if left and (other.restriction or other._top):
             need_subquery2 = True
+        # A hidden column of one operand's table may be shown by the other operand
+        # (unhidden, as `_job_start_time` in `A.unhide() * B` when B has it too).
+        # The operand that hides it is wrapped in a subquery, which does not select
+        # it, so the name refers to the other operand's column only.
+        shown1 = set(self.heading.names) | set(self.original_heading.names)
+        shown2 = set(other.heading.names) | set(other.original_heading.names)
+        need_subquery1 = need_subquery1 or bool(self._hidden_columns & shown2)
+        need_subquery2 = need_subquery2 or bool(other._hidden_columns & shown1)
+        # A column that both operands hide is not joined on, so a restriction that
+        # reads it (`T & "_job_version = 'v1'"`, or a diagram node selected by a
+        # hidden attribute) would name an ambiguous column in the outer WHERE. That
+        # operand is wrapped in a subquery. A restriction names a column it reads,
+        # so a mention of the name in its text is enough to decide.
+        both_hide = self._hidden_columns & other._hidden_columns
+        if both_hide:
+            need_subquery1 = need_subquery1 or _restriction_mentions(self, both_hide)
+            need_subquery2 = need_subquery2 or _restriction_mentions(other, both_hide)
         if need_subquery1:
             self = self.make_subquery()
         if need_subquery2:
@@ -567,6 +693,7 @@ class QueryExpression:
         result._original_heading = self.original_heading.join(other.original_heading, nullable_pk=nullable_pk)
         # The joined primary key does not show a table without one: record it.
         result._keyed = self._built_from_keyed_tables() and other._built_from_keyed_tables()
+        result._hidden_columns = self._hidden_columns | other._hidden_columns
         assert len(result.support) == len(result._joins) + 1
         return result
 
@@ -649,7 +776,11 @@ class QueryExpression:
         - ``self.proj(k='abs(attr1)')`` adds the new attribute k with the value computed as an
           expression (SQL syntax) from other attributes available before the projection.
 
-        Each attribute name can only be used once.
+        Each attribute name can only be used once. A new name cannot start with an
+        underscore: such names are reserved for hidden attributes, which only
+        ``Table.unhide()`` makes visible. Keeping an unhidden attribute by naming it
+        in ``*attributes``, or renaming it to a name without a leading underscore, is
+        allowed.
 
         Parameters
         ----------
@@ -666,6 +797,20 @@ class QueryExpression:
             table's methods, such as ``insert``, ``delete`` or ``describe``. To act on
             rows chosen through a projection, restrict the table and act on that.
             The projection of an aggregation is still an aggregation.
+        """
+        hidden_name = next((k for k in named_attributes if k.startswith("_")), None)
+        if hidden_name is not None:
+            raise DataJointError(
+                f"Cannot create attribute `{hidden_name}`: names starting with an underscore are "
+                "reserved for hidden attributes, which DataJoint maintains. Choose a name without "
+                "a leading underscore."
+            )
+        return self._proj(*attributes, **named_attributes)
+
+    def _proj(self, *attributes, **named_attributes):
+        """
+        ``proj()`` without the check on new names. A union uses it to fill the left
+        operand's secondary attributes, an unhidden one included, with NULL.
         """
         adapter = self.connection.adapter if hasattr(self, "connection") and self.connection else None
         named_attributes = {k: translate_attribute(v, adapter)[1] for k, v in named_attributes.items()}
@@ -781,6 +926,7 @@ class QueryExpression:
             attributes,
             rename_map=dict(**rename_map, **replicate_map),
             compute_map=compute_map,
+            adapter=self.connection.adapter,
         )
         return result
 
@@ -802,6 +948,7 @@ class QueryExpression:
             (INNER JOIN). Default False keeps all rows (LEFT JOIN).
         **named_attributes : str
             Computations of the form ``new_attribute="sql expression on attributes of group"``.
+            A new name cannot start with an underscore.
 
         Returns
         -------
@@ -922,6 +1069,7 @@ class QueryExpression:
             DeprecationWarning,
             stacklevel=2,
         )
+        self._refuse_hidden_order_by(order_by)  # checked here so the message names this class
 
         # Handle format='frame' -> to_pandas()
         if format == "frame":
@@ -969,7 +1117,7 @@ class QueryExpression:
                         if is_key(attr):
                             results.append([{k: d[k] for k in self.primary_key} for d in dicts])
                         else:
-                            results.append(np.array([d[attr] for d in dicts]))
+                            results.append(_column_array([d[attr] for d in dicts]))
                     return results[0] if len(attrs) == 1 else tuple(results)
                 return self.to_arrays(*attrs, order_by=order_by, limit=limit, offset=offset, squeeze=squeeze)
 
@@ -1217,6 +1365,17 @@ class QueryExpression:
             Numpy recarray (no attrs) or tuple of arrays (with attrs).
             With ``include_key=True``: ``(keys, *arrays)`` where keys is ``list[dict]``.
 
+        Notes
+        -----
+        An attribute whose values are lazy references (objects implementing
+        ``__array__`` that are not arrays, such as ``NpyRef`` from ``<npy@>``)
+        is returned as a 1-D object array of the references; nothing is read
+        from the store until a reference is used. Other attributes are
+        converted with ``np.array``: equal-shape arrays (e.g. ``<blob>``) are
+        stacked into one array, ragged ones become a 1-D object array.
+        ``squeeze`` applies to decoded arrays only, not to lazy references;
+        call ``np.stack([r.load() for r in refs])`` to get a stacked array.
+
         Examples
         --------
         Fetch as structured array::
@@ -1255,17 +1414,7 @@ class QueryExpression:
             # Extract arrays for requested attributes
             result_arrays = []
             for attr in attrs:
-                values = [d[attr] for d in dicts]
-                # Try to create a homogeneous array, fall back to object array for variable-size data
-                try:
-                    arr = np.array(values)
-                except ValueError:
-                    # Variable-size data (e.g., arrays of different shapes)
-                    # Must assign individually to avoid numpy broadcasting issues
-                    arr = np.empty(len(values), dtype=object)
-                    for i, v in enumerate(values):
-                        arr[i] = v
-                result_arrays.append(arr)
+                result_arrays.append(_column_array([d[attr] for d in dicts]))
 
             if include_key:
                 return (keys, *result_arrays)
@@ -1297,7 +1446,15 @@ class QueryExpression:
             ret = np.array(rows, dtype=record_type)
             # Decode blobs and codecs
             for name in heading:
-                ret[name] = list(map(partial(get, heading[name]), ret[name]))
+                values = list(map(partial(get, heading[name]), ret[name]))
+                if any(_is_lazy_array_like(v) for v in values):
+                    # Slice assignment would invoke the array protocol on lazy
+                    # references (reading every stored object); assign per item.
+                    field = ret[name]
+                    for i, v in enumerate(values):
+                        field[i] = v
+                else:
+                    ret[name] = values
             return ret
 
     def keys(self, order_by=None, limit=None, offset=None):
@@ -1318,6 +1475,7 @@ class QueryExpression:
         list[dict]
             List of dictionaries containing only primary key columns.
         """
+        self._refuse_hidden_order_by(order_by)  # checked here so the message names this class
         return self.proj().to_dicts(order_by=order_by, limit=limit, offset=offset)
 
     def head(self, limit=25):
@@ -1380,7 +1538,6 @@ class QueryExpression:
         has_left_join = any(is_left for is_left, _ in result._joins)
 
         # Build COUNT query - PostgreSQL requires different syntax for multi-column DISTINCT
-        adapter = result.connection.adapter
         fields = result.heading.as_sql(result.primary_key, include_aliases=False, adapter=adapter)
         from_ = result.from_clause(result.primary_key)
         if has_left_join or len(result.primary_key) > 1:
@@ -1589,6 +1746,7 @@ class Aggregation(QueryExpression):
         # aggregated operand is built from. So the result has no repeated rows when the
         # grouping operand has none: Subject.aggr(keyless, ...) has one row per subject.
         result._keyed = keyed
+        result._hidden_columns = join._hidden_columns
         result._left_restrict = join.restriction  # WHERE clause applied before GROUP BY
         result._grouping_attributes = result.primary_key
         result._drop_empty_group = not result._grouping_attributes
@@ -1661,8 +1819,8 @@ class Aggregation(QueryExpression):
 
     def make_sql(self, fields=None):
         adapter = self.connection.adapter
-        from_ = self.from_clause(fields)
         selected = fields or self.heading.names
+        from_ = self.from_clause(fields)
         fields = _select_list(self.heading, selected, adapter, any_value=self._any_value)
         # GROUP BY already returns one row per primary key; DISTINCT is needed only when
         # dj.U & aggregation projects the result onto attributes that do not include it.
@@ -1778,7 +1936,7 @@ class Union(QueryExpression):
         # with secondary attributes: left join of arg1 with arg2, plus the rows of arg2
         # whose keys are not in arg1 (complement of restriction).
         sql1 = arg1.join(arg2, left=True).make_sql(fields)
-        sql2 = (arg2 - arg1).proj(..., **{k: "NULL" for k in arg1.heading.secondary_attributes}).make_sql(fields)
+        sql2 = (arg2 - arg1)._proj(..., **{k: "NULL" for k in arg1.heading.secondary_attributes}).make_sql(fields)
         # The two branches have disjoint primary keys (arg2 - arg1 excludes arg1's keys), so
         # when the primary key is selected no row can repeat and UNION ALL skips the comparison
         # of whole rows (blobs included). An operand built from a table without a primary key
@@ -1849,6 +2007,13 @@ class U:
 
     >>> dj.U('attr1', 'attr2').aggr(expr, n='count(*)')  # Count per group
 
+    **NULL values** - The named attributes are the primary key of the result, so they are
+    never NULL. In both operations, a row of ``expr`` in which any of them is NULL matches
+    no element of the universal set and is left out. To count such rows, select them
+    explicitly:
+
+    >>> dj.U().aggr(expr & 'attr1 IS NULL', n='count(*)')
+
     **Not supported** - A universal set cannot be a restriction condition or join operand:
 
     - ``expr & dj.U(...)`` and ``expr - dj.U(...)``, including ``dj.U`` inside a list, an
@@ -1867,6 +2032,11 @@ class U:
     def primary_key(self):
         return self._primary_key
 
+    def _matching_rows(self, expr):
+        """The rows of ``expr`` that match an element of this set: those with no NULL in its attributes."""
+        quote = expr.connection.adapter.quote_identifier
+        return expr & AndList(f"{quote(attr)} IS NOT NULL" for attr in self.primary_key)
+
     def __and__(self, other):
         if inspect.isclass(other) and issubclass(other, QueryExpression):
             other = other()  # instantiate if a class
@@ -1878,9 +2048,11 @@ class U:
                 f"Cannot restrict dj.U({', '.join(map(repr, self.primary_key))}) by the expression: "
                 f"attributes {missing} are not in its heading."
             )
-        if other._top is not None:
-            other = other.make_subquery()  # apply the limit before DISTINCT
+        if other._top is not None or (self.primary_key and isinstance(other, Aggregation)):
+            # apply the limit before DISTINCT, and the grouping before the condition on its result
+            other = other.make_subquery()
         keyed = other._built_from_keyed_tables()
+        other = self._matching_rows(other)
         result = copy.copy(other)
         result._heading = result.heading.set_primary_key(self.primary_key)
         result._keyed = keyed  # the new primary key no longer shows whether other's tables have one
@@ -1911,7 +2083,8 @@ class U:
         Aggregation of the type ``U('attr1','attr2').aggr(group, computation="QueryExpression")``.
 
         Has the primary key ``('attr1','attr2')`` and performs aggregation computations for all
-        matching elements of ``group``.
+        matching elements of ``group``. A row of ``group`` in which any of these attributes is
+        NULL matches no element and belongs to no group.
 
         Note: ``exclude_nonmatching`` is always True for dj.U (cannot keep all rows from infinite set).
 
@@ -1954,6 +2127,7 @@ class U:
             or group._top is not None
         ):
             group = group.make_subquery()
+        group = self._matching_rows(group)
 
         # Create Aggregation directly without join - just group by U's primary key
         result = Aggregation()
@@ -1962,12 +2136,19 @@ class U:
         result._support = group.support
         result._joins = group._joins
         result._keyed = group._built_from_keyed_tables()
+        result._hidden_columns = group._hidden_columns
         result._left_restrict = group.restriction
         result._grouping_attributes = list(self.primary_key)
 
         return result.proj(**named_attributes)
 
     aggregate = aggr  # alias for aggr
+
+
+def _restriction_mentions(expression, names) -> bool:
+    """Whether the text of ``expression``'s restriction mentions any of ``names``."""
+    where = expression.where_clause()
+    return bool(where) and bool(_words(where) & set(names))
 
 
 def _words(sql):

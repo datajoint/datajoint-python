@@ -380,13 +380,15 @@ class MySQLAdapter(DatabaseAdapter):
         Quote a table or column comment as a double-quoted MySQL string literal.
 
         Comments are written in double quotes, as DataJoint has always written
-        them. Only two characters are escaped: a backslash is doubled, and a
-        double quote is doubled (``""``) rather than escaped with a backslash, so
-        the comment is stored as written. Under NO_BACKSLASH_ESCAPES, MySQL reads
-        a backslash literally, so a comment with a backslash is stored with each
-        backslash doubled; every other character is still stored as written.
-        Single quotes, which the ``:type:`` marker of an enum attribute contains,
-        are left as they are.
+        them. A backslash is doubled, and a double quote is doubled (``""``)
+        rather than escaped with a backslash, so the comment is stored as written.
+        Under NO_BACKSLASH_ESCAPES, MySQL reads a backslash literally, so a
+        comment with a backslash is stored with each backslash doubled; every
+        other character is still stored as written. Single quotes, which the
+        ``:type:`` marker of an enum attribute contains, are left as they are.
+        A percent sign is doubled, because ``Connection.query`` always formats
+        the statement with its arguments and would read a lone ``%`` as a
+        placeholder.
 
         MySQL stores comments in utf8mb3, which has no characters above U+FFFF
         (such as emoji), and would store each of them as ``?``.
@@ -417,7 +419,7 @@ class MySQLAdapter(DatabaseAdapter):
                     f"MySQL cannot store {char!r} (U+{ord(char):X}) in a comment: it stores comments in utf8mb3, "
                     "which has no characters above U+FFFF."
                 )
-        escaped = comment.replace("\\", "\\\\").replace('"', '""')
+        escaped = comment.replace("\\", "\\\\").replace('"', '""').replace("%", "%%")
         return f'"{escaped}"'
 
     def get_master_table_name(self, part_table: str) -> str | None:
@@ -1029,6 +1031,27 @@ class MySQLAdapter(DatabaseAdapter):
         if isolation_level:
             return f"START TRANSACTION WITH CONSISTENT SNAPSHOT, {isolation_level}"
         return "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+
+    @property
+    def double_precision_cast(self) -> str:
+        """The type name that casts to a double-precision float."""
+        return "DOUBLE"
+
+    def count_distinct_sql(self, table: str, columns: str, where: str) -> str:
+        """
+        Count distinct values over the selected rows held apart first.
+
+        Read straight from the table, ``SELECT DISTINCT`` with a condition that
+        holds a ``NOT EXISTS`` can be planned on MySQL 8.4 as a skip scan for
+        deduplication that runs before the NOT EXISTS test: it keeps one row
+        per value before the condition is tested, and so drops values the
+        condition selects. Selecting the rows in a derived table that is not merged into
+        the query avoids that plan.
+        """
+        return (
+            f"SELECT COUNT(*) FROM (SELECT /*+ NO_MERGE(_rows) */ DISTINCT {columns} "
+            f"FROM (SELECT {columns} FROM {table}{where}) AS _rows) AS _distinct"
+        )
 
     def commit_sql(self) -> str:
         """Generate COMMIT statement."""

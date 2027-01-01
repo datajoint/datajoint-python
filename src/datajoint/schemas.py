@@ -28,6 +28,22 @@ from .utils import to_camel_case, user_choice
 logger = logging.getLogger(__name__.split(".")[0])
 
 
+def check_new_schema_name(name: str) -> None:
+    """
+    Raise DataJointError if a new schema may not take this name.
+
+    Object-store paths embed the schema name: ``/`` splits it into folders, and
+    a folder name that contains ``=`` is read as a partition folder
+    (``attr=value``). New schemas with these characters are refused; existing
+    schemas with such names still load.
+    """
+    if "=" in name or "/" in name:
+        raise DataJointError(
+            f"Cannot create schema `{name}`: a schema name must not contain '=' or '/', "
+            "because object-store paths embed the schema name. Existing schemas with such names still load."
+        )
+
+
 def ordered_dir(class_: type) -> list[str]:
     """
     List class attributes respecting declaration order.
@@ -157,8 +173,9 @@ class _Schema:
         Raises
         ------
         DataJointError
-            If schema_name is None and schema not yet activated, or if
-            schema already activated for a different database.
+            If schema_name is None and schema not yet activated, if
+            schema already activated for a different database, or if a new
+            schema's name contains ``=`` or ``/``.
         """
         if schema_name is None:
             if self.exists:
@@ -195,6 +212,7 @@ class _Schema:
                         name=schema_name
                     )
                 )
+            check_new_schema_name(schema_name)
             # create database
             logger.debug("Creating schema `{name}`.".format(name=schema_name))
             try:
@@ -509,9 +527,9 @@ class _Schema:
         Return Job objects for auto-populated tables with job tables.
 
         Only returns Job objects when both the target table and its
-        ``~~table_name`` job table exist in the database. Job tables are
-        created lazily on first access to ``table.jobs`` or
-        ``populate(reserve_jobs=True)``.
+        ``~~table_name`` job table exist in the database. A jobs table is
+        declared together with its table; :meth:`declare_jobs` declares the
+        missing ones. This property declares nothing.
 
         Returns
         -------
@@ -542,6 +560,41 @@ class _Schema:
                     jobs_list.append(Job(table))
 
         return jobs_list
+
+    def declare_jobs(self) -> list[Job]:
+        """
+        Declare the missing jobs tables of the schema's auto-populated tables.
+
+        A jobs table is declared together with its Ingest (``dj.Imported``) or
+        Compute (``dj.Computed``) table, and ``populate()`` never creates one.
+        Tables declared without one, as before DataJoint 2.4, get it here. Run it
+        with a login that can create tables. It declares nothing when every jobs
+        table exists.
+
+        A table whose jobs table cannot be declared is reported with a warning
+        and skipped, so the others are still declared.
+
+        Returns
+        -------
+        list[Job]
+            The jobs tables it declared.
+        """
+        from .jobs import declare_jobs_table
+
+        self._assert_exists()
+        adapter = self.connection.adapter
+        declared = []
+        for table_name in self.list_tables():
+            full_name = adapter.make_full_table_name(self.database, table_name)
+            if _get_tier(full_name) in (Computed, Imported):
+                try:
+                    jobs = declare_jobs_table(FreeTable(self.connection, full_name))
+                except DataJointError as error:
+                    logger.warning(f"The jobs table of {full_name} could not be declared: {error}")
+                    continue
+                if jobs is not None:
+                    declared.append(jobs)
+        return declared
 
     def list_tables(self) -> list[str]:
         """
