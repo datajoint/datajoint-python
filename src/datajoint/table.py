@@ -1065,6 +1065,32 @@ class Table(QueryExpression):
         """
         return _staged_insert1(self._plain())
 
+    def _refuse_shared_files(self, rows: QueryExpression, fields: list[str]) -> None:
+        """
+        Refuse an insert from a query on other schemas that fills attributes kept in object storage.
+
+        The server copies the stored references, not the files. Garbage collection
+        of a schema reads the references in that schema, so rows of one schema can
+        share a file, but a file used from another schema could be deleted.
+
+        Raises
+        ------
+        DataJointError
+            If any of the fields is hash-addressed or schema-addressed in this
+            table, and the query selects from a table of another schema.
+        """
+        shared = self._store_backed_fields(fields)
+        others = sorted(rows._source_schemas() - {self.database}) if shared else []
+        if others:
+            raise DataJointError(
+                f"Cannot insert into {self.full_table_name} from a query on another schema "
+                f"({', '.join(f'`{name}`' for name in others)}): the values of "
+                f"{', '.join(f'`{name}`' for name in shared)} are files in object storage, and the new rows would "
+                "share the files of that schema. Fetch the rows and insert them instead, so that they get files "
+                "of their own. First load the values that are fetched as references, "
+                "such as `.load()` for <npy@> and `.read()` or `.download()` for <object@>."
+            )
+
     def insert(
         self,
         rows,
@@ -1085,6 +1111,9 @@ class Table(QueryExpression):
             sequence, or a query expression with the same heading as self, or
             (b) a pathlib.Path object specifying a path relative to the current
             directory with a CSV file, the contents of which will be inserted.
+            A query expression is inserted on the server. If it selects from another
+            schema, it cannot fill an attribute that keeps its values in object
+            storage, such as ``<blob@>`` or ``<npy@>``.
         replace : bool, optional
             If True, replaces the existing tuple.
         skip_duplicates : bool, optional
@@ -1170,6 +1199,7 @@ class Table(QueryExpression):
                         f"Attribute {extra} not found. To ignore extra attributes in insert, " "set ignore_extra_fields=True."
                     )
             fields = list(name for name in rows.heading if name in self.heading)
+            self._refuse_shared_files(rows, fields)
             # Carry provenance across rather than leaving the copies NULL. A row
             # copied from another table did not originate here, so the source's
             # record is the true one; re-stamping it with this moment would claim
@@ -1235,8 +1265,8 @@ class Table(QueryExpression):
 
         - PostgreSQL: the copy returns the copied values, and each unit they
           reference has its label cleared and is checked to exist, as for an
-          ``<object>`` value given as metadata. Any failure raises, and a copy
-          made outside a transaction is rolled back.
+          ``<object>`` value given as metadata. Any failure raises and undoes
+          the copy, also inside a transaction that the caller goes on to commit.
         - MySQL: InnoDB holds shared locks on the source rows until the copy's
           transaction ends, at ``REPEATABLE READ`` or ``SERIALIZABLE``. The copy
           raises at ``READ COMMITTED`` or ``READ UNCOMMITTED``, where it takes
@@ -1281,6 +1311,8 @@ class Table(QueryExpression):
         own_transaction = not connection.in_transaction
         if own_transaction:
             connection.start_transaction()
+        else:
+            connection.query("SAVEPOINT dj_copy_references")
         try:
             copied = connection.query(f"{query} RETURNING {returning}").fetchall()
             units = set()
@@ -1294,9 +1326,13 @@ class Table(QueryExpression):
         except BaseException:
             if own_transaction:
                 connection.cancel_transaction()
+            elif connection.is_connected:
+                connection.query("ROLLBACK TO SAVEPOINT dj_copy_references")
             raise
         if own_transaction:
             connection.commit_transaction()
+        else:
+            connection.query("RELEASE SAVEPOINT dj_copy_references")
 
     def _mysql_transaction_isolation(self) -> str:
         """
