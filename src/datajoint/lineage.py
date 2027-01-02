@@ -24,12 +24,18 @@ import logging
 
 from .errors import DataJointError
 
+# Jobs tables are named ``~~`` + the name of their table, without its tier prefix (see jobs.Job)
+JOBS_TABLE_PREFIX = "~~"
+
 logger = logging.getLogger(__name__.split(".")[0])
 
 
 def ensure_lineage_table(connection, database):
     """
     Create the ~lineage table in the schema if it doesn't exist.
+
+    Also creates the ``~gc_mark`` table that garbage collection keeps its
+    labels in.
 
     Parameters
     ----------
@@ -61,6 +67,11 @@ def ensure_lineage_table(connection, database):
     )
 
     connection.query(sql)
+
+    # The garbage collection label table is created with ~lineage.
+    from .gc_lock import ensure_gc_mark_table
+
+    ensure_gc_mark_table(connection, database)
 
 
 def lineage_table_exists(connection, database):
@@ -270,7 +281,7 @@ def compute_schema_lineage(connection, database):
     attribute brought in by a foreign key takes the lineage of the attribute it references: for a
     parent in the same schema, that lineage is derived here; for a parent in another schema, it is
     read from that schema's ``~lineage`` table. These are the entries that declaring the tables
-    writes.
+    writes, including the entries for the key of each jobs table (``~~name``).
 
     Parameters
     ----------
@@ -294,10 +305,16 @@ def compute_schema_lineage(connection, database):
     # Both PyMySQL and psycopg use %s placeholders, so % is written as %%
     like_pattern = "'~%%'"
 
-    # table -> primary-key columns
+    # table -> primary-key columns. Jobs tables (``~~name``) are included: declaring a Compute or
+    # Ingest table declares its jobs table too, and that writes lineage entries for the jobs
+    # table's key, so a rebuild writes them back. A jobs table has no foreign keys, so each of its
+    # key attributes originates in the jobs table itself. Other tables whose names start with
+    # ``~`` (``~lineage``, and tables left by DataJoint 0.14) get no entries.
     pk_columns = {}
-    for full_name, col in connection.query(adapter.load_primary_keys_sql(schemas_list, like_pattern)):
+    for full_name, col in connection.query(adapter.load_primary_keys_sql(schemas_list, "'~lineage'")):
         _, table = adapter.split_full_table_name(full_name)
+        if table.startswith("~") and not table.startswith(JOBS_TABLE_PREFIX):
+            continue
         pk_columns.setdefault(table, set()).add(col)
 
     # (table, column) -> (parent_schema, parent_table, parent_column)

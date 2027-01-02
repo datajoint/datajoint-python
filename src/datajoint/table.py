@@ -18,7 +18,7 @@ import pandas
 from . import provenance
 from .condition import AndList, make_condition
 from .declare import alter, declare, parse_foreign_key_reference
-from .dependencies import extract_master
+from .dependencies import extract_master, topo_sort
 from .errors import (
     AccessError,
     DataJointError,
@@ -32,6 +32,8 @@ from .staged_insert import staged_insert1 as _staged_insert1
 from .utils import is_camel_case, user_choice
 
 logger = logging.getLogger(__name__.split(".")[0])
+
+_NOT_GIVEN = object()  # an argument that was not passed
 
 # Note: Foreign key error parsing is now handled by adapter methods
 # Legacy regexp and query kept for reference but no longer used
@@ -95,6 +97,7 @@ class Table(QueryExpression):
     """
 
     _table_name = None  # must be defined in subclass
+    _declaring_foreign_keys = None  # the foreign keys while declare() runs the declaration hook
 
     # These properties must be set by the schema decorator (schemas.py) at class level
     # or by FreeTable at instance level
@@ -167,12 +170,50 @@ class Table(QueryExpression):
                 f"Table class name `{self.class_name}` is invalid. "
                 "Class names must be in CamelCase, starting with a capital letter."
             )
+        foreign_keys = []
         sql, _external_stores, primary_key, fk_attribute_map, pre_ddl, post_ddl = declare(
-            self.full_table_name, self.definition, context, self.connection.adapter, config=self.connection._config
+            self.full_table_name,
+            self.definition,
+            context,
+            self.connection.adapter,
+            config=self.connection._config,
+            foreign_keys=foreign_keys,
+            enforce_primary_key_defaults=not self.is_declared,
         )
 
-        # Call declaration hook for validation (subclasses like AutoPopulate can override)
-        self._declare_check(primary_key, fk_attribute_map)
+        # Declaration hook for validation (Part overrides it).
+        # An override written for the two-argument hook of DataJoint 2.3 still
+        # works: it is called without the foreign keys, and the hooks of this
+        # library read them from the table while it is being declared.
+        self._declaring_foreign_keys = foreign_keys
+        try:
+            try:
+                inspect.signature(self._declare_check).bind(primary_key, fk_attribute_map, foreign_keys)
+            except TypeError:
+                self._declare_check(primary_key, fk_attribute_map)
+            else:
+                self._declare_check(primary_key, fk_attribute_map, foreign_keys)
+        finally:
+            self._declaring_foreign_keys = None
+        from .autopopulate import AutoPopulate
+
+        if isinstance(self, AutoPopulate):
+            # only a new table is checked: a table already in the database is never declared again
+            self._check_primary_foreign_key(primary_key, fk_attribute_map)
+            self._check_new_primary_key_attributes(primary_key, fk_attribute_map)
+
+        # A jobs table is declared only for an existing table, so one found under the
+        # name of a table not yet declared was left by an earlier table of that name
+        # (by a plain DROP TABLE, or by drop() in earlier releases). The new
+        # table would inherit its records and skip their keys in populate().
+        existed = self.is_declared
+        leftover_jobs = _own_jobs_table(self)
+        if leftover_jobs is not None and not existed:
+            logger.warning(
+                f"Dropping jobs table {leftover_jobs.full_table_name}, left by an earlier table "
+                f"{self.full_table_name}, before declaring the new one."
+            )
+            leftover_jobs.drop_quick()
 
         sql = _substitute_database(sql, self.database)
         try:
@@ -201,12 +242,30 @@ class Table(QueryExpression):
         # Populate lineage table for this table's attributes
         self._populate_lineage(primary_key, fk_attribute_map)
 
-    def _declare_check(self, primary_key, fk_attribute_map):
+        # An auto-populated table's jobs table is declared with it, so running
+        # populate() never changes the schema
+        if isinstance(self, AutoPopulate):
+            from .jobs import declare_jobs_table
+
+            declared = FreeTable(self.connection, self.full_table_name)
+            try:
+                declare_jobs_table(declared)
+            except Exception as error:
+                # A table is declared together with its jobs table: one that
+                # cannot have a jobs table is not declared either.
+                if not existed:
+                    declared.drop_quick()
+                raise DataJointError(
+                    f"Cannot declare {self.full_table_name}: its jobs table cannot be declared: {error}"
+                ) from error
+
+    def _declare_check(self, primary_key, fk_attribute_map, foreign_keys=None):
         """
         Hook for declaration-time validation. Subclasses can override.
 
         Called before the table is created in the database. Override this method
-        to add validation logic (e.g., AutoPopulate validates FK-only primary keys).
+        to add validation logic (e.g., Part checks its foreign keys against its
+        master).
 
         Parameters
         ----------
@@ -214,6 +273,12 @@ class Table(QueryExpression):
             List of primary key attribute names.
         fk_attribute_map : dict
             Dict mapping child_attr -> (parent_table, parent_attr).
+        foreign_keys : list, optional
+            One entry per foreign key, with its parent, attribute map, and
+            whether it is in the primary key and nullable (see
+            :func:`~datajoint.declare.prepare_declare`). An override may leave
+            this parameter out, as in DataJoint 2.3; it is then called with the
+            first two arguments only.
         """
         pass  # Default: no validation
 
@@ -306,6 +371,7 @@ class Table(QueryExpression):
                 context,
                 self.connection.adapter,
                 config=self.connection._config,
+                enforce_primary_key_defaults=False,
             )
             self._populate_lineage(primary_key, fk_attribute_map)
         except Exception as exc:  # noqa: BLE001 — defensive; see docstring
@@ -419,7 +485,136 @@ class Table(QueryExpression):
         result._top = self._top
         result._distinct = self._distinct
         result._keyed = self._keyed
+        result._hidden_columns = self._hidden_columns
         return result
+
+    # The heading the table was declared with, set only on a table returned by
+    # ``unhide()``, whose own heading shows some hidden attributes.
+    _declared_heading = None
+
+    def unhide(self, *names):
+        """
+        Return this table with hidden attributes made visible.
+
+        A hidden attribute is a column whose name starts with an underscore, such
+        as ``_job_start_time``, ``_job_duration`` and ``_job_version`` (job
+        metadata), ``_prov`` (Entry provenance) and ``_singleton`` (the key of a
+        table that declares none). DataJoint maintains them. They are left out of
+        the heading, of every fetch and of every operator, and ``unhide`` is the
+        one way to read them or to restrict by them.
+
+        ``unhide`` is not a projection. The result is an instance of the same
+        table class that names the same database table and selects the same rows,
+        with its restriction kept; only its heading changes. It is a restricted
+        table wherever one is accepted: a diagram seed, ``delete()``, and a
+        restriction of ``populate()``. An unhidden attribute keeps its name,
+        underscore included, and is an ordinary visible attribute: it is fetched,
+        shown, restricted by mapping or by string, and kept or renamed by
+        ``proj``. Joins match on it like any other attribute, so joining two
+        tables that both unhide the same name (two unrelated ``_job_start_time``
+        columns) is refused; unhide only the names needed, or rename one side.
+
+        A condition string that names a hidden column of the table is passed to
+        the database as written and works: ``Analysis & "_job_version = 'v1'"``
+        selects the rows whose ``_job_version`` is ``'v1'``. Writing it on the
+        unhidden table states the intent more clearly, as in
+        ``Subject.unhide("_prov") & "_prov IS NULL"``.
+
+        ``insert``, ``insert1`` and ``update1`` never write a hidden column, also
+        when called on an unhidden table, and ``describe()`` returns the table's
+        definition.
+
+        Parameters
+        ----------
+        *names : str
+            The hidden attributes to make visible. With no names, every hidden
+            attribute of the table is made visible.
+
+        Returns
+        -------
+        Table
+            An instance of this table's class, restricted like this one.
+
+        Raises
+        ------
+        DataJointError
+            If a name is not a hidden attribute of this table: a visible
+            attribute or an attribute the table does not have. Naming an
+            attribute that is already unhidden, or naming one twice, is allowed
+            and changes nothing.
+
+        Examples
+        --------
+        >>> Analysis.unhide().to_dicts()  # with _job_start_time, _job_duration, _job_version
+        >>> Analysis.unhide("_job_version") & {"_job_version": "a1b2c3d"}
+        >>> Subject.unhide("_prov") & {"_prov.source.system": "PyRat"}
+        """
+        heading = self.heading
+        heading.attributes  # load a lazily loaded heading
+        hidden = [name for name, attr in heading._attributes.items() if attr.is_hidden]
+        if not names:
+            names = hidden
+        else:
+            for name in names:
+                if not isinstance(name, str):
+                    raise DataJointError(f"unhide() takes attribute names, not {name!r}.")
+                if name in hidden or self._is_hidden_column(name):
+                    continue  # hidden, or already unhidden: unhiding it again changes nothing
+                reason = "it is a visible attribute" if name in heading.names else "the table has no such attribute"
+                raise DataJointError(
+                    f"Cannot unhide `{name}` in {self.class_name}: {reason}. "
+                    f"Hidden attributes: {', '.join(hidden) if hidden else 'none'}."
+                )
+        unhidden = copy.copy(heading)
+        unhidden._attributes = {
+            name: attr._replace(is_hidden=False) if name in names else attr for name, attr in heading._attributes.items()
+        }
+        result = copy.copy(self)
+        result._heading = unhidden
+        result._declared_heading = self._declared_heading if self._declared_heading is not None else heading
+        return result
+
+    def _plain(self):
+        """
+        This table with its declared heading: the attributes that ``unhide()``
+        made visible are hidden again. The restriction is kept.
+        """
+        if self._declared_heading is None:
+            return self
+        result = copy.copy(self)
+        result._heading = self._declared_heading
+        result._declared_heading = None
+        return result
+
+    @property
+    def _hidden_columns(self):
+        """The names of this table's columns that its heading hides."""
+        heading = self.heading
+        if heading is None:
+            return frozenset()
+        if heading._attributes is None:
+            heading.attributes  # load a lazily loaded heading
+        return frozenset(name for name, attr in heading._attributes.items() if attr.is_hidden)
+
+    def _is_hidden_column(self, name):
+        """Whether ``name`` is a column of this table that its declared heading hides."""
+        heading = self.heading if self._declared_heading is None else self._declared_heading
+        if heading._attributes is None:
+            heading.attributes  # load a lazily loaded heading
+        attr = heading._attributes.get(name)
+        return attr is not None and attr.is_hidden
+
+    def _unhide_call(self, name):
+        """The call that unhides ``name`` on this table, as a user writes it in an error message."""
+        return f'{self.class_name}.unhide("{name}")'
+
+    def _hidden_attribute_error(self, name, operation):
+        """The error for a hidden attribute of this table passed to ``operation``."""
+        return DataJointError(
+            f"`{name}` is a hidden attribute of {self.class_name}. DataJoint maintains hidden "
+            f"attributes, and {operation} never writes them. To leave it out of an insert, set "
+            f"ignore_extra_fields=True."
+        )
 
     def from_clause(self, fields=None):
         """
@@ -637,11 +832,20 @@ class Table(QueryExpression):
         >>> table.update1({'id': 1, 'value': 3})  # update value in record with id=1
         >>> table.update1({'id': 1, 'value': None})  # reset value to default
         """
+        if self._declared_heading is not None:
+            # an unhidden table updates as the table: hidden columns stay unwritable
+            return self._plain().update1(row)
         # argument validations
         if not isinstance(row, collections.abc.Mapping):
             raise DataJointError("The argument of update1 must be dict-like.")
         if not set(row).issuperset(self.primary_key):
             raise DataJointError("The argument of update1 must supply all primary key values.")
+        hidden = next((k for k in row if self._is_hidden_column(k)), None)
+        if hidden is not None:
+            raise DataJointError(
+                f"`{hidden}` is a hidden attribute of {self.class_name}. DataJoint maintains hidden "
+                "attributes, and update1 never writes them."
+            )
         try:
             raise DataJointError("Attribute `%s` not found." % next(k for k in row if k not in self.heading.names))
         except StopIteration:
@@ -699,6 +903,8 @@ class Table(QueryExpression):
         ... else:
         ...     print(result.summary())
         """
+        if self._declared_heading is not None:
+            return self._plain().validate(rows, ignore_extra_fields=ignore_extra_fields)
         errors = []
 
         # Convert DataFrame to records
@@ -742,7 +948,11 @@ class Table(QueryExpression):
             # Check for unknown fields
             if not ignore_extra_fields:
                 for field_name in fields:
-                    if field_name not in self.heading:
+                    if self._is_hidden_column(field_name):
+                        errors.append(
+                            (row_idx, field_name, f"Field '{field_name}' is a hidden attribute, which insert never writes")
+                        )
+                    elif field_name not in self.heading:
                         errors.append((row_idx, field_name, f"Field '{field_name}' not in table heading"))
 
             # Validate each field value
@@ -853,7 +1063,7 @@ class Table(QueryExpression):
         Yields:
             StagedInsert: Context for setting record values and getting storage handles
         """
-        return _staged_insert1(self)
+        return _staged_insert1(self._plain())
 
     def insert(
         self,
@@ -903,7 +1113,23 @@ class Table(QueryExpression):
         Large insert with chunking:
 
         >>> Table.insert(large_dataset, chunk_size=10000)
+
+        Insert never writes a hidden attribute of the table (a name starting with an
+        underscore, such as ``_prov``), also when called on an unhidden table: a row
+        or source column that names one raises, or is skipped with
+        ``ignore_extra_fields=True``. An insert from a table, a restriction of one or
+        an unhidden table carries the source rows' ``_prov`` when both tables have it.
         """
+        if self._declared_heading is not None:
+            # an unhidden table inserts as the table: hidden columns stay unwritable
+            return self._plain().insert(
+                rows,
+                replace=replace,
+                skip_duplicates=skip_duplicates,
+                ignore_extra_fields=ignore_extra_fields,
+                allow_direct_insert=allow_direct_insert,
+                chunk_size=chunk_size,
+            )
         if isinstance(rows, pandas.DataFrame):
             # drop 'extra' synthetic index for 1-field index case -
             # frames with more advanced indices should be prepared by user.
@@ -936,19 +1162,26 @@ class Table(QueryExpression):
             if chunk_size is not None:
                 raise DataJointError("chunk_size is not supported for QueryExpression inserts")
             if not ignore_extra_fields:
-                try:
+                extra = next((name for name in rows.heading if name not in self.heading), None)
+                if extra is not None and self._is_hidden_column(extra):
+                    raise self._hidden_attribute_error(extra, "insert")
+                if extra is not None:
                     raise DataJointError(
-                        "Attribute %s not found. To ignore extra attributes in insert, "
-                        "set ignore_extra_fields=True." % next(name for name in rows.heading if name not in self.heading)
+                        f"Attribute {extra} not found. To ignore extra attributes in insert, " "set ignore_extra_fields=True."
                     )
-                except StopIteration:
-                    pass
             fields = list(name for name in rows.heading if name in self.heading)
             # Carry provenance across rather than leaving the copies NULL. A row
             # copied from another table did not originate here, so the source's
             # record is the true one; re-stamping it with this moment would claim
-            # an origin that is not where the data came from.
-            if self._has_prov_attribute() and provenance.PROV_ATTRIBUTE in (rows.heading._attributes or {}):
+            # an origin that is not where the data came from. The source must be a
+            # table, a restriction of one or an unhidden table: those select the
+            # source's own rows. A projection, join or other query does not carry it,
+            # also when it shows `_prov` because it is built from an unhidden table.
+            if (
+                isinstance(rows, Table)
+                and self._has_prov_attribute()
+                and provenance.PROV_ATTRIBUTE in (rows.heading._attributes or {})
+            ):
                 fields.append(provenance.PROV_ATTRIBUTE)
             quoted_fields = ",".join(self.adapter.quote_identifier(f) for f in fields)
 
@@ -960,8 +1193,12 @@ class Table(QueryExpression):
 
             command = "REPLACE" if replace else "INSERT"
             query = f"{command} INTO {self.full_table_name} ({quoted_fields}) {rows.make_sql(fields)}{duplicate}"
+            store_fields = self._store_backed_fields(fields)
             try:
-                self.connection.query(query)
+                if store_fields:
+                    self._copy_store_references(query, store_fields)
+                else:
+                    self.connection.query(query)
             except IntegrityError as err:
                 raise self._explain_missing_singleton_row(err)
             return
@@ -978,6 +1215,112 @@ class Table(QueryExpression):
 
         # Single batch insert (original behavior)
         self._insert_rows(rows, replace, skip_duplicates, ignore_extra_fields)
+
+    def _store_backed_fields(self, fields):
+        """The fields among ``fields`` whose values reference hash-addressed or schema-addressed store units."""
+        attributes = self.heading._attributes or self.heading.attributes
+        return [
+            name
+            for name in fields
+            if (attr := attributes.get(name)) is not None and attr.codec and (attr.is_hash_object or attr.is_schema_object)
+        ]
+
+    def _copy_store_references(self, query, store_fields):
+        """
+        Run an ``INSERT ... SELECT`` that copies store references, keeping them safe from garbage collection.
+
+        The copy references store units on the server, from rows that exist when
+        it runs. Garbage collection may have labeled those units, and a source
+        row may be deleted before the copy commits.
+
+        - PostgreSQL: the copy returns the copied values, and each unit they
+          reference has its label cleared and is checked to exist, as for an
+          ``<object>`` value given as metadata. Any failure raises, and a copy
+          made outside a transaction is rolled back.
+        - MySQL: InnoDB holds shared locks on the source rows until the copy's
+          transaction ends, at ``REPEATABLE READ`` or ``SERIALIZABLE``. The copy
+          raises at ``READ COMMITTED`` or ``READ UNCOMMITTED``, where it takes
+          no such locks.
+        """
+        from .gc_lock import check_unit
+
+        connection = self.connection
+        if self.adapter.backend == "mysql":
+            own_transaction = not connection.in_transaction
+            if own_transaction:
+                level = str(connection.query("SELECT @@transaction_isolation").fetchone()[0])
+            else:
+                level = self._mysql_transaction_isolation()
+            if level.upper().replace(" ", "-") in ("READ-COMMITTED", "READ-UNCOMMITTED"):
+                raise DataJointError(
+                    f"Copying store-backed attributes ({', '.join(store_fields)}) with insert(query_expression) "
+                    f"requires the REPEATABLE READ or SERIALIZABLE isolation level; the transaction uses {level}. "
+                    "At lower levels the copied files are not protected from garbage collection."
+                )
+            if own_transaction:
+                # Run the copy in a transaction at the level just checked: a
+                # pending SET TRANSACTION (next transaction only, invisible to
+                # @@transaction_isolation) would otherwise apply to it.
+                sql_level = level.upper().replace("-", " ")
+                if sql_level not in ("REPEATABLE READ", "SERIALIZABLE"):
+                    raise DataJointError(f"Unexpected transaction isolation level {level!r}.")
+                connection.query(f"SET TRANSACTION ISOLATION LEVEL {sql_level}")
+                connection.start_transaction()
+            try:
+                connection.query(query)
+            except BaseException:
+                if own_transaction:
+                    connection.cancel_transaction()
+                raise
+            if own_transaction:
+                connection.commit_transaction()
+            return
+
+        attributes = self.heading._attributes or self.heading.attributes
+        returning = ", ".join(self.adapter.quote_identifier(f) for f in store_fields)
+        own_transaction = not connection.in_transaction
+        if own_transaction:
+            connection.start_transaction()
+        try:
+            copied = connection.query(f"{query} RETURNING {returning}").fetchall()
+            units = set()
+            for row in copied:
+                for name, value in zip(store_fields, row):
+                    for path, store in attributes[name].codec.referenced_paths(value):
+                        units.add((path, store))
+            config = connection._config
+            for path, store in sorted(units, key=lambda unit: (unit[0], unit[1] or "")):
+                check_unit(connection, path, store, config)
+        except BaseException:
+            if own_transaction:
+                connection.cancel_transaction()
+            raise
+        if own_transaction:
+            connection.commit_transaction()
+
+    def _mysql_transaction_isolation(self) -> str:
+        """
+        The isolation level of the MySQL transaction in progress.
+
+        Read from the server's record of the current transaction
+        (``performance_schema.events_transactions_current``; InnoDB's own
+        ``INNODB_TRX`` is refreshed only every 0.1 s, so it can describe an
+        earlier transaction). ``@@transaction_isolation``, the session's level,
+        is the fallback when that record cannot be read; it misses a level set
+        with ``SET TRANSACTION`` for this transaction only.
+        """
+        connection = self.connection
+        try:
+            row = connection.query(
+                "SELECT ISOLATION_LEVEL FROM performance_schema.events_transactions_current "
+                "WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND STATE = 'ACTIVE'"
+            ).fetchone()
+        except DataJointError as err:
+            logger.debug(f"Could not read the transaction's isolation level: {err}")
+            row = None
+        if row is not None and row[0]:
+            return str(row[0])
+        return str(connection.query("SELECT @@transaction_isolation").fetchone()[0])
 
     def _insert_rows(self, rows, replace, skip_duplicates, ignore_extra_fields):
         """
@@ -996,7 +1339,8 @@ class Table(QueryExpression):
         """
         # collects the field list from first row (passed by reference)
         field_list = []
-        rows = list(self.__make_row_to_insert(row, field_list, ignore_extra_fields) for row in rows)
+        heading_names = frozenset(self.heading.names)  # built once, not once per field of every row
+        rows = list(self.__make_row_to_insert(row, field_list, ignore_extra_fields, heading_names) for row in rows)
         self._attach_provenance(rows, field_list)
         if rows:
             try:
@@ -1140,6 +1484,8 @@ class Table(QueryExpression):
         >>> table.insert_dataframe(df, index_as_pk=True)   # Use index
         >>> table.insert_dataframe(df, index_as_pk=False)  # Ignore index
         """
+        if self._declared_heading is not None:
+            return self._plain().insert_dataframe(df, index_as_pk=index_as_pk, **insert_kwargs)
         if not isinstance(df, pandas.DataFrame):
             raise DataJointError("insert_dataframe requires a pandas DataFrame")
 
@@ -1203,46 +1549,94 @@ class Table(QueryExpression):
         count = cursor.rowcount if get_count else None
         return count
 
+    def cascade(self, part_integrity: str = "cascade", max_steps: int | None = None):
+        """
+        The rows that depend on this table's rows: ``dj.Diagram.expand(self, "down")``.
+
+        ``self`` is the table or a restriction of it. Without ``max_steps``, the
+        result is the preview of a delete: it loads every schema downstream of the
+        table and holds, in each table, the rows that a delete with the same
+        ``part_integrity`` removes.
+
+        Args:
+            part_integrity: ``"cascade"`` (default) keeps entity instances whole: a
+                part row reached brings its master row and the master's other part
+                rows. ``"enforce"`` follows foreign keys only and raises if the result
+                holds a part row without its master row. ``"ignore"`` follows foreign
+                keys only and logs a warning when it does.
+            max_steps: The largest number of foreign keys from the seed to a row;
+                None (default) for all rows that depend on the seed.
+
+        Returns:
+            Diagram: the tables the expansion reaches, each restricted to its rows.
+        """
+        from .diagram import Diagram
+
+        frame = inspect.currentframe().f_back
+        context = dict(frame.f_globals, **frame.f_locals)
+        del frame
+        return Diagram.expand(Diagram(self, context=context), "down", part_integrity=part_integrity, max_steps=max_steps)
+
+    def trace(self, part_integrity: str = "cascade", max_steps: int | None = None):
+        """
+        The rows this table's rows depend on: ``dj.Diagram.expand(self, "up")``.
+
+        ``self`` is the table or a restriction of it. The result loads every
+        schema upstream of the table and holds, in each table, the rows that the
+        seed rows depend on, with the parts of every master it reaches.
+
+        Args:
+            part_integrity: ``"cascade"`` (default) keeps entity instances whole.
+                ``"enforce"`` follows foreign keys only and raises if the result holds
+                a master row without all its part rows. ``"ignore"`` follows foreign
+                keys only and logs a warning when it does.
+            max_steps: The largest number of foreign keys from the seed to a row;
+                None (default) for all rows the seed depends on.
+
+        Returns:
+            Diagram: the tables the expansion reaches, each restricted to its rows.
+        """
+        from .diagram import Diagram
+
+        frame = inspect.currentframe().f_back
+        context = dict(frame.f_globals, **frame.f_locals)
+        del frame
+        return Diagram.expand(Diagram(self, context=context), "up", part_integrity=part_integrity, max_steps=max_steps)
+
     def delete(
         self,
         transaction: bool = True,
         prompt: bool | None = None,
-        part_integrity: str = "enforce",
-    ) -> int:
+        part_integrity: str = "cascade",
+        verify: dict | None = None,
+    ) -> dict[str, int]:
         """
-        Deletes the contents of the table and its dependent tables, recursively.
+        Delete the selected rows and every row that depends on them.
 
-        Uses graph-driven cascade: builds a dependency diagram, propagates
-        restrictions to all descendants, then deletes in reverse topological
-        order (leaves first).
+        ``self.delete(part_integrity=m)`` is ``self.cascade(part_integrity=m).delete()``:
+        it deletes exactly the rows that ``self.cascade(part_integrity=m)``
+        previews, in one transaction. The cascade is built inside the
+        transaction; the delete then reads the keys of every restriction it could
+        not evaluate after other tables are deleted from into key lists in client
+        memory, runs the ``"enforce"`` check again, and deletes table by table,
+        leaves first.
 
-        With ``prompt=True`` (the default while ``safemode=True``), delete logs
-        all affected tables and row counts, runs the deletes inside a
-        transaction, and then, if any rows matched, asks for confirmation
-        before committing: ``yes`` commits; ``no`` or Enter (the default) rolls
-        back; any other answer repeats the question. The transaction stays open
-        while the prompt waits, so other users' writes and schema changes on
-        the affected tables may wait until it is answered, and reads can queue
-        behind a waiting schema change. This mode is meant for interactive
-        development and prototyping, where holding the transaction open is not
-        critical.
+        With ``prompt=True`` (the default while ``safemode=True``), the delete
+        logs the number of rows to delete from each table, runs the deletes, and
+        then, if any rows matched, asks for confirmation before committing:
+        ``yes`` commits; ``no`` or Enter (the default) rolls back; any other
+        answer repeats the question. The transaction stays open while the prompt
+        waits, so other users' writes and schema changes on the affected tables
+        may wait until it is answered.
 
-        In production, or on a database shared with other users, preview the
-        delete first, then delete without the prompt. The deletes then run in
-        a short transaction that commits as soon as they finish::
+        For a delete that runs unattended, preview it as a separate step, then
+        delete with the counts of the preview, so that the delete rolls back if
+        the rows changed in between::
 
-            restricted = MyTable & restriction
-            cascade = dj.Diagram.cascade(restricted)
-            cascade.counts()  # rows per affected table
-            restricted.delete(prompt=False)
-
-        The preview covers the same tables and restrictions as delete, as long
-        as both get the same ``part_integrity``, and reading it opens no
-        transaction. The ``part_integrity="enforce"`` check itself runs only in
-        delete. To see the rows themselves, iterate over the cascade: each
-        item is a table restricted to the rows that would be deleted, so
-        ``len()``, ``keys()`` and ``head()`` work on it. The preview holds no
-        locks, so rows can change before the delete runs.
+            preview = (MyTable & restriction).cascade()
+            counts = preview.counts()  # rows per affected table
+            preview.delete(verify=True, prompt=False)
+            # or: (MyTable & restriction).delete(verify=counts, prompt=False)
 
         Args:
             transaction: If `True`, use of the entire delete becomes an atomic transaction.
@@ -1251,124 +1645,65 @@ class Table(QueryExpression):
                 is asked, even when `prompt=True`, and delete does not roll back its own
                 deletes: an enclosing transaction, if any, decides whether they are committed.
             prompt: If `True`, show what will be deleted and ask for confirmation before
-                committing, with the delete transaction held open until the answer; meant for
-                interactive use. If `False`, delete without confirmation and commit as soon as
-                the deletes finish (inside an open transaction, the delete joins it instead);
-                use this in production, after a preview. Default is `dj.config['safemode']`.
+                committing, with the delete transaction held open until the answer. If `False`,
+                delete without confirmation and commit as soon as the deletes finish (inside an
+                open transaction, the delete joins it instead). Default is `dj.config['safemode']`.
             part_integrity: Policy for master-part integrity. One of:
-                - ``"enforce"`` (default): Error if parts would be deleted without masters.
-                - ``"ignore"``: Allow deleting parts without masters (breaks integrity).
-                - ``"cascade"``: Also delete the master row of every deleted part row, with all of
-                  that master's parts and dependents (maintains integrity).
+                - ``"cascade"`` (default): delete whole entity instances: a part row reached
+                  brings its master row and the master's other part rows.
+                - ``"enforce"``: follow foreign keys only, and raise before deleting anything
+                  if the delete would remove part rows without their master rows.
+                - ``"ignore"``: follow foreign keys only; part rows can be deleted while their
+                  master rows stay (breaks entity integrity on purpose; logs a warning).
+            verify: The expected number of rows deleted from each table, by full table name,
+                such as the ``counts()`` of a preview built with the same ``part_integrity``.
+                If any count differs, the delete rolls back and raises.
 
         Returns:
-            Number of deleted rows (excluding those from dependent tables).
+            dict[str, int]: The number of rows deleted from each table the delete
+            deleted from, by full table name, as ``Diagram.delete()`` returns: the
+            table itself and every table the cascade reached. The table's own count
+            is ``result[self.full_table_name]``.
 
         Raises:
             DataJointError: When `prompt=True`, `transaction=True` and a transaction is already
                 open. With `prompt=False`, the delete joins the open transaction instead.
-            DataJointError: Deleting a part table before its master (when part_integrity="enforce").
+            DataJointError: With part_integrity="enforce", when the delete would remove part rows
+                without their master rows.
+            DataJointError: When `verify=True`: a table delete builds its own cascade and has no
+                earlier counts; pass the counts as a dict.
             ValueError: Invalid part_integrity value.
         """
+        from .delete import run_delete
+
         if part_integrity not in ("enforce", "ignore", "cascade"):
-            raise ValueError(f"part_integrity must be 'enforce', 'ignore', or 'cascade', " f"got {part_integrity!r}")
+            raise ValueError(f"part_integrity must be 'enforce', 'ignore', or 'cascade', got {part_integrity!r}")
+        if verify is True:
+            raise DataJointError(
+                "Table.delete(verify=True) has no counts to compare with: it builds its own cascade. "
+                "Pass the counts of a preview as a dict, as in "
+                "delete(verify=(Table & cond).cascade().counts()), or delete the preview itself "
+                "with preview.delete(verify=True)."
+            )
+        if verify is not None and verify is not False and not isinstance(verify, dict):
+            raise DataJointError(f"verify takes a dict of counts, not {verify!r}.")
+        expected = dict(verify) if isinstance(verify, dict) else None
         from .diagram import Diagram
 
-        diagram = Diagram.cascade(self, part_integrity=part_integrity)
+        def build():
+            return Diagram.expand(self, "down", part_integrity=part_integrity)
 
-        conn = self.connection
-        prompt = conn._config["safemode"] if prompt is None else prompt
-
-        # Preview
-        if prompt:
-            for ft in diagram:
-                logger.info("{table} ({count} tuples)".format(table=ft.full_table_name, count=len(ft)))
-
-        # Start transaction
-        if transaction:
-            if not conn.in_transaction:
-                conn.start_transaction()
-            else:
-                if not prompt:
-                    transaction = False
-                else:
-                    raise DataJointError(
-                        "Delete cannot use a transaction within an "
-                        "ongoing transaction. Set transaction=False "
-                        "or prompt=False."
-                    )
-
-        # Execute deletes in reverse topological order (leaves first)
-        root_count = 0
-        try:
-            for ft in reversed(diagram):
-                count = ft.delete_quick(get_count=True)
-                logger.info("Deleting {count} rows from {table}".format(count=count, table=ft.full_table_name))
-                if ft.full_table_name == self.full_table_name:
-                    root_count = count
-        except IntegrityError as error:
-            if transaction:
-                conn.cancel_transaction()
-            match = conn.adapter.parse_foreign_key_error(error.args[0])
-            if match:
-                raise DataJointError(
-                    "Delete blocked by table {child} in an unloaded "
-                    "schema. Activate all dependent schemas before "
-                    "deleting.".format(child=match["child"])
-                ) from None
-            raise DataJointError("Delete blocked by FK in unloaded/inaccessible schema.") from None
-        except Exception:
-            if transaction:
-                conn.cancel_transaction()
-            raise
-        except BaseException:
-            # KeyboardInterrupt (Ctrl-C) or SystemExit while deleting
-            if transaction:
-                _cancel_interrupted_transaction(conn)
-            raise
-
-        # Confirm and commit
-        if root_count == 0:
-            if prompt:
-                logger.warning("Nothing to delete.")
-            if transaction:
-                conn.cancel_transaction()
-        elif not transaction:
-            logger.info("Delete completed")
-        else:
-            try:
-                confirmed = not prompt or user_choice("Commit deletes?", default="no") == "yes"
-            except BaseException:
-                # Ctrl-C (KeyboardInterrupt) or end of input (EOFError) at the prompt:
-                # roll back, so the connection is not left inside the transaction
-                _cancel_interrupted_transaction(conn)
-                raise
-            if confirmed:
-                if transaction:
-                    try:
-                        conn.commit_transaction()
-                    except BaseException as error:
-                        # Ctrl-C or an error during COMMIT: the server may or may not
-                        # have committed, and the connection may be out of step with it
-                        logger.warning(
-                            f"Committing the deletes failed or was interrupted ({error!r}); "
-                            "the server may or may not have committed them. Closing the connection."
-                        )
-                        _discard_transaction(conn)
-                        raise
-                if prompt:
-                    logger.info("Delete committed.")
-            else:
-                if transaction:
-                    conn.cancel_transaction()
-                if prompt:
-                    logger.warning("Delete cancelled")
-                root_count = 0
-        return root_count
+        counts = run_delete(self.connection, build, transaction, prompt, expected)
+        counts.setdefault(self.full_table_name, 0)
+        return counts
 
     def drop_quick(self):
         """
         Drops the table without cascading to dependent tables and without user prompt.
+
+        An auto-populated table's jobs table (``~~table_name``) is dropped with it,
+        unless another table in the schema shares that jobs table: an Ingest
+        ``_name`` and a Compute ``__name`` both map to ``~~name``.
         """
         if self.is_declared:
             # Clean up lineage entries for this table
@@ -1406,68 +1741,75 @@ class Table(QueryExpression):
                         logger.debug("Dropped enum type %s" % enum_type)
                     except Exception:
                         pass  # Ignore errors - enum cleanup is best-effort
+
+            # Drop the jobs table of an auto-populated table, else a table later
+            # declared under the same name inherits it
+            jobs = _own_jobs_table(self)
+            if jobs is not None:
+                jobs.drop_quick()
         else:
             logger.info("Nothing to drop: table %s is not declared" % self.full_table_name)
 
-    def drop(self, prompt: bool | None = None, part_integrity: str = "enforce"):
+    def drop(self, prompt: bool | None = None, part_integrity=_NOT_GIVEN):
         """
         Drop the table and all tables that reference it, recursively.
 
-        Uses graph-driven traversal: builds a dependency diagram and drops
-        in reverse topological order (leaves first).
+        Drop is a schema operation: it removes tables, with their definitions and
+        all their rows. Dropping a table drops every table that references it,
+        directly or through other tables, and the parts of every master it drops.
+        A part can be dropped like any other table, including a part of an
+        auto-populated master: its master stays, and so do the master's other parts
+        that do not reference it. A part of another master that references a dropped
+        table is dropped without its master. The jobs table of each dropped
+        auto-populated table is dropped with it.
 
-        With ``safemode=True`` (the default), drop previews all affected
-        tables and row counts and asks for confirmation before proceeding.
+        The tables are dropped in reverse topological order (leaves first). With
+        ``safemode=True`` (the default), drop lists the tables and their row counts
+        and asks for confirmation before proceeding.
 
         Args:
             prompt: If `True`, show what will be dropped and ask for confirmation.
                 If `False`, drop without confirmation. Default is `dj.config['safemode']`.
-            part_integrity: Policy for master-part integrity. One of:
-                - ``"enforce"`` (default): Error if parts would be dropped without masters.
-                - ``"ignore"``: Allow dropping parts without masters.
+            part_integrity: Not accepted. Through DataJoint 2.3, drop checked part
+                integrity; it no longer does, and passing this argument raises
+                ``DataJointError``.
         """
-        # Validate eagerly: "cascade" is delete-only (re-deriving rows makes no
-        # sense for drop), and a typo would otherwise silently behave as "ignore".
-        if part_integrity not in ("enforce", "ignore"):
-            raise ValueError(
-                f"part_integrity must be 'enforce' or 'ignore' for drop "
-                f"('cascade' applies to delete only), got {part_integrity!r}"
+        if part_integrity is not _NOT_GIVEN:
+            raise DataJointError(
+                "drop() no longer checks part integrity and takes no part_integrity argument. "
+                "It drops the tables that reference the table and the parts of every master it "
+                "drops; a part can be dropped like any other table. Call drop() without part_integrity."
             )
         if self.restriction:
             raise DataJointError(
                 "A table with an applied restriction cannot be dropped. " "Call drop() on the unrestricted Table."
             )
         import networkx as nx
-        from .diagram import Diagram
 
         self.connection.dependencies.load_all_downstream()
-        diagram = Diagram(self)
-        # Expand to include all descendants (cross-schema)
-        descendants = set(nx.descendants(diagram, self.full_table_name)) | {self.full_table_name}
-        diagram.nodes_to_show = descendants
-        diagram._expanded_nodes = set(descendants)
+        graph = self.connection.dependencies
+        # The table, its descendants (across schemas), and the parts of every master
+        # among them, with their descendants in turn
+        dropped = {self.full_table_name}
+        while True:
+            grown = set(dropped)
+            for name in dropped:
+                grown |= nx.descendants(graph, name)
+            grown |= {node for node in graph.nodes if extract_master(node) in grown}
+            if grown == dropped:
+                break
+            dropped = grown
+        order = [FreeTable(self.connection, name) for name in topo_sort(graph.subgraph(dropped))]
         conn = self.connection
         prompt = conn._config["safemode"] if prompt is None else prompt
 
-        table_names = [ft.full_table_name for ft in diagram]
-
-        if part_integrity == "enforce":
-            for name in table_names:
-                master = extract_master(name)
-                if master and master not in table_names:
-                    raise DataJointError(
-                        "Attempt to drop part table {part} before its " "master {master}. Drop the master first.".format(
-                            part=name, master=master
-                        )
-                    )
-
         do_drop = True
         if prompt:
-            for ft in diagram:
+            for ft in order:
                 logger.info("{table} ({count} tuples)".format(table=ft.full_table_name, count=len(ft)))
             do_drop = user_choice("Proceed?", default="no") == "yes"
         if do_drop:
-            for ft in reversed(diagram):
+            for ft in reversed(order):
                 ft.drop_quick()
             logger.info("Tables dropped. Restart kernel.")
 
@@ -1516,6 +1858,9 @@ class Table(QueryExpression):
         raises for such a name rather than parse a different definition;
         ``describe()`` warns.
         """
+        if self._declared_heading is not None:
+            # an unhidden table describes as the table it is
+            return self._plain()._describe(context, strict=strict)
         if self.full_table_name not in self.connection.dependencies:
             self.connection.dependencies.load()
         parents = self.parents(foreign_key_info=True)
@@ -1683,6 +2028,9 @@ class Table(QueryExpression):
                 "table": self.table_name,
                 "field": name,
                 "config": self.connection._config,
+                # New in 2.4: hash-addressed writes clear garbage collection
+                # labels on this connection's clearing session.
+                "connection": self.connection,
             }
             # Add primary key values from row if available
             if row is not None:
@@ -1710,14 +2058,14 @@ class Table(QueryExpression):
             placeholder, value = "DEFAULT", None
         else:
             placeholder = "%s"
-            # UUID - convert to bytes
+            # UUID - bytes for MySQL's binary(16), text for a native uuid column
             if attr.uuid:
                 if not isinstance(value, uuid.UUID):
                     try:
                         value = uuid.UUID(value)
                     except (AttributeError, TypeError, ValueError):
                         raise DataJointError(f"badly formed UUID value {value} for attribute `{name}`")
-                value = value.bytes
+                value = value.bytes if self.adapter.backend == "mysql" else str(value)
             # JSON - serialize to string
             elif attr.json:
                 value = json.dumps(value)
@@ -1740,7 +2088,7 @@ class Table(QueryExpression):
 
         return name, placeholder, value
 
-    def __make_row_to_insert(self, row, field_list, ignore_extra_fields):
+    def __make_row_to_insert(self, row, field_list, ignore_extra_fields, heading_names=None):
         """
         Helper function for insert and update.
 
@@ -1752,6 +2100,8 @@ class Table(QueryExpression):
             List to be populated with field names from the first row.
         ignore_extra_fields : bool
             If True, ignore fields not in the heading.
+        heading_names : frozenset, optional
+            The heading's attribute names, computed once by the caller for all rows.
 
         Returns
         -------
@@ -1768,12 +2118,18 @@ class Table(QueryExpression):
             fields : list
                 Field names of a tuple.
             """
-            if not field_list:
-                if not ignore_extra_fields:
-                    for field in fields:
-                        if field not in self.heading:
-                            raise KeyError("`{0:s}` is not in the table heading".format(field))
-            elif set(field_list) != set(fields).intersection(self.heading.names):
+            names = heading_names if heading_names is not None else frozenset(self.heading.names)
+            if not ignore_extra_fields:
+                hidden = next((f for f in fields if self._is_hidden_column(f)), None)
+                if hidden is not None:
+                    raise self._hidden_attribute_error(hidden, "insert")
+                unknown = next((f for f in fields if f not in names), None)
+                if unknown is not None:
+                    raise DataJointError(
+                        f"`{unknown}` is not an attribute of {self.class_name}. To leave it out of "
+                        "an insert, set ignore_extra_fields=True."
+                    )
+            if field_list and set(field_list) != names.intersection(fields):
                 raise DataJointError("Attempt to insert rows with different fields.")
 
         # Convert row to dict for object attribute processing
@@ -1842,6 +2198,71 @@ class Table(QueryExpression):
             row_to_insert["placeholders"] = list(row_to_insert["placeholders"][i] for i in order)
             row_to_insert["values"] = list(row_to_insert["values"][i] for i in order)
         return row_to_insert
+
+
+def _own_jobs_table(table):
+    """
+    Return the jobs table of ``table`` as a FreeTable, if it exists and is not shared.
+
+    Only a Compute or Ingest table (dj.Computed or dj.Imported) has a jobs table: ``~~`` followed by its
+    table name without leading underscores. The tier is read from the table name,
+    as ``Schema.jobs`` does, because ``drop()`` reaches each table as a FreeTable.
+    An Entry ``result`` and a Compute ``__result`` map to the same ``~~result``,
+    which belongs to the Compute table.
+
+    An Ingest ``_result`` and a Compute ``__result`` share ``~~result``, and its
+    rows do not record which table they belong to. While the other table is
+    declared, the jobs table is not this table's to drop: this returns None.
+
+    Parameters
+    ----------
+    table : Table
+        Any table, declared or not.
+
+    Returns
+    -------
+    FreeTable or None
+        The jobs table, or None if ``table`` is not auto-populated, the jobs table
+        is not declared, or another table shares it.
+    """
+    from .user_tables import Compute, Ingest, _get_tier
+
+    if _get_tier(table.full_table_name) not in (Compute, Ingest):
+        return None
+    base_name = table.table_name.lstrip("_")
+    jobs = FreeTable(table.connection, table.adapter.make_full_table_name(table.database, "~~" + base_name))
+    if not jobs.is_declared:
+        return None
+    namesake = _jobs_table_namesake(table)
+    if namesake is not None:
+        logger.warning(
+            f"Jobs table {jobs.full_table_name} is shared by {table.full_table_name} and "
+            f"{namesake.full_table_name}, so it is kept. Its rows do not record which table they belong to."
+        )
+        return None
+    return jobs
+
+
+def _jobs_table_namesake(table):
+    """
+    Return the declared table whose jobs table has the same name as that of ``table``.
+
+    An Ingest ``_result`` and a Compute ``__result`` both map to ``~~result``.
+
+    Parameters
+    ----------
+    table : Table
+        A Compute or Ingest table.
+
+    Returns
+    -------
+    FreeTable or None
+        ``__result`` for ``_result`` and ``_result`` for ``__result``, if declared.
+    """
+    base_name = table.table_name.lstrip("_")
+    namesake_name = ("_" if table.table_name.startswith("__") else "__") + base_name
+    namesake = FreeTable(table.connection, table.adapter.make_full_table_name(table.database, namesake_name))
+    return namesake if namesake.is_declared else None
 
 
 def _cancel_interrupted_transaction(conn):
@@ -1982,6 +2403,10 @@ class FreeTable(Table):
                 context=None,
             )
         )
+
+    def _unhide_call(self, name):
+        """A FreeTable has no class of its own to name: name the table it is built on, on the default connection."""
+        return f'dj.FreeTable(dj.conn(), {self.full_table_name!r}).unhide("{name}")'
 
     def __repr__(self):
         return f"FreeTable({self.full_table_name})\n" + super().__repr__()

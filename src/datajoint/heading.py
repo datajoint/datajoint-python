@@ -598,7 +598,11 @@ class Heading:
             ("double precision", True): np.float64,
         }
 
-        sql_literals = ["CURRENT_TIMESTAMP"]
+        # A default the server reports as an SQL expression, such as
+        # CURRENT_TIMESTAMP(3) or MariaDB's current_timestamp(), is written unquoted.
+        sql_literal = re.compile(r"(CURRENT_TIMESTAMP|now)(\(\d*\))?", flags=re.I)
+        # date and datetime are outside TEMPORAL but take a quoted literal default too
+        date_type = re.compile(r"(date|datetime)(\s*\(\d+\))?", flags=re.I)
 
         # additional attribute properties
         for attr in attributes:
@@ -694,7 +698,11 @@ class Heading:
             if attr["in_key"] and (attr["is_blob"] or attr["json"]):
                 raise DataJointError("Blob or JSON attributes are not allowed in the primary key")
 
-            if attr["string"] and attr["default"] is not None and attr["default"] not in sql_literals:
+            if (
+                (attr["string"] or date_type.fullmatch(attr["type"]))
+                and attr["default"] is not None
+                and not sql_literal.fullmatch(attr["default"])
+            ):
                 attr["default"] = '"%s"' % attr["default"]
 
             if attr["nullable"]:  # nullable fields always default to null
@@ -757,7 +765,7 @@ class Heading:
             if all(item[k]["column"] is not None for k in item.keys())
         }
 
-    def select(self, select_list, rename_map=None, compute_map=None):
+    def select(self, select_list, rename_map=None, compute_map=None, adapter=None):
         """
         Derive a new heading by selecting, renaming, or computing attributes.
 
@@ -772,6 +780,9 @@ class Heading:
             Dictionary of renamed attributes: keys=new names, values=old names.
         compute_map : dict, optional
             A dictionary of computed attributes.
+        adapter : DatabaseAdapter, optional
+            Quotes the renamed attributes. A heading derived from a join has no
+            table information, so the caller passes its connection's adapter.
 
         Returns
         -------
@@ -781,7 +792,8 @@ class Heading:
         rename_map = rename_map or {}
         compute_map = compute_map or {}
         # Get adapter for proper identifier quoting
-        adapter = self.table_info["conn"].adapter if self.table_info else None
+        if adapter is None and self.table_info:
+            adapter = self.table_info["conn"].adapter
         copy_attrs = list()
         for name in self.attributes:
             if name in select_list:
@@ -862,21 +874,20 @@ class Heading:
                 + [other.attributes[name].todict() for name in other.secondary_attributes if name not in self_pk_set]
             )
 
-        return Heading(
-            attrs,
-            table_info=self.table_info or other.table_info,  # keep the adapter, so a later rename quotes for the backend
-            lineage_available=self._lineage_available and other._lineage_available,
-        )
+        return Heading(attrs, lineage_available=self._lineage_available and other._lineage_available)
 
     def set_primary_key(self, primary_key):
         """
         Create a new heading with the specified primary key.
         This low-level method performs no error checking.
         """
+        attributes = self.attributes  # loads a lazily loaded heading
+        # Hidden attributes are kept, still hidden: a table restricted by ``dj.U``
+        # still has those columns, and a join must know of them.
         return Heading(
             chain(
-                (dict(self.attributes[name].todict(), in_key=True) for name in primary_key),
-                (dict(self.attributes[name].todict(), in_key=False) for name in self.names if name not in primary_key),
+                (dict(attributes[name].todict(), in_key=True) for name in primary_key),
+                (dict(attr.todict(), in_key=False) for name, attr in self._attributes.items() if name not in primary_key),
             ),
             table_info=self.table_info,
             lineage_available=self._lineage_available,
